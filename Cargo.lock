@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "endjine"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "anyhow",
  "flate2",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "endjine-cli"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "anyhow",
  "clap",
