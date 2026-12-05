@@ -11,10 +11,14 @@ use futures_util::{StreamExt as _, stream::BoxStream};
 use sqlx::SqliteExecutor;
 use tokio::task::block_in_place;
 
-use crate::{LibraryPath, TrackId};
+use crate::{TrackFileResolver, TrackId};
 
 #[derive(Debug)]
 pub enum TrackFileIssue {
+    /// The track path could not be resolved into a file path.
+    ///
+    /// The track is located outside of the overridden music directory.
+    PathUnresolved(anyhow::Error),
     FileError(io::Error),
     FileMissing,
 }
@@ -25,18 +29,20 @@ pub struct TrackFileIssueItem {
     pub db_path: String,
 
     /// The absolute file path.
-    pub file_path: PathBuf,
+    ///
+    /// `None` if the track path could not be resolved.
+    pub file_path: Option<PathBuf>,
 
-    /// The
+    /// The issue.
     pub file_issue: TrackFileIssue,
 }
 
 /// Finds track file issues.
 ///
-/// Track file paths in the database are relative to the library path.
+/// Track file paths in the database are resolved by the given resolver.
 pub fn find_track_file_issues<'a>(
     executor: impl SqliteExecutor<'a> + 'a,
-    library_path: &'a LibraryPath,
+    resolver: &'a TrackFileResolver,
 ) -> BoxStream<'a, sqlx::Result<TrackFileIssueItem>> {
     sqlx::query_as::<_, (TrackId, String)>(
         r#"SELECT "id","path" FROM "Track" WHERE "path" IS NOT NULL"#,
@@ -54,7 +60,17 @@ pub fn find_track_file_issues<'a>(
                 }
             };
             log::debug!("Checking path \"{db_path}\" of track {db_id}");
-            let mut file_path = library_path.resolve_track_path(&db_path).to_path();
+            let mut file_path = match resolver.resolve(&db_path) {
+                Ok(file_path) => file_path,
+                Err(err) => {
+                    return future::ready(Some(Ok(TrackFileIssueItem {
+                        db_id,
+                        db_path,
+                        file_path: None,
+                        file_issue: TrackFileIssue::PathUnresolved(err),
+                    })));
+                }
+            };
             let file_issue = block_in_place(||
                 // Blocking file I/O operations.
                 match check_file_exists(&mut canonical_parent_paths, &mut file_path) {
@@ -62,6 +78,7 @@ pub fn find_track_file_issues<'a>(
                     Ok(false) => Some(TrackFileIssue::FileMissing),
                     Err(err) => Some(TrackFileIssue::FileError(err)),
                 });
+            let file_path = Some(file_path);
             future::ready(file_issue.map(|file_issue| {
                 Ok(TrackFileIssueItem {
                     db_id,

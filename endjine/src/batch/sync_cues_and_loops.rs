@@ -3,14 +3,14 @@
 
 //! Synchronize quick cues, main cue, and loops with the comment of audio files.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, ensure};
 use sqlx::{FromRow, SqliteConnection, SqliteExecutor};
 use tokio::task::block_in_place;
 
 use crate::{
-    CuesAndLoops, LibraryPath, PerformanceData, TrackId, read_audio_file_comment,
+    CuesAndLoops, PerformanceData, TrackFileResolver, TrackId, read_audio_file_comment,
     update_audio_file_comment,
 };
 
@@ -81,6 +81,21 @@ enum Outcome {
 }
 
 impl SyncCuesAndLoopsSummary {
+    fn resolve_file_path(
+        &mut self,
+        resolver: &TrackFileResolver,
+        row: &TrackRow,
+    ) -> Option<PathBuf> {
+        match resolver.resolve(&row.path) {
+            Ok(file_path) => Some(file_path),
+            Err(err) => {
+                log::warn!("Track {track_id}: {err:#}", track_id = row.id);
+                self.failed += 1;
+                None
+            }
+        }
+    }
+
     fn add(&mut self, track_id: TrackId, file_path: &Path, result: anyhow::Result<Outcome>) {
         match result {
             Ok(Outcome::Updated) => self.updated += 1,
@@ -129,13 +144,15 @@ fn verify_restorable(cues_and_loops: &CuesAndLoops) -> anyhow::Result<()> {
 /// With `dry_run` no files are modified.
 pub async fn export_cues_and_loops_to_file_tags(
     executor: impl SqliteExecutor<'_>,
-    library_path: &LibraryPath,
+    resolver: &TrackFileResolver,
     dry_run: bool,
 ) -> sqlx::Result<SyncCuesAndLoopsSummary> {
     let rows = TrackRow::fetch_all(executor).await?;
     let mut summary = SyncCuesAndLoopsSummary::default();
     for row in rows {
-        let file_path = library_path.resolve_track_path(&row.path).to_path();
+        let Some(file_path) = summary.resolve_file_path(resolver, &row) else {
+            continue;
+        };
         let result = block_in_place(|| export_track(&row, &file_path, dry_run));
         summary.add(row.id, &file_path, result);
     }
@@ -182,14 +199,16 @@ fn export_track(row: &TrackRow, file_path: &Path, dry_run: bool) -> anyhow::Resu
 /// is not modified.
 pub async fn restore_cues_and_loops_from_file_tags(
     connection: &mut SqliteConnection,
-    library_path: &LibraryPath,
+    resolver: &TrackFileResolver,
     dry_run: bool,
 ) -> sqlx::Result<SyncCuesAndLoopsSummary> {
     // All rows must be fetched in advance before modifying the database.
     let rows = TrackRow::fetch_all(&mut *connection).await?;
     let mut summary = SyncCuesAndLoopsSummary::default();
     for row in rows {
-        let file_path = library_path.resolve_track_path(&row.path).to_path();
+        let Some(file_path) = summary.resolve_file_path(resolver, &row) else {
+            continue;
+        };
         let result = match block_in_place(|| prepare_restore_track(&row, &file_path)) {
             Ok(Some(cues_and_loops)) => {
                 restore_track(&mut *connection, &row, &cues_and_loops, dry_run).await

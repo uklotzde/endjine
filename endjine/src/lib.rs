@@ -68,7 +68,10 @@ pub use self::smartlist::{
 };
 
 mod track;
-pub use self::track::{OriginTrackRef, Track, TrackId, TrackRef, import_track_file_path};
+pub use self::track::{
+    OriginTrackRef, RELATIVE_MUSIC_DIR_PATH, Track, TrackFileResolver, TrackId, TrackRef,
+    import_track_file_path,
+};
 
 mod unix_timestamp;
 pub use self::unix_timestamp::UnixTimestamp;

@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: The endjine authors
 // SPDX-License-Identifier: MPL-2.0
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use futures_util::stream::BoxStream;
 use relative_path::RelativePath;
 use sqlx::{FromRow, SqliteExecutor};
@@ -189,6 +192,66 @@ impl Track {
 /// Parent directory of "Engine Library".
 const RELATIVE_TRACK_PATH_PREFIX: &str = "..";
 
+/// Default directory of the music files, relative to "Engine Library".
+pub const RELATIVE_MUSIC_DIR_PATH: &str = "../Music";
+
+/// Resolves track paths from the database into file paths.
+#[derive(Debug, Clone)]
+pub struct TrackFileResolver {
+    library_path: LibraryPath,
+    music_dir: Option<PathBuf>,
+}
+
+impl TrackFileResolver {
+    /// Resolves track paths relative to the library directory.
+    #[must_use]
+    pub const fn new(library_path: LibraryPath) -> Self {
+        Self {
+            library_path,
+            music_dir: None,
+        }
+    }
+
+    /// Overrides the music directory.
+    ///
+    /// Replaces the directory [`RELATIVE_MUSIC_DIR_PATH`] when resolving
+    /// track paths. Tracks outside of this directory could no longer be
+    /// resolved.
+    #[must_use]
+    pub fn with_music_dir(self, music_dir: PathBuf) -> Self {
+        Self {
+            music_dir: Some(music_dir),
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub const fn library_path(&self) -> &LibraryPath {
+        &self.library_path
+    }
+
+    #[must_use]
+    pub fn music_dir(&self) -> Option<&Path> {
+        self.music_dir.as_deref()
+    }
+
+    /// Resolves the file path of a track path from the database.
+    pub fn resolve(&self, track_path: &str) -> anyhow::Result<PathBuf> {
+        let Some(music_dir) = &self.music_dir else {
+            return Ok(self.library_path.resolve_track_path(track_path).to_path());
+        };
+        let track_path = RelativePath::new(track_path).normalize();
+        let path_in_music_dir = track_path
+            .strip_prefix(RELATIVE_MUSIC_DIR_PATH)
+            .ok()
+            .filter(|path| !path.as_str().is_empty())
+            .with_context(|| {
+                format!("track path \"{track_path}\" is outside of \"{RELATIVE_MUSIC_DIR_PATH}\"")
+            })?;
+        Ok(path_in_music_dir.to_path(music_dir))
+    }
+}
+
 pub fn import_track_file_path<'p>(
     library_path: &LibraryPath,
     mut file_path: FilePath<'p>,
@@ -218,7 +281,57 @@ mod tests {
 
     use crate::{FilePath, LIBRARY_DIRECTORY_NAME, LibraryPath};
 
-    use super::RELATIVE_TRACK_PATH_PREFIX;
+    use super::{RELATIVE_TRACK_PATH_PREFIX, TrackFileResolver};
+
+    fn library_path(root_path: &Path) -> LibraryPath {
+        let db_file_path = FilePath::import_path(
+            &root_path
+                .join("DJ")
+                .join(LIBRARY_DIRECTORY_NAME)
+                .join("Database2")
+                .join("m.db"),
+        );
+        LibraryPath::new(&db_file_path).unwrap()
+    }
+
+    #[test]
+    fn resolve_track_file_path() {
+        #[cfg(target_os = "windows")]
+        let root_path = Path::new("C:\\");
+        #[cfg(not(target_os = "windows"))]
+        let root_path = Path::new("/");
+
+        let resolver = TrackFileResolver::new(library_path(root_path));
+        assert_eq!(
+            resolver.resolve("../Music/a/b.mp3").unwrap(),
+            root_path.join("DJ").join("Music").join("a").join("b.mp3")
+        );
+        assert_eq!(
+            resolver.resolve("../Other/b.mp3").unwrap(),
+            root_path.join("DJ").join("Other").join("b.mp3")
+        );
+
+        let music_dir = root_path.join("mnt").join("Music");
+        let resolver = resolver.with_music_dir(music_dir.clone());
+        assert_eq!(
+            resolver.resolve("../Music/a/b.mp3").unwrap(),
+            music_dir.join("a").join("b.mp3")
+        );
+        assert_eq!(
+            resolver.resolve("../Music/a/../b.mp3").unwrap(),
+            music_dir.join("b.mp3")
+        );
+        for outside in [
+            "../Other/b.mp3",
+            "../Musicx/b.mp3",
+            "../Music",
+            "../Music/../Other/b.mp3",
+            "../../Music/b.mp3",
+            "Music/b.mp3",
+        ] {
+            assert!(resolver.resolve(outside).is_err(), "{outside}");
+        }
+    }
 
     #[test]
     fn import_track_file_path() {

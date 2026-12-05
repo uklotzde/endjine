@@ -15,8 +15,8 @@ use sqlx::{SqliteExecutor, SqlitePool};
 
 use endjine::{
     AlbumArt, DbUuid, FilePath, Historylist, HistorylistEntity, LibraryPath, PerformanceData,
-    Playlist, PlaylistEntity, PreparelistEntity, Smartlist, Track, batch, open_database,
-    resolve_playlist_track_refs_from_file_paths,
+    Playlist, PlaylistEntity, PreparelistEntity, Smartlist, Track, TrackFileResolver, batch,
+    open_database, resolve_playlist_track_refs_from_file_paths,
 };
 
 /// Default log level for debug builds.
@@ -34,7 +34,7 @@ enum Command {
     /// Scan database for consistency and missing or inaccessible track files (read-only).
     Analyze,
     /// Find missing or inaccessible track files (read-only).
-    FindMissingTracks,
+    FindMissingTracks(MusicDirArgs),
     /// Import playlist from M3U file.
     ImportPlaylist(ImportPlaylistArgs),
     /// Delete all empty playlists.
@@ -61,6 +61,42 @@ struct SyncCuesAndLoopsArgs {
     /// Report what would be changed without modifying anything.
     #[arg(long)]
     dry_run: bool,
+
+    #[command(flatten)]
+    music_dir: MusicDirArgs,
+}
+
+#[derive(Debug, Parser)]
+struct MusicDirArgs {
+    /// Directory of the music files.
+    ///
+    /// Optional. Replaces the directory "Music" next to the "Engine Library"
+    /// directory, e.g. the track path "../Music/a/b.mp3" in the database
+    /// becomes the file "a/b.mp3" in this directory. Tracks outside of
+    /// "../Music" fail.
+    #[arg(long)]
+    music_dir: Option<PathBuf>,
+}
+
+impl MusicDirArgs {
+    fn track_file_resolver(&self, library_path: LibraryPath) -> anyhow::Result<TrackFileResolver> {
+        let resolver = TrackFileResolver::new(library_path);
+        let Some(music_dir) = &self.music_dir else {
+            return Ok(resolver);
+        };
+        let music_dir = path::absolute(music_dir).context("music directory")?;
+        if !music_dir.is_dir() {
+            bail!(
+                "music directory \"{music_dir}\" not found",
+                music_dir = music_dir.display()
+            );
+        }
+        log::info!(
+            "Music directory: {music_dir}",
+            music_dir = music_dir.display()
+        );
+        Ok(resolver.with_music_dir(music_dir))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
@@ -186,8 +222,9 @@ async fn main() -> anyhow::Result<()> {
             }
             scan_rows("PerformanceData", PerformanceData::fetch_all(&pool)).await;
         }
-        Command::FindMissingTracks => {
-            find_track_file_issues(&pool, &library_path).await;
+        Command::FindMissingTracks(music_dir) => {
+            let resolver = music_dir.track_file_resolver(library_path)?;
+            find_track_file_issues(&pool, &resolver).await;
         }
         Command::DeleteEmptyPlaylists => {
             playlist_delete_empty(&pool).await;
@@ -239,16 +276,20 @@ async fn main() -> anyhow::Result<()> {
         Command::Optimize => {
             optimize_database(&pool).await;
         }
-        Command::ExportCuesAndLoops(SyncCuesAndLoopsArgs { dry_run }) => {
+        Command::ExportCuesAndLoops(args) => {
+            let resolver = args.music_dir.track_file_resolver(library_path)?;
+            let dry_run = args.dry_run;
             log::info!("Exporting cue points and loops into file tags...");
-            let summary = batch::export_cues_and_loops_to_file_tags(&pool, &library_path, dry_run)
+            let summary = batch::export_cues_and_loops_to_file_tags(&pool, &resolver, dry_run)
                 .await
                 .context("export cue points and loops")?;
             log_sync_cues_and_loops_summary(&summary, dry_run);
         }
-        Command::RestoreCuesAndLoops(SyncCuesAndLoopsArgs { dry_run }) => {
+        Command::RestoreCuesAndLoops(args) => {
+            let resolver = args.music_dir.track_file_resolver(library_path)?;
+            let dry_run = args.dry_run;
             log::info!("Restoring cue points and loops from file tags...");
-            let summary = restore_cues_and_loops_in_transaction(&pool, &library_path, dry_run)
+            let summary = restore_cues_and_loops_in_transaction(&pool, &resolver, dry_run)
                 .await
                 .context("restore cue points and loops")?;
             log_sync_cues_and_loops_summary(&summary, dry_run);
@@ -297,19 +338,24 @@ async fn scan_rows_if_available<T>(
     true
 }
 
-async fn find_track_file_issues(pool: &SqlitePool, library_path: &LibraryPath) {
+async fn find_track_file_issues(pool: &SqlitePool, resolver: &TrackFileResolver) {
     log::info!("Track: Scanning for file issues...");
-    batch::find_track_file_issues(pool, library_path)
+    batch::find_track_file_issues(pool, resolver)
         .for_each(|next_result| {
             match next_result {
                 Ok(batch::TrackFileIssueItem { db_id, db_path, file_path, file_issue }) => match file_issue {
+                    batch::TrackFileIssue::PathUnresolved(err) => {
+                        log::warn!("Track: Path \"{db_path}\" of track {db_id} is unresolvable: {err:#}");
+                    }
                     batch::TrackFileIssue::FileMissing => {
+                        let file_path = file_path.unwrap_or_default();
                         log::warn!(
                             "Track: File \"{file_path}\" of track {db_id} with path \"{db_path}\" is missing",
                             file_path = file_path.display()
                         );
                     }
                     batch::TrackFileIssue::FileError(err) => {
+                        let file_path = file_path.unwrap_or_default();
                         log::warn!(
                             "Track: File \"{file_path}\" of track {db_id} with path \"{db_path}\" is inaccessible: {err:#}",
                             file_path = file_path.display()
@@ -562,12 +608,11 @@ async fn import_playlist_from_track_file_paths(
 
 async fn restore_cues_and_loops_in_transaction(
     pool: &SqlitePool,
-    library_path: &LibraryPath,
+    resolver: &TrackFileResolver,
     dry_run: bool,
 ) -> sqlx::Result<batch::SyncCuesAndLoopsSummary> {
     let mut tx = pool.begin().await?;
-    let summary =
-        batch::restore_cues_and_loops_from_file_tags(&mut tx, library_path, dry_run).await?;
+    let summary = batch::restore_cues_and_loops_from_file_tags(&mut tx, resolver, dry_run).await?;
     if dry_run {
         tx.rollback().await?;
     } else {
