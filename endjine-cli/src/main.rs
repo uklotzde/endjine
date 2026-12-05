@@ -5,6 +5,10 @@ use std::{
     borrow::Cow,
     io,
     path::{self, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context as _, bail};
@@ -48,12 +52,32 @@ enum Command {
     /// Export cue points and loops as tags into the comment of the audio files.
     ///
     /// Replaces all "enginedj" tags in the comment. The database is not modified.
-    ExportCuesAndLoops(SyncCuesAndLoopsArgs),
+    ///
+    /// Files are modified safely by replacing them with a modified copy,
+    /// unless --in-place is given.
+    ///
+    /// Press Ctrl+C once to stop after the current track.
+    ExportCuesAndLoops(ExportCuesAndLoopsArgs),
     /// Restore cue points and loops from the tags in the comment of the audio files.
     ///
     /// Replaces all cue points and loops of tracks with "enginedj" tags
     /// in the comment. Tracks without those tags are not modified.
+    ///
+    /// Press Ctrl+C once to abort, the database then remains unmodified.
     RestoreCuesAndLoops(SyncCuesAndLoopsArgs),
+}
+
+#[derive(Debug, Parser)]
+struct ExportCuesAndLoopsArgs {
+    #[command(flatten)]
+    sync: SyncCuesAndLoopsArgs,
+
+    /// Modify audio files in place instead of replacing them with a modified copy.
+    ///
+    /// Faster and needs no additional disk space, but files might become
+    /// corrupt if the export is killed or the system crashes while writing.
+    #[arg(long)]
+    in_place: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -293,23 +317,42 @@ async fn main() -> anyhow::Result<()> {
         Command::Optimize => {
             optimize_database(&pool).await;
         }
-        Command::ExportCuesAndLoops(args) => {
+        Command::ExportCuesAndLoops(ExportCuesAndLoopsArgs {
+            sync: args,
+            in_place,
+        }) => {
             let resolver = args.music_dir.track_file_resolver(library_path)?;
             let dry_run = args.dry_run;
+            let write_mode = if in_place {
+                log::info!("Modifying files in place");
+                endjine::FileWriteMode::InPlace
+            } else {
+                endjine::FileWriteMode::CopyAndReplace
+            };
+            let abort = install_abort_handler();
             log::info!("Exporting cue points and loops into file tags...");
-            let summary = batch::export_cues_and_loops_to_file_tags(&pool, &resolver, dry_run)
-                .await
-                .context("export cue points and loops")?;
+            let summary = batch::export_cues_and_loops_to_file_tags(
+                &pool, &resolver, dry_run, write_mode, &abort,
+            )
+            .await
+            .context("export cue points and loops")?;
             log_sync_cues_and_loops_summary(&summary, dry_run);
+            if summary.aborted {
+                bail!("aborted");
+            }
         }
         Command::RestoreCuesAndLoops(args) => {
             let resolver = args.music_dir.track_file_resolver(library_path)?;
             let dry_run = args.dry_run;
+            let abort = install_abort_handler();
             log::info!("Restoring cue points and loops from file tags...");
-            let summary = restore_cues_and_loops_in_transaction(&pool, &resolver, dry_run)
+            let summary = restore_cues_and_loops_in_transaction(&pool, &resolver, dry_run, &abort)
                 .await
                 .context("restore cue points and loops")?;
             log_sync_cues_and_loops_summary(&summary, dry_run);
+            if summary.aborted {
+                bail!("aborted, the database has not been modified");
+            }
         }
     }
 
@@ -627,10 +670,12 @@ async fn restore_cues_and_loops_in_transaction(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
     dry_run: bool,
+    abort: &AtomicBool,
 ) -> sqlx::Result<batch::SyncCuesAndLoopsSummary> {
     let mut tx = pool.begin().await?;
-    let summary = batch::restore_cues_and_loops_from_file_tags(&mut tx, resolver, dry_run).await?;
-    if dry_run {
+    let summary =
+        batch::restore_cues_and_loops_from_file_tags(&mut tx, resolver, dry_run, abort).await?;
+    if dry_run || summary.aborted {
         tx.rollback().await?;
     } else {
         tx.commit().await?;
@@ -644,16 +689,47 @@ fn log_sync_cues_and_loops_summary(summary: &batch::SyncCuesAndLoopsSummary, dry
         unchanged,
         skipped,
         failed,
+        aborted,
     } = summary;
     let updated_label = if dry_run { "would update" } else { "updated" };
     let message = format!(
         "Tracks: {updated} {updated_label}, {unchanged} unchanged, {skipped} skipped, {failed} failed"
     );
-    if *failed > 0 {
+    if *aborted {
+        log::warn!("{message}, aborted");
+    } else if *failed > 0 {
         log::warn!("{message}");
     } else {
         log::info!("{message}");
     }
+}
+
+/// Handles Ctrl+C (SIGINT) by setting the returned flag.
+///
+/// The operation should stop gracefully when the flag is set. Pressing
+/// Ctrl+C again exits the process immediately.
+fn install_abort_handler() -> Arc<AtomicBool> {
+    let abort = Arc::new(AtomicBool::new(false));
+    tokio::spawn({
+        let abort = Arc::clone(&abort);
+        async move {
+            loop {
+                if let Err(err) = tokio::signal::ctrl_c().await {
+                    log::warn!("Failed to handle Ctrl+C: {err}");
+                    return;
+                }
+                if abort.swap(true, Ordering::Relaxed) {
+                    log::warn!("Exiting immediately");
+                    // Conventional exit code for SIGINT.
+                    std::process::exit(130);
+                }
+                log::warn!(
+                    "Stopping after the current track, press Ctrl+C again to exit immediately"
+                );
+            }
+        }
+    });
+    abort
 }
 
 async fn optimize_database(pool: &SqlitePool) {

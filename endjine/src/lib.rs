@@ -21,7 +21,9 @@ pub use self::album_art::{AlbumArt, AlbumArtId};
 #[cfg(feature = "file-tags")]
 mod audio_file_comment;
 #[cfg(feature = "file-tags")]
-pub use self::audio_file_comment::{read_audio_file_comment, update_audio_file_comment};
+pub use self::audio_file_comment::{
+    FileWriteMode, TEMP_FILE_SUFFIX, read_audio_file_comment, update_audio_file_comment,
+};
 
 mod changelog;
 pub use self::changelog::{ChangeLog, ChangeLogId};

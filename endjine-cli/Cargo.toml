@@ -27,7 +27,7 @@ log.workspace = true
 m3u = "1.0.0"
 relative-path.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio"] }
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "signal"] }
 
 [lints]
 workspace = true

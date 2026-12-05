@@ -6,15 +6,21 @@
 //! Only a single, format-specific tag is read and written, all other
 //! tags and their contents are preserved:
 //!
-//! | File type             | Tag                        |
-//! |-----------------------|----------------------------|
-//! | MP3, AIFF, WAV        | ID3v2 (`COMM`)             |
-//! | MP4/M4A               | `ilst` (`©cmt`)            |
-//! | FLAC, Ogg Vorbis/Opus | Vorbis comments (`COMMENT`)|
+//! | File type             | Tag                          |
+//! |-----------------------|------------------------------|
+//! | MP3, AIFF, WAV        | `ID3v2` (`COMM`)             |
+//! | MP4/M4A               | `ilst` (`©cmt`)              |
+//! | FLAC, Ogg Vorbis/Opus | Vorbis comments (`COMMENT`)  |
+//!
+//! See [`FileWriteMode`] for how files are modified.
 
-use std::path::Path;
+use std::{
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+};
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, bail, ensure};
 use lofty::{
     config::{ParseOptions, ParsingMode, WriteOptions},
     file::{AudioFile, FileType},
@@ -36,25 +42,159 @@ pub fn read_audio_file_comment(path: &Path) -> anyhow::Result<Option<String>> {
     Ok(tag.comment())
 }
 
+/// How audio files are modified.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FileWriteMode {
+    /// Modify a temporary copy and atomically replace the original file.
+    ///
+    /// If aborted at any time, either the original or the modified file
+    /// remains intact. Requires additional disk space and I/O for copying
+    /// the file. The modified file is a new file that replaces the original,
+    /// e.g. extended file attributes are not preserved. Files with multiple
+    /// hard links are rejected, because the links would be broken.
+    ///
+    /// The temporary file is created next to the original file as a hidden
+    /// file with the suffix [`TEMP_FILE_SUFFIX`].
+    #[default]
+    CopyAndReplace,
+
+    /// Modify the original file in place.
+    ///
+    /// Faster, but the file might become corrupt if the operation is
+    /// aborted while writing, e.g. MP4 files are rewritten completely.
+    InPlace,
+}
+
+/// Suffix of temporary files, see [`FileWriteMode::CopyAndReplace`].
+pub const TEMP_FILE_SUFFIX: &str = ".endjine-tmp";
+
 /// Updates the comment of an audio file.
 ///
 /// The closure receives the current comment and returns the new comment.
-/// The file is only written if the comment has changed.
+/// The file is only written if the comment has changed. Symbolic links
+/// are resolved, i.e. the target file is modified.
 ///
 /// Returns `true` if the file has been modified.
 pub fn update_audio_file_comment(
     path: &Path,
+    write_mode: FileWriteMode,
     update: impl FnOnce(Option<&str>) -> anyhow::Result<String>,
 ) -> anyhow::Result<bool> {
-    let mut tag = read_tag(path)?;
+    // Modify the target instead of replacing a symbolic link.
+    let path = fs::canonicalize(path).context("resolve path")?;
+    let mut tag = read_tag(&path)?;
     let old_comment = tag.comment();
     let new_comment = update(old_comment.as_deref())?;
     if old_comment.as_deref() == Some(new_comment.as_str()) {
         return Ok(false);
     }
     tag.set_comment(new_comment);
-    tag.save(path)?;
+    match write_mode {
+        FileWriteMode::CopyAndReplace => save_copy_and_replace(&tag, &path)?,
+        FileWriteMode::InPlace => {
+            tag.save(&path)?;
+            sync_file(&path)?;
+        }
+    }
     Ok(true)
+}
+
+fn save_copy_and_replace(tag: &CommentTag, path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let nlink = fs::metadata(path).context("read metadata")?.nlink();
+        ensure!(
+            nlink <= 1,
+            "file has {nlink} hard links that would be broken when replacing it"
+        );
+    }
+    let temp_file = TempFile::copy_from(path)?;
+    tag.save(temp_file.path())?;
+    sync_file(temp_file.path())?;
+    temp_file.replace(path)
+}
+
+/// Flushes all data of a file to the storage device.
+fn sync_file(path: &Path) -> anyhow::Result<()> {
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .context("sync file")
+}
+
+/// A temporary file that is deleted when dropped.
+struct TempFile {
+    path: Option<PathBuf>,
+}
+
+impl TempFile {
+    /// Creates a copy of the file in the same directory.
+    ///
+    /// Replaces a stale temporary file that might have been left
+    /// behind by a previous, aborted operation.
+    fn copy_from(path: &Path) -> anyhow::Result<Self> {
+        let Some(file_name) = path.file_name() else {
+            bail!("missing file name");
+        };
+        let mut temp_file_name = std::ffi::OsString::from(".");
+        temp_file_name.push(file_name);
+        temp_file_name.push(TEMP_FILE_SUFFIX);
+        let temp_path = path.with_file_name(temp_file_name);
+        match fs::remove_file(&temp_path) {
+            Ok(()) => {
+                log::info!(
+                    "Removed stale temporary file \"{temp_path}\"",
+                    temp_path = temp_path.display()
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => {
+                return Err(err).context("remove stale temporary file");
+            }
+        }
+        // Create the guard before copying to remove a partial copy on failure.
+        let temp_file = Self {
+            path: Some(temp_path),
+        };
+        // Also copies the permissions.
+        fs::copy(path, temp_file.path()).context("copy file")?;
+        Ok(temp_file)
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("not yet replaced")
+    }
+
+    /// Atomically replaces the given file with this file.
+    fn replace(mut self, path: &Path) -> anyhow::Result<()> {
+        let temp_path = self.path.take().expect("not yet replaced");
+        if let Err(err) = fs::rename(&temp_path, path) {
+            self.path = Some(temp_path);
+            return Err(err).context("replace file");
+        }
+        // Persist the rename.
+        #[cfg(unix)]
+        if let Some(dir_path) = path.parent() {
+            File::open(dir_path)
+                .and_then(|dir| dir.sync_all())
+                .context("sync directory")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        if let Err(err) = fs::remove_file(&path) {
+            log::warn!(
+                "Failed to remove temporary file \"{path}\": {err}",
+                path = path.display()
+            );
+        }
+    }
 }
 
 /// The tag that contains the comment.

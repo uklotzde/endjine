@@ -3,15 +3,18 @@
 
 //! Synchronize quick cues, main cue, and loops with the comment of audio files.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::{Context as _, ensure};
 use sqlx::{FromRow, SqliteConnection, SqliteExecutor};
 use tokio::task::block_in_place;
 
 use crate::{
-    CuesAndLoops, PerformanceData, TrackFileResolver, TrackId, read_audio_file_comment,
-    update_audio_file_comment,
+    CuesAndLoops, FileWriteMode, PerformanceData, TrackFileResolver, TrackId,
+    read_audio_file_comment, update_audio_file_comment,
 };
 
 /// Summary of a batch operation.
@@ -28,6 +31,18 @@ pub struct SyncCuesAndLoopsSummary {
 
     /// Number of failed tracks, see log messages for details.
     pub failed: usize,
+
+    /// The operation has been aborted before all tracks have been processed.
+    pub aborted: bool,
+}
+
+/// Checks if the operation should be aborted before processing the next track.
+fn is_aborted(abort: &AtomicBool, summary: &mut SyncCuesAndLoopsSummary) -> bool {
+    if abort.load(Ordering::Relaxed) {
+        log::info!("Aborting");
+        summary.aborted = true;
+    }
+    summary.aborted
 }
 
 #[derive(Debug, FromRow)]
@@ -141,25 +156,39 @@ fn verify_restorable(cues_and_loops: &CuesAndLoops) -> anyhow::Result<()> {
 ///
 /// Tracks that have not been analyzed yet are skipped.
 ///
-/// With `dry_run` no files are modified.
+/// With `dry_run` no files are modified. Otherwise files are modified
+/// according to `write_mode`.
+///
+/// Setting `abort` stops the operation before the next track. Files that
+/// have already been modified remain modified.
 pub async fn export_cues_and_loops_to_file_tags(
     executor: impl SqliteExecutor<'_>,
     resolver: &TrackFileResolver,
     dry_run: bool,
+    write_mode: FileWriteMode,
+    abort: &AtomicBool,
 ) -> sqlx::Result<SyncCuesAndLoopsSummary> {
     let rows = TrackRow::fetch_all(executor).await?;
     let mut summary = SyncCuesAndLoopsSummary::default();
     for row in rows {
+        if is_aborted(abort, &mut summary) {
+            break;
+        }
         let Some(file_path) = summary.resolve_file_path(resolver, &row) else {
             continue;
         };
-        let result = block_in_place(|| export_track(&row, &file_path, dry_run));
+        let result = block_in_place(|| export_track(&row, &file_path, dry_run, write_mode));
         summary.add(row.id, &file_path, result);
     }
     Ok(summary)
 }
 
-fn export_track(row: &TrackRow, file_path: &Path, dry_run: bool) -> anyhow::Result<Outcome> {
+fn export_track(
+    row: &TrackRow,
+    file_path: &Path,
+    dry_run: bool,
+    write_mode: FileWriteMode,
+) -> anyhow::Result<Outcome> {
     let Some(cues_and_loops) = row.decode().context("decode database")? else {
         log::debug!("Skipping track {track_id}: Not analyzed", track_id = row.id);
         return Ok(Outcome::Skipped);
@@ -172,7 +201,7 @@ fn export_track(row: &TrackRow, file_path: &Path, dry_run: bool) -> anyhow::Resu
         let new_comment = update_comment(old_comment.as_deref())?;
         old_comment.as_deref() != Some(new_comment.as_str())
     } else {
-        update_audio_file_comment(file_path, update_comment)?
+        update_audio_file_comment(file_path, write_mode, update_comment)?
     };
     if updated {
         log::debug!(
@@ -197,15 +226,23 @@ fn export_track(row: &TrackRow, file_path: &Path, dry_run: bool) -> anyhow::Resu
 ///
 /// Should be executed within a transaction. With `dry_run` the database
 /// is not modified.
+///
+/// Setting `abort` stops the operation before the next track. The caller
+/// is responsible for rolling back the transaction if the returned
+/// summary indicates that the operation has been aborted.
 pub async fn restore_cues_and_loops_from_file_tags(
     connection: &mut SqliteConnection,
     resolver: &TrackFileResolver,
     dry_run: bool,
+    abort: &AtomicBool,
 ) -> sqlx::Result<SyncCuesAndLoopsSummary> {
     // All rows must be fetched in advance before modifying the database.
     let rows = TrackRow::fetch_all(&mut *connection).await?;
     let mut summary = SyncCuesAndLoopsSummary::default();
     for row in rows {
+        if is_aborted(abort, &mut summary) {
+            break;
+        }
         let Some(file_path) = summary.resolve_file_path(resolver, &row) else {
             continue;
         };
