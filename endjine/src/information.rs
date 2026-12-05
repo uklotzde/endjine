@@ -21,7 +21,9 @@ pub const SCHEMA_VERSION_MINOR: u32 = 0;
 /// Latest schema patch version.
 ///
 /// Only the latest schema version is supported.
-pub const SCHEMA_VERSION_PATCH: u32 = 2;
+///
+/// Engine DJ 5.4 uses schema 3.0.3.
+pub const SCHEMA_VERSION_PATCH: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SchemaVersion {
