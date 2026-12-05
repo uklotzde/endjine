@@ -20,8 +20,8 @@ path = "src/main.rs"
 endjine = { workspace = true, features = ["batch"] }
 
 anyhow.workspace = true
-clap = { version = "4.6.8", features = ["derive"] }
-env_logger = "0.11.11"
+clap = { version = "4.6.10", features = ["derive"] }
+env_logger = "0.11.12"
 futures-util.workspace = true
 log.workspace = true
 m3u = "1.0.0"

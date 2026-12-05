@@ -16,13 +16,13 @@ repository = "https://github.com/uklotzde/endjine"
 [workspace.dependencies]
 endjine = { path = "endjine" }
 
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 futures-util = "0.3.34"
 itertools = "0.15.0"
 log = "0.4.35"
-relative-path = "2.0.3"
+relative-path = "2.0.4"
 serde = { version = "1.0.229", features = ["derive"] }
-sqlx = { version = "0.9.0", features = ["sqlite", "time", "uuid"] }
+sqlx = { version = "0.9.1", features = ["sqlite", "time", "uuid"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
 
 [workspace.lints.rust]
