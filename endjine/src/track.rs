@@ -6,9 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, bail, ensure};
 use futures_util::stream::BoxStream;
-use relative_path::RelativePath;
+use relative_path::{RelativePath, RelativePathBuf};
 use sqlx::{FromRow, SqliteExecutor};
 
 use crate::{AlbumArtId, DbUuid, FilePath, LibraryPath, UnixTimestamp};
@@ -200,29 +200,50 @@ pub const RELATIVE_MUSIC_DIR_PATH: &str = "../Music";
 pub struct TrackFileResolver {
     library_path: LibraryPath,
     music_dir: Option<PathBuf>,
+    music_dir_prefix: RelativePathBuf,
 }
 
 impl TrackFileResolver {
     /// Resolves track paths relative to the library directory.
     #[must_use]
-    pub const fn new(library_path: LibraryPath) -> Self {
+    pub fn new(library_path: LibraryPath) -> Self {
         Self {
             library_path,
             music_dir: None,
+            music_dir_prefix: RelativePathBuf::from(RELATIVE_MUSIC_DIR_PATH),
         }
     }
 
     /// Overrides the music directory.
     ///
-    /// Replaces the directory [`RELATIVE_MUSIC_DIR_PATH`] when resolving
-    /// track paths. Tracks outside of this directory could no longer be
-    /// resolved.
+    /// Replaces the [music directory prefix](Self::music_dir_prefix) of
+    /// track paths when resolving them. Tracks outside of this prefix could
+    /// no longer be resolved.
     #[must_use]
     pub fn with_music_dir(self, music_dir: PathBuf) -> Self {
         Self {
             music_dir: Some(music_dir),
             ..self
         }
+    }
+
+    /// Overrides the prefix of track paths that is replaced by the music directory.
+    ///
+    /// The prefix is relative to the library directory like the track paths
+    /// in the database, e.g. `../Music/Tracks`. Only used if the music directory
+    /// has been overridden.
+    ///
+    /// Default: [`RELATIVE_MUSIC_DIR_PATH`]
+    pub fn with_music_dir_prefix(self, music_dir_prefix: &str) -> anyhow::Result<Self> {
+        let music_dir_prefix = RelativePath::new(music_dir_prefix).normalize();
+        ensure!(
+            !music_dir_prefix.as_str().is_empty(),
+            "empty music directory prefix"
+        );
+        Ok(Self {
+            music_dir_prefix,
+            ..self
+        })
     }
 
     #[must_use]
@@ -235,18 +256,29 @@ impl TrackFileResolver {
         self.music_dir.as_deref()
     }
 
+    #[must_use]
+    pub fn music_dir_prefix(&self) -> &RelativePath {
+        &self.music_dir_prefix
+    }
+
     /// Resolves the file path of a track path from the database.
     pub fn resolve(&self, track_path: &str) -> anyhow::Result<PathBuf> {
         let Some(music_dir) = &self.music_dir else {
             return Ok(self.library_path.resolve_track_path(track_path).to_path());
         };
+        let music_dir_prefix = &self.music_dir_prefix;
         let track_path = RelativePath::new(track_path).normalize();
         let path_in_music_dir = track_path
-            .strip_prefix(RELATIVE_MUSIC_DIR_PATH)
+            .strip_prefix(music_dir_prefix)
             .ok()
-            .filter(|path| !path.as_str().is_empty())
+            .filter(|path| {
+                // Must neither be empty nor escape from the music directory.
+                path.components()
+                    .next()
+                    .is_some_and(|first| first != relative_path::Component::ParentDir)
+            })
             .with_context(|| {
-                format!("track path \"{track_path}\" is outside of \"{RELATIVE_MUSIC_DIR_PATH}\"")
+                format!("track path \"{track_path}\" is outside of \"{music_dir_prefix}\"")
             })?;
         Ok(path_in_music_dir.to_path(music_dir))
     }
@@ -330,6 +362,32 @@ mod tests {
             "Music/b.mp3",
         ] {
             assert!(resolver.resolve(outside).is_err(), "{outside}");
+        }
+
+        // Custom prefix, normalized.
+        let resolver = resolver.with_music_dir_prefix("../Music/./a/").unwrap();
+        assert_eq!(
+            resolver.resolve("../Music/a/b.mp3").unwrap(),
+            music_dir.join("b.mp3")
+        );
+        assert!(resolver.resolve("../Music/c/b.mp3").is_err());
+
+        // Parent directory of "Engine Library" as prefix.
+        let resolver = resolver.with_music_dir_prefix("..").unwrap();
+        assert_eq!(
+            resolver.resolve("../Music/a/b.mp3").unwrap(),
+            music_dir.join("Music").join("a").join("b.mp3")
+        );
+        // Must not escape from the music directory.
+        assert!(resolver.resolve("../../b.mp3").is_err());
+
+        for invalid in ["", ".", "a/.."] {
+            assert!(
+                TrackFileResolver::new(library_path(root_path))
+                    .with_music_dir_prefix(invalid)
+                    .is_err(),
+                "{invalid}"
+            );
         }
     }
 

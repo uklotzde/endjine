@@ -73,9 +73,18 @@ struct MusicDirArgs {
     /// Optional. Replaces the directory "Music" next to the "Engine Library"
     /// directory, e.g. the track path "../Music/a/b.mp3" in the database
     /// becomes the file "a/b.mp3" in this directory. Tracks outside of
-    /// "../Music" fail.
+    /// "../Music" fail. See also --music-dir-prefix.
     #[arg(long)]
     music_dir: Option<PathBuf>,
+
+    /// Prefix of track paths that is replaced by the music directory.
+    ///
+    /// Optional. Defaults to "../Music". Relative to the "Engine Library"
+    /// directory like the track paths in the database, e.g. with
+    /// "../Music/Tracks" the track path "../Music/Tracks/a/b.mp3" becomes
+    /// the file "a/b.mp3" in the music directory. Requires --music-dir.
+    #[arg(long, requires = "music_dir")]
+    music_dir_prefix: Option<String>,
 }
 
 impl MusicDirArgs {
@@ -83,6 +92,13 @@ impl MusicDirArgs {
         let resolver = TrackFileResolver::new(library_path);
         let Some(music_dir) = &self.music_dir else {
             return Ok(resolver);
+        };
+        let resolver = if let Some(music_dir_prefix) = &self.music_dir_prefix {
+            resolver
+                .with_music_dir_prefix(music_dir_prefix)
+                .context("invalid music directory prefix")?
+        } else {
+            resolver
         };
         let music_dir = path::absolute(music_dir).context("music directory")?;
         if !music_dir.is_dir() {
@@ -92,8 +108,9 @@ impl MusicDirArgs {
             );
         }
         log::info!(
-            "Music directory: {music_dir}",
-            music_dir = music_dir.display()
+            "Music directory: {music_dir} (replaces \"{music_dir_prefix}\")",
+            music_dir = music_dir.display(),
+            music_dir_prefix = resolver.music_dir_prefix()
         );
         Ok(resolver.with_music_dir(music_dir))
     }
