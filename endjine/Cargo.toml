@@ -19,18 +19,23 @@ all-features = true
 
 [dependencies]
 anyhow.workspace = true
+flate2.workspace = true
+gigtag.workspace = true
 itertools.workspace = true
 relative-path.workspace = true
 serde.workspace = true
 sqlx.workspace = true
 
 futures-util = { workspace = true, optional = true }
+lofty = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [features]
 default = ["batch"]
 batch = ["dep:futures-util", "dep:log", "dep:tokio"]
+# Read and write the comment field of audio files.
+file-tags = ["dep:lofty", "dep:log"]
 
 [lints]
 workspace = true

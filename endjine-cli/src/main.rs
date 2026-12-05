@@ -45,6 +45,22 @@ enum Command {
     Housekeeping,
     /// Optimize the database.
     Optimize,
+    /// Export cue points and loops as tags into the comment of the audio files.
+    ///
+    /// Replaces all "enginedj" tags in the comment. The database is not modified.
+    ExportCuesAndLoops(SyncCuesAndLoopsArgs),
+    /// Restore cue points and loops from the tags in the comment of the audio files.
+    ///
+    /// Replaces all cue points and loops of tracks with "enginedj" tags
+    /// in the comment. Tracks without those tags are not modified.
+    RestoreCuesAndLoops(SyncCuesAndLoopsArgs),
+}
+
+#[derive(Debug, Parser)]
+struct SyncCuesAndLoopsArgs {
+    /// Report what would be changed without modifying anything.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
@@ -222,6 +238,20 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Optimize => {
             optimize_database(&pool).await;
+        }
+        Command::ExportCuesAndLoops(SyncCuesAndLoopsArgs { dry_run }) => {
+            log::info!("Exporting cue points and loops into file tags...");
+            let summary = batch::export_cues_and_loops_to_file_tags(&pool, &library_path, dry_run)
+                .await
+                .context("export cue points and loops")?;
+            log_sync_cues_and_loops_summary(&summary, dry_run);
+        }
+        Command::RestoreCuesAndLoops(SyncCuesAndLoopsArgs { dry_run }) => {
+            log::info!("Restoring cue points and loops from file tags...");
+            let summary = restore_cues_and_loops_in_transaction(&pool, &library_path, dry_run)
+                .await
+                .context("restore cue points and loops")?;
+            log_sync_cues_and_loops_summary(&summary, dry_run);
         }
     }
 
@@ -528,6 +558,40 @@ async fn import_playlist_from_track_file_paths(
         );
     }
     tx.commit().await.map_err(Into::into)
+}
+
+async fn restore_cues_and_loops_in_transaction(
+    pool: &SqlitePool,
+    library_path: &LibraryPath,
+    dry_run: bool,
+) -> sqlx::Result<batch::SyncCuesAndLoopsSummary> {
+    let mut tx = pool.begin().await?;
+    let summary =
+        batch::restore_cues_and_loops_from_file_tags(&mut tx, library_path, dry_run).await?;
+    if dry_run {
+        tx.rollback().await?;
+    } else {
+        tx.commit().await?;
+    }
+    Ok(summary)
+}
+
+fn log_sync_cues_and_loops_summary(summary: &batch::SyncCuesAndLoopsSummary, dry_run: bool) {
+    let batch::SyncCuesAndLoopsSummary {
+        updated,
+        unchanged,
+        skipped,
+        failed,
+    } = summary;
+    let updated_label = if dry_run { "would update" } else { "updated" };
+    let message = format!(
+        "Tracks: {updated} {updated_label}, {unchanged} unchanged, {skipped} skipped, {failed} failed"
+    );
+    if *failed > 0 {
+        log::warn!("{message}");
+    } else {
+        log::info!("{message}");
+    }
 }
 
 async fn optimize_database(pool: &SqlitePool) {

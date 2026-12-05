@@ -18,6 +18,11 @@ use relative_path::{RelativePath, RelativePathBuf};
 
 pub use self::album_art::{AlbumArt, AlbumArtId};
 
+#[cfg(feature = "file-tags")]
+mod audio_file_comment;
+#[cfg(feature = "file-tags")]
+pub use self::audio_file_comment::{read_audio_file_comment, update_audio_file_comment};
+
 mod changelog;
 pub use self::changelog::{ChangeLog, ChangeLogId};
 
@@ -41,7 +46,10 @@ mod pack;
 pub use self::pack::{Pack, PackId, PackUuid};
 
 mod performance;
-pub use self::performance::PerformanceData;
+pub use self::performance::{
+    Color, CuesAndLoops, CuesAndLoopsColumns, GIGTAG_FACET, GigTag, Loop, MainCue, PerformanceData,
+    QuickCue, SLOT_COUNT, UNSET_SAMPLE_OFFSET, is_gigtag,
+};
 
 mod playlist;
 pub use self::playlist::{

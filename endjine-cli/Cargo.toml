@@ -17,7 +17,7 @@ name = "endjine"
 path = "src/main.rs"
 
 [dependencies]
-endjine = { workspace = true, features = ["batch"] }
+endjine = { workspace = true, features = ["batch", "file-tags"] }
 
 anyhow.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }

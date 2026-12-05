@@ -6,6 +6,17 @@ use sqlx::{FromRow, SqliteExecutor};
 
 use crate::TrackId;
 
+mod blob;
+
+mod cues_and_loops;
+pub use self::cues_and_loops::{
+    Color, CuesAndLoops, CuesAndLoopsColumns, Loop, MainCue, QuickCue, SLOT_COUNT,
+    UNSET_SAMPLE_OFFSET,
+};
+
+mod gigtags;
+pub use self::gigtags::{GIGTAG_FACET, GigTag, is_gigtag};
+
 #[derive(Debug, Clone, FromRow)]
 #[sqlx(rename_all = "camelCase")]
 pub struct PerformanceData {
@@ -40,6 +51,32 @@ impl PerformanceData {
             .bind(track_id)
             .fetch_optional(executor)
             .await
+    }
+
+    /// Updates the quick cues, main cue, and loops of a track.
+    ///
+    /// Returns `true` if the track has been found and updated.
+    pub async fn update_cues_and_loops(
+        executor: impl SqliteExecutor<'_>,
+        track_id: TrackId,
+        columns: &CuesAndLoopsColumns,
+    ) -> sqlx::Result<bool> {
+        let CuesAndLoopsColumns {
+            quick_cues,
+            loops,
+            active_on_load_loops,
+        } = columns;
+        let result = sqlx::query(
+            r#"UPDATE "PerformanceData" SET "quickCues"=?2,"loops"=?3,"activeOnLoadLoops"=?4 WHERE "trackId"=?1"#,
+        )
+        .bind(track_id)
+        .bind(quick_cues)
+        .bind(loops)
+        .bind(active_on_load_loops)
+        .execute(executor)
+        .await?;
+        debug_assert!(result.rows_affected() <= 1);
+        Ok(result.rows_affected() > 0)
     }
 
     /// Delete all records with no associated track.

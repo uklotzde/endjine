@@ -1,0 +1,504 @@
+// SPDX-FileCopyrightText: The endjine authors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Lossless mapping of [`CuesAndLoops`] to and from _gig tags_.
+//!
+//! All tags share the facet [`GIGTAG_FACET`]. The first property
+//! determines the kind of tag. All positions are sample offsets,
+//! formatted as the shortest decimal number that parses back into
+//! the exact same `f64` value.
+//!
+//! - Main cue (always present):
+//!   `enginedj?main=<adjusted>&default=<default>[&adjusted=1]`
+//! - Quick cue in slot `n` (1-based, only if not empty):
+//!   `enginedj?cue=<n>[&pos=<offset>][&color=<hex>][&label=<text>]`
+//! - Loop in slot `n` (1-based, only if not empty):
+//!   `enginedj?loop=<n>[&start=<offset>][&end=<offset>][&color=<hex>][&label=<text>][&active=1]`
+//!
+//! Optional properties are omitted if they have their default value:
+//! An unset position, an empty label, the color of an empty slot
+//! (transparent black), or a `false` flag. Colors are formatted as
+//! `rrggbb` if opaque and `aarrggbb` otherwise.
+//!
+//! Slots without a tag are empty. A text without any tag of this facet
+//! contains no information about cues and loops. Otherwise it contains
+//! the complete information.
+
+use std::collections::HashMap;
+
+use anyhow::{Context as _, bail, ensure};
+use gigtag::DecodedTags;
+
+use super::cues_and_loops::{
+    Color, CuesAndLoops, Loop, MainCue, QuickCue, SLOT_COUNT, UNSET_SAMPLE_OFFSET,
+};
+
+/// The facet of all tags.
+pub const GIGTAG_FACET: &str = "enginedj";
+
+pub type GigTag = gigtag::Tag<String, String, String, String>;
+
+type GigTagProperty = gigtag::Property<String, String>;
+
+const PROP_MAIN: &str = "main";
+const PROP_DEFAULT: &str = "default";
+const PROP_ADJUSTED: &str = "adjusted";
+const PROP_CUE: &str = "cue";
+const PROP_POS: &str = "pos";
+const PROP_LOOP: &str = "loop";
+const PROP_START: &str = "start";
+const PROP_END: &str = "end";
+const PROP_COLOR: &str = "color";
+const PROP_LABEL: &str = "label";
+const PROP_ACTIVE: &str = "active";
+
+const FLAG_VALUE: &str = "1";
+
+fn prop(name: &str, value: impl Into<String>) -> GigTagProperty {
+    GigTagProperty {
+        name: name.to_owned(),
+        value: value.into(),
+    }
+}
+
+fn format_sample_offset(sample_offset: f64) -> anyhow::Result<String> {
+    ensure!(
+        sample_offset.is_finite(),
+        "invalid sample offset {sample_offset}"
+    );
+    // The `Display` impl produces the shortest representation that
+    // round-trips and never uses an exponent.
+    Ok(sample_offset.to_string())
+}
+
+fn parse_sample_offset(value: &str) -> anyhow::Result<f64> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|sample_offset| sample_offset.is_finite())
+        .with_context(|| format!("invalid sample offset \"{value}\""))
+}
+
+fn parse_slot(value: &str) -> anyhow::Result<usize> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|slot| (1..=SLOT_COUNT).contains(slot))
+        .with_context(|| format!("invalid slot \"{value}\""))
+}
+
+fn parse_flag(value: &str) -> anyhow::Result<bool> {
+    ensure!(value == FLAG_VALUE, "invalid flag value \"{value}\"");
+    Ok(true)
+}
+
+fn new_tag(props: Vec<GigTagProperty>) -> GigTag {
+    let tag = GigTag {
+        facet: GIGTAG_FACET.to_owned(),
+        label: String::new(),
+        props,
+    };
+    debug_assert!(tag.is_valid());
+    tag
+}
+
+/// Checks if the tag belongs to [`GIGTAG_FACET`].
+#[must_use]
+pub fn is_gigtag(tag: &GigTag) -> bool {
+    tag.facet == GIGTAG_FACET
+}
+
+impl CuesAndLoops {
+    /// Encodes all information as _gig tags_.
+    ///
+    /// Fails if the information could not be restored losslessly from the tags.
+    pub fn to_gigtags(&self) -> anyhow::Result<Vec<GigTag>> {
+        let Self {
+            quick_cues,
+            main_cue,
+            loops,
+            active_on_load_loops,
+        } = self;
+        let mut tags = Vec::with_capacity(1 + quick_cues.len() + loops.len());
+
+        let MainCue {
+            adjusted_sample_offset,
+            is_adjusted,
+            default_sample_offset,
+        } = main_cue;
+        let mut props = vec![
+            prop(PROP_MAIN, format_sample_offset(*adjusted_sample_offset)?),
+            prop(PROP_DEFAULT, format_sample_offset(*default_sample_offset)?),
+        ];
+        if *is_adjusted {
+            props.push(prop(PROP_ADJUSTED, FLAG_VALUE));
+        }
+        tags.push(new_tag(props));
+
+        for (index, quick_cue) in quick_cues.iter().enumerate() {
+            if quick_cue.is_empty() {
+                continue;
+            }
+            ensure!(
+                index < SLOT_COUNT,
+                "unsupported quick cue slot {}",
+                index + 1
+            );
+            let QuickCue {
+                label,
+                sample_offset,
+                color,
+            } = quick_cue;
+            let mut props = vec![prop(PROP_CUE, (index + 1).to_string())];
+            if quick_cue.is_set() {
+                props.push(prop(PROP_POS, format_sample_offset(*sample_offset)?));
+            }
+            push_color_and_label(&mut props, *color, label);
+            tags.push(new_tag(props));
+        }
+
+        let mut unhandled_active_on_load_loops = *active_on_load_loops;
+        for (index, lp) in loops.iter().enumerate() {
+            let is_active_on_load = self.is_loop_active_on_load(index);
+            if lp.is_empty() && !is_active_on_load {
+                continue;
+            }
+            ensure!(index < SLOT_COUNT, "unsupported loop slot {}", index + 1);
+            let Loop {
+                label,
+                start_sample_offset,
+                end_sample_offset,
+                is_start_set,
+                is_end_set,
+                color,
+            } = lp;
+            let mut props = vec![prop(PROP_LOOP, (index + 1).to_string())];
+            for (name, is_set, sample_offset) in [
+                (PROP_START, *is_start_set, *start_sample_offset),
+                (PROP_END, *is_end_set, *end_sample_offset),
+            ] {
+                if is_set {
+                    props.push(prop(name, format_sample_offset(sample_offset)?));
+                } else {
+                    // Only the sentinel value could be restored.
+                    ensure!(
+                        sample_offset.to_bits() == UNSET_SAMPLE_OFFSET.to_bits(),
+                        "unset {name} of loop {slot} has unexpected sample offset {sample_offset}",
+                        slot = index + 1
+                    );
+                }
+            }
+            push_color_and_label(&mut props, *color, label);
+            if is_active_on_load {
+                props.push(prop(PROP_ACTIVE, FLAG_VALUE));
+                unhandled_active_on_load_loops &= !(1 << index);
+            }
+            tags.push(new_tag(props));
+        }
+        ensure!(
+            unhandled_active_on_load_loops == 0,
+            "active on load loops {active_on_load_loops:#b} refer to missing loops"
+        );
+
+        Ok(tags)
+    }
+
+    /// Decodes all information from _gig tags_.
+    ///
+    /// Tags of other facets are ignored. Returns `Ok(None)` if there
+    /// are no tags of facet [`GIGTAG_FACET`].
+    pub fn from_gigtags<'a>(
+        tags: impl IntoIterator<Item = &'a GigTag>,
+    ) -> anyhow::Result<Option<Self>> {
+        let mut main_cue = None;
+        let mut quick_cues = vec![None; SLOT_COUNT];
+        let mut loops = vec![None; SLOT_COUNT];
+        let mut active_on_load_loops = 0;
+        let mut has_tags = false;
+        for tag in tags.into_iter().filter(|tag| is_gigtag(tag)) {
+            has_tags = true;
+            let context = || format!("tag \"{tag}\"");
+            ensure!(!tag.has_label(), "unexpected label in {}", context());
+            let mut props = Props::new(tag.props()).with_context(context)?;
+            let kind = tag.props().first().map(|prop| prop.name.as_str());
+            match kind {
+                Some(PROP_MAIN) => {
+                    ensure!(main_cue.is_none(), "duplicate main cue");
+                    let adjusted_sample_offset = props.take_sample_offset(PROP_MAIN)?;
+                    let default_sample_offset = props.take_sample_offset(PROP_DEFAULT)?;
+                    let is_adjusted = props.take_flag(PROP_ADJUSTED)?;
+                    props.finish().with_context(context)?;
+                    let (Some(adjusted_sample_offset), Some(default_sample_offset)) =
+                        (adjusted_sample_offset, default_sample_offset)
+                    else {
+                        bail!("incomplete main cue in {}", context());
+                    };
+                    main_cue = Some(MainCue {
+                        adjusted_sample_offset,
+                        is_adjusted,
+                        default_sample_offset,
+                    });
+                }
+                Some(PROP_CUE) => {
+                    let index = props.take_slot(PROP_CUE).with_context(context)?;
+                    let quick_cue = QuickCue {
+                        sample_offset: props
+                            .take_sample_offset(PROP_POS)?
+                            .unwrap_or(UNSET_SAMPLE_OFFSET),
+                        color: props.take_color()?.unwrap_or(Color::EMPTY),
+                        label: props.take_label(),
+                    };
+                    props.finish().with_context(context)?;
+                    let slot = &mut quick_cues[index];
+                    ensure!(slot.is_none(), "duplicate quick cue {}", index + 1);
+                    *slot = Some(quick_cue);
+                }
+                Some(PROP_LOOP) => {
+                    let index = props.take_slot(PROP_LOOP).with_context(context)?;
+                    let start_sample_offset = props.take_sample_offset(PROP_START)?;
+                    let end_sample_offset = props.take_sample_offset(PROP_END)?;
+                    let lp = Loop {
+                        is_start_set: start_sample_offset.is_some(),
+                        is_end_set: end_sample_offset.is_some(),
+                        start_sample_offset: start_sample_offset.unwrap_or(UNSET_SAMPLE_OFFSET),
+                        end_sample_offset: end_sample_offset.unwrap_or(UNSET_SAMPLE_OFFSET),
+                        color: props.take_color()?.unwrap_or(Color::EMPTY),
+                        label: props.take_label(),
+                    };
+                    if props.take_flag(PROP_ACTIVE)? {
+                        active_on_load_loops |= 1 << index;
+                    }
+                    props.finish().with_context(context)?;
+                    let slot = &mut loops[index];
+                    ensure!(slot.is_none(), "duplicate loop {}", index + 1);
+                    *slot = Some(lp);
+                }
+                _ => bail!("unknown {}", context()),
+            }
+        }
+        if !has_tags {
+            return Ok(None);
+        }
+        let Some(main_cue) = main_cue else {
+            bail!("missing main cue");
+        };
+        Ok(Some(Self {
+            quick_cues: quick_cues
+                .into_iter()
+                .map(|quick_cue| quick_cue.unwrap_or(QuickCue::EMPTY))
+                .collect(),
+            main_cue,
+            loops: loops
+                .into_iter()
+                .map(|lp| lp.unwrap_or(Loop::EMPTY))
+                .collect(),
+            active_on_load_loops,
+        }))
+    }
+
+    /// Replaces all tags of facet [`GIGTAG_FACET`] in a text field, e.g. a comment.
+    ///
+    /// The remaining text and all other tags are preserved. The new tags are appended.
+    pub fn update_gigtags_in_text(&self, text: &str) -> anyhow::Result<String> {
+        let mut decoded = DecodedTags::<String, String, String, String>::decode_str(text);
+        decoded.tags.retain(|tag| !is_gigtag(tag));
+        decoded.tags.extend(self.to_gigtags()?);
+        Ok(decoded.reencode())
+    }
+
+    /// Decodes all information from the tags in a text field, e.g. a comment.
+    ///
+    /// Returns `Ok(None)` if there are no tags of facet [`GIGTAG_FACET`].
+    pub fn from_gigtags_in_text(text: &str) -> anyhow::Result<Option<Self>> {
+        let decoded = DecodedTags::<String, String, String, String>::decode_str(text);
+        Self::from_gigtags(&decoded.tags)
+    }
+}
+
+fn push_color_and_label(props: &mut Vec<GigTagProperty>, color: Color, label: &str) {
+    if !color.is_empty() {
+        props.push(prop(PROP_COLOR, color.to_string()));
+    }
+    if !label.is_empty() {
+        props.push(prop(PROP_LABEL, label));
+    }
+}
+
+/// Properties of a tag by name that are consumed while parsing.
+struct Props<'a> {
+    values: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> Props<'a> {
+    fn new(props: &'a [GigTagProperty]) -> anyhow::Result<Self> {
+        let mut values = HashMap::with_capacity(props.len());
+        for GigTagProperty { name, value } in props {
+            ensure!(
+                values.insert(name.as_str(), value.as_str()).is_none(),
+                "duplicate property \"{name}\""
+            );
+        }
+        Ok(Self { values })
+    }
+
+    fn take(&mut self, name: &str) -> Option<&'a str> {
+        self.values.remove(name)
+    }
+
+    fn take_slot(&mut self, name: &str) -> anyhow::Result<usize> {
+        let value = self.take(name).unwrap_or_default();
+        // Convert the 1-based slot into a 0-based index.
+        parse_slot(value).map(|slot| slot - 1)
+    }
+
+    fn take_sample_offset(&mut self, name: &str) -> anyhow::Result<Option<f64>> {
+        self.take(name).map(parse_sample_offset).transpose()
+    }
+
+    fn take_flag(&mut self, name: &str) -> anyhow::Result<bool> {
+        self.take(name)
+            .map_or(Ok(false), parse_flag)
+            .with_context(|| format!("property \"{name}\""))
+    }
+
+    fn take_color(&mut self) -> anyhow::Result<Option<Color>> {
+        self.take(PROP_COLOR).map(Color::parse_hex).transpose()
+    }
+
+    fn take_label(&mut self) -> String {
+        self.take(PROP_LABEL).unwrap_or_default().to_owned()
+    }
+
+    fn finish(self) -> anyhow::Result<()> {
+        let Self { values } = self;
+        if let Some(name) = values.keys().next() {
+            bail!("unknown property \"{name}\"");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::performance::cues_and_loops::{
+        CuesAndLoops, Loop, MainCue, QuickCue, SLOT_COUNT, tests::sample,
+    };
+
+    #[test]
+    fn roundtrip() {
+        let cues_and_loops = sample();
+        let tags = cues_and_loops.to_gigtags().unwrap();
+        let encoded = tags.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            encoded,
+            [
+                "enginedj?main=10801.651736871034&default=10798.307617187485&adjusted=1",
+                "enginedj?cue=1&pos=10798.307617187485&color=f4d338&label=Intro",
+                "enginedj?cue=5&pos=5992943.374879633&color=1571e2&label=%20Drop%20%26%20%231%20/%20100%25%20%F0%9F%94%A5%20",
+                "enginedj?cue=7&pos=-0.0000000000006821210263296962&color=80f4d338&label=x",
+                "enginedj?loop=1&start=10798.307617187485&end=236543.7182323144&color=f4d338&label=CueLoop8",
+                "enginedj?loop=4&start=6105666.928690541&end=6331412.339305668&color=1571e2&active=1",
+            ]
+        );
+        let decoded = CuesAndLoops::from_gigtags(&tags).unwrap().unwrap();
+        assert_eq!(decoded, cues_and_loops);
+    }
+
+    #[test]
+    fn roundtrip_empty() {
+        let cues_and_loops = CuesAndLoops {
+            quick_cues: vec![QuickCue::EMPTY; SLOT_COUNT],
+            main_cue: MainCue {
+                adjusted_sample_offset: -1.0,
+                is_adjusted: false,
+                default_sample_offset: -1.0,
+            },
+            loops: vec![Loop::EMPTY; SLOT_COUNT],
+            active_on_load_loops: 0,
+        };
+        let text = cues_and_loops.update_gigtags_in_text("").unwrap();
+        assert_eq!(text, "enginedj?main=-1&default=-1");
+        let decoded = CuesAndLoops::from_gigtags_in_text(&text).unwrap().unwrap();
+        assert_eq!(decoded, cues_and_loops);
+    }
+
+    #[test]
+    fn update_text_preserves_other_content() {
+        let cues_and_loops = sample();
+        let text = "Some comment #FloorFiller enginedj?cue=3&pos=1 wishlist@20220625#For%20you";
+        let updated = cues_and_loops.update_gigtags_in_text(text).unwrap();
+        assert!(
+            updated.starts_with(
+                "Some comment #FloorFiller wishlist@20220625#For%20you enginedj?main="
+            )
+        );
+        assert!(!updated.contains("cue=3"));
+        let decoded = CuesAndLoops::from_gigtags_in_text(&updated)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded, cues_and_loops);
+        // Idempotent.
+        assert_eq!(
+            cues_and_loops.update_gigtags_in_text(&updated).unwrap(),
+            updated
+        );
+    }
+
+    #[test]
+    fn no_tags() {
+        assert!(CuesAndLoops::from_gigtags_in_text("").unwrap().is_none());
+        assert!(
+            CuesAndLoops::from_gigtags_in_text("Some comment #FloorFiller")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reject_invalid_tags() {
+        const MAIN: &str = "enginedj?main=1&default=1";
+        for invalid in [
+            // Missing main cue.
+            "enginedj?cue=1&pos=1",
+            "enginedj?main=1",
+            "enginedj?main=1&default=x",
+            "enginedj?main=1&default=inf",
+            "enginedj?main=1&default=1&adjusted=0",
+            "enginedj?main=1&default=1#Label",
+            "enginedj?default=1&main=1",
+            "enginedj?unknown=1",
+            "enginedj?main=1&default=1&unknown=1",
+        ] {
+            assert!(
+                CuesAndLoops::from_gigtags_in_text(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        for invalid in [
+            "enginedj?cue=0&pos=1",
+            "enginedj?cue=9&pos=1",
+            "enginedj?cue=x&pos=1",
+            "enginedj?cue=1&pos=1&pos=2",
+            "enginedj?cue=1&pos=1 enginedj?cue=1&pos=2",
+            "enginedj?cue=1&color=fff",
+            "enginedj?cue=1&active=1",
+            "enginedj?loop=1&start=1&active=true",
+            "enginedj?loop=1&start=1 enginedj?loop=1&end=2",
+        ] {
+            let text = format!("{MAIN} {invalid}");
+            assert!(CuesAndLoops::from_gigtags_in_text(&text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn reject_lossy_encoding() {
+        let mut cues_and_loops = sample();
+        cues_and_loops.active_on_load_loops = 1 << SLOT_COUNT;
+        assert!(cues_and_loops.to_gigtags().is_err());
+
+        let mut cues_and_loops = sample();
+        cues_and_loops.loops[1].is_end_set = false;
+        cues_and_loops.loops[1].end_sample_offset = 1.0;
+        assert!(cues_and_loops.to_gigtags().is_err());
+    }
+}

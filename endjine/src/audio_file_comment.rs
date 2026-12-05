@@ -1,0 +1,198 @@
+// SPDX-FileCopyrightText: The endjine authors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Reading and writing the comment field of audio files.
+//!
+//! Only a single, format-specific tag is read and written, all other
+//! tags and their contents are preserved:
+//!
+//! | File type             | Tag                        |
+//! |-----------------------|----------------------------|
+//! | MP3, AIFF, WAV        | ID3v2 (`COMM`)             |
+//! | MP4/M4A               | `ilst` (`©cmt`)            |
+//! | FLAC, Ogg Vorbis/Opus | Vorbis comments (`COMMENT`)|
+
+use std::path::Path;
+
+use anyhow::{Context as _, bail};
+use lofty::{
+    config::{ParseOptions, ParsingMode, WriteOptions},
+    file::{AudioFile, FileType},
+    flac::FlacFile,
+    id3::v2::{Frame, Id3v2Tag, Id3v2Version},
+    iff::{aiff::AiffFile, wav::WavFile},
+    mp4::Mp4File,
+    mpeg::MpegFile,
+    ogg::{OggPictureStorage as _, OpusFile, VorbisFile, tag::VorbisComments},
+    prelude::{Accessor as _, TagExt},
+    probe::Probe,
+};
+
+/// Reads the comment of an audio file.
+///
+/// Returns `Ok(None)` if the file has no comment.
+pub fn read_audio_file_comment(path: &Path) -> anyhow::Result<Option<String>> {
+    let tag = read_tag(path)?;
+    Ok(tag.comment())
+}
+
+/// Updates the comment of an audio file.
+///
+/// The closure receives the current comment and returns the new comment.
+/// The file is only written if the comment has changed.
+///
+/// Returns `true` if the file has been modified.
+pub fn update_audio_file_comment(
+    path: &Path,
+    update: impl FnOnce(Option<&str>) -> anyhow::Result<String>,
+) -> anyhow::Result<bool> {
+    let mut tag = read_tag(path)?;
+    let old_comment = tag.comment();
+    let new_comment = update(old_comment.as_deref())?;
+    if old_comment.as_deref() == Some(new_comment.as_str()) {
+        return Ok(false);
+    }
+    tag.set_comment(new_comment);
+    tag.save(path)?;
+    Ok(true)
+}
+
+/// The tag that contains the comment.
+enum CommentTag {
+    Id3v2(Id3v2Tag),
+    Ilst(lofty::mp4::Ilst),
+    VorbisComments(VorbisComments),
+}
+
+fn parse_options() -> ParseOptions {
+    ParseOptions::new()
+        .read_properties(false)
+        .read_cover_art(true)
+        // Fail instead of silently discarding unparsable content
+        // that would get lost when writing the tag.
+        .parsing_mode(ParsingMode::Strict)
+        // Keep all frames as is.
+        .implicit_conversions(false)
+        // Some files contain more than the default 1024 bytes of padding
+        // after the ID3v2 tag, which prevents detecting the file type.
+        .max_junk_bytes(MAX_JUNK_BYTES)
+}
+
+const MAX_JUNK_BYTES: usize = 64 * 1024;
+
+/// `ID3v2` language code for an unknown language.
+const UNKNOWN_LANGUAGE: [u8; 3] = *b"XXX";
+
+fn read_tag(path: &Path) -> anyhow::Result<CommentTag> {
+    // Falls back to the file extension if guessing from the contents fails.
+    let probe = Probe::open(path)
+        .context("open file")?
+        .options(parse_options())
+        .guess_file_type()
+        .context("guess file type")?;
+    let Some(file_type) = probe.file_type() else {
+        bail!("unknown file type");
+    };
+    let mut reader = probe.into_inner();
+    let options = parse_options();
+    let tag = match file_type {
+        FileType::Mpeg => {
+            let mut file = MpegFile::read_from(&mut reader, options)?;
+            CommentTag::Id3v2(file.remove_id3v2().unwrap_or_default())
+        }
+        FileType::Aiff => {
+            let mut file = AiffFile::read_from(&mut reader, options)?;
+            CommentTag::Id3v2(file.remove_id3v2().unwrap_or_default())
+        }
+        FileType::Wav => {
+            let mut file = WavFile::read_from(&mut reader, options)?;
+            CommentTag::Id3v2(file.remove_id3v2().unwrap_or_default())
+        }
+        FileType::Mp4 => {
+            let mut file = Mp4File::read_from(&mut reader, options)?;
+            CommentTag::Ilst(file.remove_ilst().unwrap_or_default())
+        }
+        FileType::Flac => {
+            let mut file = FlacFile::read_from(&mut reader, options)?;
+            let mut tag = file.remove_vorbis_comments().unwrap_or_default();
+            // The pictures of a FLAC file are stored separately from the
+            // Vorbis comments and would get lost when saving only the tag.
+            for (picture, info) in file.remove_pictures() {
+                tag.insert_picture(picture, Some(info))
+                    .context("preserve picture")?;
+            }
+            CommentTag::VorbisComments(tag)
+        }
+        FileType::Vorbis => {
+            let mut file = VorbisFile::read_from(&mut reader, options)?;
+            CommentTag::VorbisComments(file.remove_vorbis_comments())
+        }
+        FileType::Opus => {
+            let mut file = OpusFile::read_from(&mut reader, options)?;
+            CommentTag::VorbisComments(file.remove_vorbis_comments())
+        }
+        unsupported => bail!("unsupported file type {unsupported:?}"),
+    };
+    Ok(tag)
+}
+
+impl CommentTag {
+    fn comment(&self) -> Option<String> {
+        match self {
+            Self::Id3v2(tag) => tag.comment(),
+            Self::Ilst(tag) => tag.comment(),
+            Self::VorbisComments(tag) => tag.comment(),
+        }
+        .map(Into::into)
+    }
+
+    fn set_comment(&mut self, comment: String) {
+        match self {
+            Self::Id3v2(tag) => {
+                tag.set_comment(comment);
+                fix_invalid_languages(tag);
+            }
+            Self::Ilst(tag) => tag.set_comment(comment),
+            Self::VorbisComments(tag) => tag.set_comment(comment),
+        }
+    }
+
+    fn save(&self, path: &Path) -> anyhow::Result<()> {
+        let write_options = WriteOptions::new()
+            .parse_options(parse_options())
+            // Fail instead of replacing unsupported characters.
+            .lossy_text_encoding(false);
+        match self {
+            Self::Id3v2(tag) => {
+                // Preserve the version, ID3v2.2 could not be written.
+                let use_id3v23 = tag.original_version() == Id3v2Version::V3;
+                save_tag(tag, path, write_options.clone().use_id3v23(use_id3v23))
+            }
+            Self::Ilst(tag) => save_tag(tag, path, write_options),
+            Self::VorbisComments(tag) => save_tag(tag, path, write_options),
+        }
+    }
+}
+
+/// Replaces invalid language codes, which would prevent writing the tag.
+///
+/// Some files contain frames with a language code that is not
+/// made of 3 ASCII letters, e.g. `\0\0\0`.
+fn fix_invalid_languages(tag: &mut Id3v2Tag) {
+    tag.retain_mut(|frame| {
+        let language = match frame {
+            Frame::Comment(frame) => &mut frame.language,
+            Frame::UnsynchronizedText(frame) => &mut frame.language,
+            _ => return true,
+        };
+        if !language.iter().all(u8::is_ascii_alphabetic) {
+            log::debug!("Replacing invalid language {language:?} with {UNKNOWN_LANGUAGE:?}");
+            *language = UNKNOWN_LANGUAGE;
+        }
+        true
+    });
+}
+
+fn save_tag(tag: &impl TagExt, path: &Path, write_options: WriteOptions) -> anyhow::Result<()> {
+    tag.save_to_path(path, write_options).context("save tag")
+}

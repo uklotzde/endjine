@@ -1,0 +1,250 @@
+// SPDX-FileCopyrightText: The endjine authors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Synchronize quick cues, main cue, and loops with the comment of audio files.
+
+use std::path::Path;
+
+use anyhow::{Context as _, ensure};
+use sqlx::{FromRow, SqliteConnection, SqliteExecutor};
+use tokio::task::block_in_place;
+
+use crate::{
+    CuesAndLoops, LibraryPath, PerformanceData, TrackId, read_audio_file_comment,
+    update_audio_file_comment,
+};
+
+/// Summary of a batch operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncCuesAndLoopsSummary {
+    /// Number of updated tracks.
+    pub updated: usize,
+
+    /// Number of tracks that are already up to date.
+    pub unchanged: usize,
+
+    /// Number of skipped tracks, see log messages for details.
+    pub skipped: usize,
+
+    /// Number of failed tracks, see log messages for details.
+    pub failed: usize,
+}
+
+#[derive(Debug, FromRow)]
+#[sqlx(rename_all = "camelCase")]
+struct TrackRow {
+    id: TrackId,
+    path: String,
+    quick_cues: Option<Vec<u8>>,
+    loops: Option<Vec<u8>>,
+    active_on_load_loops: Option<i64>,
+    is_analyzed: bool,
+}
+
+impl TrackRow {
+    async fn fetch_all(executor: impl SqliteExecutor<'_>) -> sqlx::Result<Vec<Self>> {
+        sqlx::query_as(
+            r#"SELECT "Track"."id","Track"."path","quickCues","loops","activeOnLoadLoops",
+            (COALESCE(length("trackData"),0)>0) AS "isAnalyzed"
+            FROM "Track" JOIN "PerformanceData" ON "PerformanceData"."trackId"="Track"."id"
+            WHERE "Track"."path" IS NOT NULL ORDER BY "Track"."id""#,
+        )
+        .fetch_all(executor)
+        .await
+    }
+
+    /// Decodes the current data.
+    ///
+    /// Returns `Ok(None)` if not available, i.e. if the track has not been analyzed yet.
+    fn decode(&self) -> anyhow::Result<Option<CuesAndLoops>> {
+        let Self {
+            quick_cues,
+            loops,
+            active_on_load_loops,
+            is_analyzed,
+            ..
+        } = self;
+        let (Some(quick_cues), Some(loops)) = (quick_cues, loops) else {
+            return Ok(None);
+        };
+        if !is_analyzed || quick_cues.is_empty() || loops.is_empty() {
+            return Ok(None);
+        }
+        CuesAndLoops::decode(quick_cues, loops, *active_on_load_loops).map(Some)
+    }
+}
+
+enum Outcome {
+    Updated,
+    Unchanged,
+    Skipped,
+}
+
+impl SyncCuesAndLoopsSummary {
+    fn add(&mut self, track_id: TrackId, file_path: &Path, result: anyhow::Result<Outcome>) {
+        match result {
+            Ok(Outcome::Updated) => self.updated += 1,
+            Ok(Outcome::Unchanged) => self.unchanged += 1,
+            Ok(Outcome::Skipped) => self.skipped += 1,
+            Err(err) => {
+                log::warn!(
+                    "Track {track_id} with file \"{file_path}\": {err:#}",
+                    file_path = file_path.display()
+                );
+                self.failed += 1;
+            }
+        }
+    }
+}
+
+/// Ensures that the data could be restored losslessly from the tags.
+fn verify_restorable(cues_and_loops: &CuesAndLoops) -> anyhow::Result<()> {
+    let tags = cues_and_loops.to_gigtags()?;
+    let restored = CuesAndLoops::from_gigtags(&tags)?.context("no tags")?;
+    ensure!(
+        restored == *cues_and_loops,
+        "mismatching data after decoding tags"
+    );
+    let columns = restored.encode()?;
+    let decoded = CuesAndLoops::decode(
+        &columns.quick_cues,
+        &columns.loops,
+        Some(columns.active_on_load_loops),
+    )?;
+    ensure!(
+        decoded == restored,
+        "mismatching data after re-encoding columns"
+    );
+    Ok(())
+}
+
+/// Exports quick cues, main cue, and loops from the database into
+/// the comment of the audio files.
+///
+/// All existing tags of facet [`crate::GIGTAG_FACET`] in the comment
+/// are replaced. The database is not modified.
+///
+/// Tracks that have not been analyzed yet are skipped.
+///
+/// With `dry_run` no files are modified.
+pub async fn export_cues_and_loops_to_file_tags(
+    executor: impl SqliteExecutor<'_>,
+    library_path: &LibraryPath,
+    dry_run: bool,
+) -> sqlx::Result<SyncCuesAndLoopsSummary> {
+    let rows = TrackRow::fetch_all(executor).await?;
+    let mut summary = SyncCuesAndLoopsSummary::default();
+    for row in rows {
+        let file_path = library_path.resolve_track_path(&row.path).to_path();
+        let result = block_in_place(|| export_track(&row, &file_path, dry_run));
+        summary.add(row.id, &file_path, result);
+    }
+    Ok(summary)
+}
+
+fn export_track(row: &TrackRow, file_path: &Path, dry_run: bool) -> anyhow::Result<Outcome> {
+    let Some(cues_and_loops) = row.decode().context("decode database")? else {
+        log::debug!("Skipping track {track_id}: Not analyzed", track_id = row.id);
+        return Ok(Outcome::Skipped);
+    };
+    verify_restorable(&cues_and_loops)?;
+    let update_comment =
+        |comment: Option<&str>| cues_and_loops.update_gigtags_in_text(comment.unwrap_or_default());
+    let updated = if dry_run {
+        let old_comment = read_audio_file_comment(file_path)?;
+        let new_comment = update_comment(old_comment.as_deref())?;
+        old_comment.as_deref() != Some(new_comment.as_str())
+    } else {
+        update_audio_file_comment(file_path, update_comment)?
+    };
+    if updated {
+        log::debug!(
+            "Exported to file \"{file_path}\" of track {track_id}",
+            file_path = file_path.display(),
+            track_id = row.id
+        );
+        Ok(Outcome::Updated)
+    } else {
+        Ok(Outcome::Unchanged)
+    }
+}
+
+/// Restores quick cues, main cue, and loops in the database from
+/// the comment of the audio files.
+///
+/// Replaces all quick cues, the main cue, and all loops of tracks with
+/// tags of facet [`crate::GIGTAG_FACET`] in the comment of their audio file.
+/// Tracks without those tags are not modified.
+///
+/// Tracks that have not been analyzed yet are skipped.
+///
+/// Should be executed within a transaction. With `dry_run` the database
+/// is not modified.
+pub async fn restore_cues_and_loops_from_file_tags(
+    connection: &mut SqliteConnection,
+    library_path: &LibraryPath,
+    dry_run: bool,
+) -> sqlx::Result<SyncCuesAndLoopsSummary> {
+    // All rows must be fetched in advance before modifying the database.
+    let rows = TrackRow::fetch_all(&mut *connection).await?;
+    let mut summary = SyncCuesAndLoopsSummary::default();
+    for row in rows {
+        let file_path = library_path.resolve_track_path(&row.path).to_path();
+        let result = match block_in_place(|| prepare_restore_track(&row, &file_path)) {
+            Ok(Some(cues_and_loops)) => {
+                restore_track(&mut *connection, &row, &cues_and_loops, dry_run).await
+            }
+            Ok(None) => Ok(Outcome::Skipped),
+            Err(err) => Err(err),
+        };
+        summary.add(row.id, &file_path, result);
+    }
+    Ok(summary)
+}
+
+/// Reads and decodes the tags from the file.
+///
+/// Returns `Ok(None)` if the track should be skipped.
+fn prepare_restore_track(row: &TrackRow, file_path: &Path) -> anyhow::Result<Option<CuesAndLoops>> {
+    let Some(comment) = read_audio_file_comment(file_path)? else {
+        log::debug!("Skipping track {track_id}: No comment", track_id = row.id);
+        return Ok(None);
+    };
+    let Some(cues_and_loops) =
+        CuesAndLoops::from_gigtags_in_text(&comment).context("decode tags")?
+    else {
+        log::debug!("Skipping track {track_id}: No tags", track_id = row.id);
+        return Ok(None);
+    };
+    if !row.is_analyzed {
+        log::warn!(
+            "Skipping track {track_id} with file \"{file_path}\": Not analyzed",
+            track_id = row.id,
+            file_path = file_path.display()
+        );
+        return Ok(None);
+    }
+    Ok(Some(cues_and_loops))
+}
+
+async fn restore_track(
+    connection: &mut SqliteConnection,
+    row: &TrackRow,
+    cues_and_loops: &CuesAndLoops,
+    dry_run: bool,
+) -> anyhow::Result<Outcome> {
+    // Overwrite undecodable data.
+    let current = row.decode().ok().flatten();
+    if current.as_ref() == Some(cues_and_loops) {
+        return Ok(Outcome::Unchanged);
+    }
+    let columns = cues_and_loops.encode()?;
+    if !dry_run {
+        let updated = PerformanceData::update_cues_and_loops(connection, row.id, &columns)
+            .await
+            .context("update database")?;
+        ensure!(updated, "not found");
+    }
+    log::debug!("Restored track {track_id}", track_id = row.id);
+    Ok(Outcome::Updated)
+}
