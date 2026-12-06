@@ -17,6 +17,9 @@ pub use self::cues_and_loops::{
 mod gigtags;
 pub use self::gigtags::{GIGTAG_FACET, GigTag, is_gigtag};
 
+mod track_data;
+pub use self::track_data::decode_track_data_sample_rate;
+
 #[derive(Debug, Clone, FromRow)]
 #[sqlx(rename_all = "camelCase")]
 pub struct PerformanceData {

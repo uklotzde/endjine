@@ -14,7 +14,7 @@ use tokio::task::block_in_place;
 
 use crate::{
     CuesAndLoops, FileWriteMode, PerformanceData, TrackFileResolver, TrackId,
-    read_audio_file_comment, update_audio_file_comment,
+    decode_track_data_sample_rate, read_audio_file_comment, update_audio_file_comment,
 };
 
 /// Summary of a batch operation.
@@ -53,19 +53,39 @@ struct TrackRow {
     quick_cues: Option<Vec<u8>>,
     loops: Option<Vec<u8>>,
     active_on_load_loops: Option<i64>,
-    is_analyzed: bool,
+    track_data: Option<Vec<u8>>,
 }
 
 impl TrackRow {
     async fn fetch_all(executor: impl SqliteExecutor<'_>) -> sqlx::Result<Vec<Self>> {
         sqlx::query_as(
-            r#"SELECT "Track"."id","Track"."path","quickCues","loops","activeOnLoadLoops",
-            (COALESCE(length("trackData"),0)>0) AS "isAnalyzed"
+            r#"SELECT "Track"."id","Track"."path","quickCues","loops","activeOnLoadLoops","trackData"
             FROM "Track" JOIN "PerformanceData" ON "PerformanceData"."trackId"="Track"."id"
             WHERE "Track"."path" IS NOT NULL ORDER BY "Track"."id""#,
         )
         .fetch_all(executor)
         .await
+    }
+
+    fn is_analyzed(&self) -> bool {
+        self.track_data
+            .as_ref()
+            .is_some_and(|track_data| !track_data.is_empty())
+    }
+
+    /// Decodes the sample rate for informational purposes.
+    ///
+    /// Returns `None` if not available or undecodable.
+    fn sample_rate(&self) -> Option<f64> {
+        let track_data = self.track_data.as_deref().filter(|data| !data.is_empty())?;
+        decode_track_data_sample_rate(track_data)
+            .inspect_err(|err| {
+                log::warn!(
+                    "Track {track_id}: Failed to decode sample rate: {err:#}",
+                    track_id = self.id
+                );
+            })
+            .ok()
     }
 
     /// Decodes the current data.
@@ -76,13 +96,12 @@ impl TrackRow {
             quick_cues,
             loops,
             active_on_load_loops,
-            is_analyzed,
             ..
         } = self;
         let (Some(quick_cues), Some(loops)) = (quick_cues, loops) else {
             return Ok(None);
         };
-        if !is_analyzed || quick_cues.is_empty() || loops.is_empty() {
+        if !self.is_analyzed() || quick_cues.is_empty() || loops.is_empty() {
             return Ok(None);
         }
         CuesAndLoops::decode(quick_cues, loops, *active_on_load_loops).map(Some)
@@ -128,8 +147,11 @@ impl SyncCuesAndLoopsSummary {
 }
 
 /// Ensures that the data could be restored losslessly from the tags.
-fn verify_restorable(cues_and_loops: &CuesAndLoops) -> anyhow::Result<()> {
-    let tags = cues_and_loops.to_gigtags()?;
+fn verify_restorable(
+    cues_and_loops: &CuesAndLoops,
+    sample_rate: Option<f64>,
+) -> anyhow::Result<()> {
+    let tags = cues_and_loops.to_gigtags(sample_rate)?;
     let restored = CuesAndLoops::from_gigtags(&tags)?.context("no tags")?;
     ensure!(
         restored == *cues_and_loops,
@@ -193,9 +215,11 @@ fn export_track(
         log::debug!("Skipping track {track_id}: Not analyzed", track_id = row.id);
         return Ok(Outcome::Skipped);
     };
-    verify_restorable(&cues_and_loops)?;
-    let update_comment =
-        |comment: Option<&str>| cues_and_loops.update_gigtags_in_text(comment.unwrap_or_default());
+    let sample_rate = row.sample_rate();
+    verify_restorable(&cues_and_loops, sample_rate)?;
+    let update_comment = |comment: Option<&str>| {
+        cues_and_loops.update_gigtags_in_text(comment.unwrap_or_default(), sample_rate)
+    };
     let updated = if dry_run {
         let old_comment = read_audio_file_comment(file_path)?;
         let new_comment = update_comment(old_comment.as_deref())?;
@@ -272,7 +296,7 @@ fn prepare_restore_track(row: &TrackRow, file_path: &Path) -> anyhow::Result<Opt
         log::debug!("Skipping track {track_id}: No tags", track_id = row.id);
         return Ok(None);
     };
-    if !row.is_analyzed {
+    if !row.is_analyzed() {
         log::warn!(
             "Skipping track {track_id} with file \"{file_path}\": Not analyzed",
             track_id = row.id,

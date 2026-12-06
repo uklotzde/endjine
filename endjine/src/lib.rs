@@ -50,7 +50,7 @@ pub use self::pack::{Pack, PackId, PackUuid};
 mod performance;
 pub use self::performance::{
     Color, CuesAndLoops, CuesAndLoopsColumns, GIGTAG_FACET, GigTag, Loop, MainCue, PerformanceData,
-    QuickCue, SLOT_COUNT, UNSET_SAMPLE_OFFSET, is_gigtag,
+    QuickCue, SLOT_COUNT, UNSET_SAMPLE_OFFSET, decode_track_data_sample_rate, is_gigtag,
 };
 
 mod playlist;
