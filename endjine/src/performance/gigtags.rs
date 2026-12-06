@@ -11,7 +11,7 @@
 //! - Main cue (always present):
 //!   `enginedj?main=<adjusted>[&at=<m:ss>]&default=<default>[&adjusted=1]`
 //! - Quick cue in slot `n` (1-based, only if not empty):
-//!   `enginedj?cue=<n>[&at=<m:ss>][&pos=<offset>][&color=<hex>][&label=<text>]`
+//!   `enginedj?cue=<n>[&at=<m:ss>][&sample=<offset>][&color=<hex>][&label=<text>]`
 //! - Loop in slot `n` (1-based, only if not empty):
 //!   `enginedj?loop=<n>[&at=<m:ss>-<m:ss>][&start=<offset>][&end=<offset>][&color=<hex>][&label=<text>][&active=1]`
 //!
@@ -50,7 +50,7 @@ const PROP_MAIN: &str = "main";
 const PROP_DEFAULT: &str = "default";
 const PROP_ADJUSTED: &str = "adjusted";
 const PROP_CUE: &str = "cue";
-const PROP_POS: &str = "pos";
+const PROP_SAMPLE: &str = "sample";
 const PROP_LOOP: &str = "loop";
 const PROP_START: &str = "start";
 const PROP_END: &str = "end";
@@ -172,7 +172,7 @@ impl CuesAndLoops {
             let mut props = vec![prop(PROP_CUE, (index + 1).to_string())];
             if quick_cue.is_set() {
                 push_at(&mut props, sample_rate, &[Some(*sample_offset)]);
-                props.push(prop(PROP_POS, format_sample_offset(*sample_offset)?));
+                props.push(prop(PROP_SAMPLE, format_sample_offset(*sample_offset)?));
             }
             push_color_and_label(&mut props, *color, label);
             tags.push(new_tag(props));
@@ -274,7 +274,7 @@ impl CuesAndLoops {
                     let index = props.take_slot(PROP_CUE).with_context(context)?;
                     let quick_cue = QuickCue {
                         sample_offset: props
-                            .take_sample_offset(PROP_POS)?
+                            .take_sample_offset(PROP_SAMPLE)?
                             .unwrap_or(UNSET_SAMPLE_OFFSET),
                         color: props.take_color()?.unwrap_or(Color::EMPTY),
                         label: props.take_label(),
@@ -489,9 +489,9 @@ mod tests {
             encoded,
             [
                 "enginedj?main=10801.651736871034&at=0:00&default=10798.307617187485&adjusted=1",
-                "enginedj?cue=1&at=0:00&pos=10798.307617187485&color=f4d338&label=Intro",
-                "enginedj?cue=5&at=2:15&pos=5992943.374879633&color=1571e2&label=%20Drop%20%26%20%231%20/%20100%25%20%F0%9F%94%A5%20",
-                "enginedj?cue=7&at=0:00&pos=-0.0000000000006821210263296962&color=80f4d338&label=x",
+                "enginedj?cue=1&at=0:00&sample=10798.307617187485&color=f4d338&label=Intro",
+                "enginedj?cue=5&at=2:15&sample=5992943.374879633&color=1571e2&label=%20Drop%20%26%20%231%20/%20100%25%20%F0%9F%94%A5%20",
+                "enginedj?cue=7&at=0:00&sample=-0.0000000000006821210263296962&color=80f4d338&label=x",
                 "enginedj?loop=1&at=0:00-0:05&start=10798.307617187485&end=236543.7182323144&color=f4d338&label=CueLoop8",
                 "enginedj?loop=4&at=2:18-2:23&start=6105666.928690541&end=6331412.339305668&color=1571e2&active=1",
             ]
@@ -551,10 +551,10 @@ mod tests {
 
     #[test]
     fn ignore_informational_positions() {
-        let text = "enginedj?main=1&at=whatever&default=1 enginedj?cue=1&pos=2&at=9:99 enginedj?loop=1&at=&start=3";
+        let text = "enginedj?main=1&at=whatever&default=1 enginedj?cue=1&sample=2&at=9:99 enginedj?loop=1&at=&start=3";
         let decoded = CuesAndLoops::from_gigtags_in_text(text).unwrap().unwrap();
         let expected = CuesAndLoops::from_gigtags_in_text(
-            "enginedj?main=1&default=1 enginedj?cue=1&pos=2 enginedj?loop=1&start=3",
+            "enginedj?main=1&default=1 enginedj?cue=1&sample=2 enginedj?loop=1&start=3",
         )
         .unwrap()
         .unwrap();
@@ -584,7 +584,7 @@ mod tests {
     #[test]
     fn update_text_preserves_other_content() {
         let cues_and_loops = sample();
-        let text = "Some comment #FloorFiller enginedj?cue=3&pos=1 wishlist@20220625#For%20you";
+        let text = "Some comment #FloorFiller enginedj?cue=3&sample=1 wishlist@20220625#For%20you";
         let updated = cues_and_loops
             .update_gigtags_in_text(text, Some(SAMPLE_RATE))
             .unwrap();
@@ -622,7 +622,7 @@ mod tests {
         const MAIN: &str = "enginedj?main=1&default=1";
         for invalid in [
             // Missing main cue.
-            "enginedj?cue=1&pos=1",
+            "enginedj?cue=1&sample=1",
             "enginedj?main=1",
             "enginedj?main=1&default=x",
             "enginedj?main=1&default=inf",
@@ -638,11 +638,13 @@ mod tests {
             );
         }
         for invalid in [
-            "enginedj?cue=0&pos=1",
-            "enginedj?cue=9&pos=1",
-            "enginedj?cue=x&pos=1",
-            "enginedj?cue=1&pos=1&pos=2",
-            "enginedj?cue=1&pos=1 enginedj?cue=1&pos=2",
+            "enginedj?cue=0&sample=1",
+            "enginedj?cue=9&sample=1",
+            "enginedj?cue=x&sample=1",
+            "enginedj?cue=1&sample=1&sample=2",
+            "enginedj?cue=1&sample=1 enginedj?cue=1&sample=2",
+            // Renamed property.
+            "enginedj?cue=1&pos=1",
             "enginedj?cue=1&color=fff",
             "enginedj?cue=1&active=1",
             "enginedj?loop=1&start=1&active=true",
