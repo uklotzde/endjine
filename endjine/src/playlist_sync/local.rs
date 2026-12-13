@@ -3,7 +3,9 @@
 
 //! Tracks of the local Engine DJ library for synchronization.
 
-use futures_util::TryStreamExt as _;
+use std::collections::HashMap;
+
+use futures_util::{TryStreamExt as _, future};
 use sqlx::{FromRow, SqliteConnection, SqliteExecutor};
 
 use anyhow::{Context as _, bail};
@@ -233,19 +235,32 @@ pub(crate) async fn load_local_playlist(
     playlist_id: PlaylistId,
 ) -> sqlx::Result<Vec<LocalPlaylistItem>> {
     let entries = PlaylistEntity::load_list(&mut *connection, playlist_id).await?;
-    let mut items = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let track_ref = entry.track_ref();
-        let row = sqlx::query_as::<_, TrackRow>(select_tracks!(
-            r#"WHERE "originDatabaseUuid"=?1 AND "originTrackId"=?2"#
-        ))
-        .bind(track_ref.db_uuid)
-        .bind(track_ref.id)
-        .fetch_optional(&mut *connection)
-        .await?;
-        items.push(row.map_or(LocalPlaylistItem::Missing(track_ref), |row| {
-            LocalPlaylistItem::Track(row.into())
-        }));
-    }
+    // Track rows of multiple origin databases might share the same
+    // reference. Keep the first one, like a single lookup would.
+    let mut tracks = HashMap::<OriginTrackRef, LocalTrack>::with_capacity(entries.len());
+    sqlx::query_as::<_, TrackRow>(concat!(
+        r#"SELECT "Track"."originDatabaseUuid","Track"."originTrackId","Track"."path","Track"."uri","Track"."title","Track"."artist","Track"."album","Track"."remixer","Track"."length" "#,
+        r#"FROM "PlaylistEntity" JOIN "Track" "#,
+        r#"ON "Track"."originDatabaseUuid"="PlaylistEntity"."databaseUuid" AND "Track"."originTrackId"="PlaylistEntity"."trackId" "#,
+        r#"WHERE "PlaylistEntity"."listId"=?1 ORDER BY "Track"."id""#
+    ))
+    .bind(playlist_id)
+    .fetch(&mut *connection)
+    .try_for_each(|row| {
+        let track = LocalTrack::from(row);
+        tracks.entry(track.track_ref).or_insert(track);
+        future::ready(Ok(()))
+    })
+    .await?;
+    let items = entries
+        .into_iter()
+        .map(|entry| {
+            let track_ref = entry.track_ref();
+            tracks.get(&track_ref).cloned().map_or(
+                LocalPlaylistItem::Missing(track_ref),
+                LocalPlaylistItem::Track,
+            )
+        })
+        .collect();
     Ok(items)
 }

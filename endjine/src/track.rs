@@ -117,7 +117,7 @@ impl TrackRef {
 }
 
 /// References a track within its origin database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OriginTrackRef {
     pub id: TrackId,
     pub db_uuid: DbUuid,
