@@ -3,7 +3,7 @@
 
 //! Report of a synchronization for manual post-processing.
 
-use std::{collections::HashSet, path::Path};
+use std::{collections::HashSet, fmt, hash::Hash, path::Path};
 
 use serde::Serialize;
 
@@ -161,18 +161,21 @@ pub struct SideChanges {
 impl SideChanges {
     /// Compares the current and the target contents of a side.
     #[must_use]
-    pub fn between(current: &[String], target: &[String]) -> Self {
+    pub fn between<K>(current: &[K], target: &[K]) -> Self
+    where
+        K: Eq + Hash + fmt::Display,
+    {
         let current_set = current.iter().collect::<HashSet<_>>();
         let target_set = target.iter().collect::<HashSet<_>>();
         let added = target
             .iter()
             .filter(|key| !current_set.contains(key))
-            .cloned()
+            .map(ToString::to_string)
             .collect();
         let removed = current
             .iter()
             .filter(|key| !target_set.contains(key))
-            .cloned()
+            .map(ToString::to_string)
             .collect();
         let reordered = !current
             .iter()

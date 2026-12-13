@@ -3,7 +3,7 @@
 
 //! Bidirectional synchronization of a local playlist with a Spotify playlist.
 
-use std::{cell::OnceCell, collections::HashSet};
+use std::{cell::OnceCell, collections::HashSet, fmt};
 
 use anyhow::{Context as _, bail, ensure};
 use itertools::Itertools as _;
@@ -27,10 +27,36 @@ use super::{
     model::{PlayableItem, PlaylistItem, Track},
 };
 
-/// Prefix of keys for unavailable items in a Spotify playlist.
-///
-/// These items have no URI and are only identified by their position.
-const UNAVAILABLE_KEY_PREFIX: &str = "#unavailable:";
+/// Identifies an item of the Spotify playlist.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RemoteKey {
+    /// An item with a URI.
+    Uri(String),
+
+    /// An unavailable item without a URI.
+    ///
+    /// Only identified by its position when reading the playlist. It is
+    /// never removed or inserted, i.e. only moved along with other items.
+    Unavailable { position: usize },
+}
+
+impl RemoteKey {
+    fn uri(&self) -> Option<&str> {
+        match self {
+            Self::Uri(uri) => Some(uri),
+            Self::Unavailable { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for RemoteKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uri(uri) => f.write_str(uri),
+            Self::Unavailable { position } => write!(f, "unavailable:{position}"),
+        }
+    }
+}
 
 /// Parameters of a synchronization.
 #[derive(Debug, Clone)]
@@ -140,7 +166,7 @@ struct RemoteTrack {
 
 /// A unique entry of the Spotify playlist.
 struct RemoteEntry {
-    key: String,
+    key: RemoteKey,
     /// Only for synchronizable tracks.
     track: Option<RemoteTrack>,
     report: ReportTrack,
@@ -164,10 +190,10 @@ impl Entries {
             }
         }
         for entry in &mut self.remote {
-            if entry.track.is_some() {
+            if let Some(RemoteTrack { track, .. }) = &entry.track {
                 entry
                     .status
-                    .apply_mapping(mappings.find_by_remote(&entry.key));
+                    .apply_mapping(mappings.find_by_remote(&track.uri));
             }
         }
     }
@@ -238,8 +264,10 @@ pub async fn sync_spotify_playlist(
         .iter()
         .map(|entry| entry.key.clone())
         .collect::<Vec<_>>();
-    let local_target_keys = target_keys(&plan.local_target, Side::Local);
-    let remote_target_keys = target_keys(&plan.remote_target, Side::Remote);
+    let local_target_keys = target_keys(&plan.local_target, |pair| pair.local.clone());
+    let remote_target_keys = target_keys(&plan.remote_target, |pair| {
+        RemoteKey::Uri(pair.remote.clone())
+    });
     let local_target_refs = local_track_refs(&local_target_keys, &entries, library.as_ref())?;
     let remote_edits = plan_remote_edits(&remote_current_keys, &remote_target_keys)?;
 
@@ -297,7 +325,7 @@ async fn read_playlists(
     client: &mut SpotifyClient,
     params: &SpotifySyncParams<'_>,
     remote_duplicates: &mut Vec<ReportTrack>,
-) -> anyhow::Result<(Entries, Vec<String>, String)> {
+) -> anyhow::Result<(Entries, Vec<RemoteKey>, String)> {
     let SpotifySyncParams {
         local_playlist_id,
         spotify_playlist_id,
@@ -398,7 +426,10 @@ fn match_within_playlists(
             .remote
             .iter()
             .filter(|remote| remote.status.is_open())
-            .filter_map(|remote| Some((&remote.key, &remote.track.as_ref()?.metadata)))
+            .filter_map(|remote| {
+                let RemoteTrack { track, metadata } = remote.track.as_ref()?;
+                Some((&track.uri, metadata))
+            })
             .unzip();
         if let MatchOutcome::Matched { index, score } =
             select_best_match(&metadata, candidates, thresholds)
@@ -602,30 +633,48 @@ fn local_track_refs(
 
 /// Plans the edit operations for the Spotify playlist.
 ///
-/// Unavailable items must never be removed or inserted.
+/// Items are removed and inserted by their URI. Unavailable items
+/// without a URI must never be removed or inserted.
 fn plan_remote_edits(
-    current_keys: &[String],
-    target_keys: &[String],
+    current_keys: &[RemoteKey],
+    target_keys: &[RemoteKey],
 ) -> anyhow::Result<Vec<ListEdit<String>>> {
-    let edits = plan_list_edits(current_keys, target_keys, MAX_ITEMS_PER_REQUEST);
-    for edit in &edits {
-        let keys = match edit {
-            ListEdit::Remove { items } | ListEdit::Insert { items, .. } => items.as_slice(),
-            ListEdit::Move { .. } => &[],
-        };
-        if let Some(key) = keys
-            .iter()
-            .find(|key| key.starts_with(UNAVAILABLE_KEY_PREFIX))
-        {
-            bail!("unexpected modification of unavailable Spotify playlist item {key}");
-        }
-    }
-    Ok(edits)
+    let uris = |keys: Vec<RemoteKey>| {
+        keys.into_iter()
+            .map(|key| match key {
+                RemoteKey::Uri(uri) => Ok(uri),
+                RemoteKey::Unavailable { position } => {
+                    bail!(
+                        "unexpected modification of unavailable Spotify playlist item #{position}"
+                    )
+                }
+            })
+            .collect::<anyhow::Result<Vec<_>>>()
+    };
+    plan_list_edits(current_keys, target_keys, MAX_ITEMS_PER_REQUEST)
+        .into_iter()
+        .map(|edit| match edit {
+            ListEdit::Remove { items } => Ok(ListEdit::Remove {
+                items: uris(items)?,
+            }),
+            ListEdit::Move {
+                from,
+                insert_before,
+            } => Ok(ListEdit::Move {
+                from,
+                insert_before,
+            }),
+            ListEdit::Insert { position, items } => Ok(ListEdit::Insert {
+                position,
+                items: uris(items)?,
+            }),
+        })
+        .collect()
 }
 
-fn side_items<'a>(
-    entries: impl Iterator<Item = (&'a String, &'a Status)>,
-) -> Vec<SideItem<PairKey, String>> {
+fn side_items<'a, K: Clone + 'a>(
+    entries: impl Iterator<Item = (&'a K, &'a Status)>,
+) -> Vec<SideItem<PairKey, K>> {
     entries
         .map(|(key, status)| {
             status.pair().map_or_else(
@@ -636,11 +685,11 @@ fn side_items<'a>(
         .collect()
 }
 
-fn target_keys(items: &[SideItem<PairKey, String>], side: Side) -> Vec<String> {
+fn target_keys<K: Clone>(items: &[SideItem<PairKey, K>], paired: impl Fn(&PairKey) -> K) -> Vec<K> {
     items
         .iter()
         .map(|item| match item {
-            SideItem::Paired(pair) => pair.get(side).to_owned(),
+            SideItem::Paired(pair) => paired(pair),
             SideItem::Unpaired(key) => key.clone(),
         })
         .collect()
@@ -682,7 +731,7 @@ async fn apply_changes(
     mut snapshot_id: String,
     local_target: Option<(Vec<OriginTrackRef>, &[String])>,
     remote_edits: Vec<ListEdit<String>>,
-    remote_target_keys: &[String],
+    remote_target_keys: &[RemoteKey],
 ) -> anyhow::Result<String> {
     let SpotifySyncParams {
         local_playlist_path,
@@ -745,7 +794,7 @@ async fn apply_changes(
 fn remote_entries(
     items: &[PlaylistItem],
     duplicates: &mut Vec<ReportTrack>,
-) -> (Vec<String>, Vec<RemoteEntry>) {
+) -> (Vec<RemoteKey>, Vec<RemoteEntry>) {
     let mut keys = Vec::with_capacity(items.len());
     let mut entries = Vec::with_capacity(items.len());
     let mut seen = HashSet::with_capacity(items.len());
@@ -753,18 +802,19 @@ fn remote_entries(
         let (key, track, report, unsupported) = match item.playable() {
             Some(PlayableItem::Track(track)) => {
                 let report = spotify_report_track(track, Some(position));
+                let key = RemoteKey::Uri(track.uri.clone());
                 if item.is_local || track.is_local {
-                    (track.uri.clone(), None, report, Some("local file"))
+                    (key, None, report, Some("local file"))
                 } else {
                     let track = RemoteTrack {
                         metadata: spotify_metadata(track),
                         track: track.clone(),
                     };
-                    (track.track.uri.clone(), Some(track), report, None)
+                    (key, Some(track), report, None)
                 }
             }
             Some(PlayableItem::Episode(episode)) => (
-                episode.uri.clone(),
+                RemoteKey::Uri(episode.uri.clone()),
                 None,
                 ReportTrack {
                     key: episode.uri.clone(),
@@ -775,17 +825,13 @@ fn remote_entries(
                 Some("podcast episode"),
             ),
             Some(PlayableItem::Unknown) | None => {
-                let key = format!("{UNAVAILABLE_KEY_PREFIX}{position}");
-                (
-                    key.clone(),
-                    None,
-                    ReportTrack {
-                        key,
-                        position: Some(position),
-                        ..Default::default()
-                    },
-                    Some("unavailable"),
-                )
+                let key = RemoteKey::Unavailable { position };
+                let report = ReportTrack {
+                    key: key.to_string(),
+                    position: Some(position),
+                    ..Default::default()
+                };
+                (key, None, report, Some("unavailable"))
             }
         };
         keys.push(key.clone());
@@ -937,24 +983,90 @@ async fn apply_remote_edit(
 
 /// Verifies the contents of the Spotify playlist after modifying it.
 ///
-/// Unavailable items are only compared by their number, because their
-/// keys depend on the position.
+/// Compares the URIs. Unavailable items are compared by their position,
+/// because their keys refer to the positions before the modification.
 async fn verify_remote(
     client: &mut SpotifyClient,
     playlist_id: &str,
-    target_keys: &[String],
+    target_keys: &[RemoteKey],
 ) -> anyhow::Result<()> {
     let items = client.playlist_items(playlist_id).await?;
     let (keys, _) = remote_entries(&items, &mut Vec::new());
-    let available = |keys: &[String]| {
-        keys.iter()
-            .filter(|key| !key.starts_with(UNAVAILABLE_KEY_PREFIX))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
     ensure!(
-        keys.len() == target_keys.len() && available(&keys) == available(target_keys),
+        keys.iter()
+            .map(RemoteKey::uri)
+            .eq(target_keys.iter().map(RemoteKey::uri)),
         "the Spotify playlist does not match the expected contents after updating it"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uri(id: &str) -> RemoteKey {
+        RemoteKey::Uri(format!("spotify:track:{id}"))
+    }
+
+    /// Applies the edits like the Spotify API, i.e. by URI and position.
+    fn apply(keys: &[RemoteKey], edits: Vec<ListEdit<String>>) -> Vec<Option<String>> {
+        let mut uris = keys
+            .iter()
+            .map(|key| key.uri().map(ToOwned::to_owned))
+            .collect::<Vec<_>>();
+        for edit in edits {
+            match edit {
+                ListEdit::Remove { items } => {
+                    uris.retain(|uri| uri.as_ref().is_none_or(|uri| !items.contains(uri)));
+                }
+                ListEdit::Move {
+                    from,
+                    insert_before,
+                } => {
+                    let uri = uris.remove(from);
+                    let position = if insert_before > from {
+                        insert_before - 1
+                    } else {
+                        insert_before
+                    };
+                    uris.insert(position, uri);
+                }
+                ListEdit::Insert { position, items } => {
+                    uris.splice(position..position, items.into_iter().map(Some));
+                }
+            }
+        }
+        uris
+    }
+
+    #[test]
+    fn unavailable_items_are_only_moved() {
+        let unavailable = RemoteKey::Unavailable { position: 1 };
+        let current = [uri("a"), unavailable.clone(), uri("b"), uri("x")];
+        let target = [uri("b"), unavailable, uri("a"), uri("c")];
+        let edits = plan_remote_edits(&current, &target).unwrap();
+        assert_eq!(
+            apply(&current, edits),
+            target
+                .iter()
+                .map(|key| key.uri().map(ToOwned::to_owned))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn unavailable_items_must_not_be_removed() {
+        let current = [uri("a"), RemoteKey::Unavailable { position: 1 }];
+        assert!(plan_remote_edits(&current, &[uri("a")]).is_err());
+    }
+
+    #[test]
+    fn remote_key_display() {
+        assert_eq!(uri("a").to_string(), "spotify:track:a");
+        assert_eq!(
+            RemoteKey::Unavailable { position: 3 }.to_string(),
+            "unavailable:3"
+        );
+    }
 }
