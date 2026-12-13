@@ -738,19 +738,29 @@ async fn apply_changes(
     if local_target.is_none() && remote_edits.is_empty() {
         return Ok(snapshot_id);
     }
+    // Lock the database before modifying the Spotify playlist. This fails
+    // early if another application like Engine DJ is accessing it, and the
+    // final commit cannot be blocked by readers.
+    let mut tx = if local_target.is_some() {
+        Some(
+            pool.begin_with("BEGIN EXCLUSIVE")
+                .await
+                .context("lock the database for writing, make sure that Engine DJ is closed")?,
+        )
+    } else {
+        None
+    };
     ensure!(
         client.playlist(spotify_playlist_id).await?.snapshot_id == snapshot_id,
         "the Spotify playlist has been modified concurrently, please try again"
     );
-    let mut tx = pool.begin().await?;
-    if let Some((track_refs, _)) = &local_target {
+    if let (Some(tx), Some((track_refs, _))) = (&mut tx, &local_target) {
         log::info!(
             "Updating local playlist \"{local_playlist_path}\" with {count} track(s)",
             count = track_refs.len()
         );
         let ignored =
-            Playlist::replace_tracks(&mut tx, local_playlist_id, track_refs.iter().copied())
-                .await?;
+            Playlist::replace_tracks(tx, local_playlist_id, track_refs.iter().copied()).await?;
         ensure!(
             ignored.is_empty(),
             "unexpected duplicate tracks in local playlist"
@@ -768,7 +778,9 @@ async fn apply_changes(
         }
         verify_remote(client, spotify_playlist_id, remote_target_keys).await?;
     }
-    tx.commit().await?;
+    if let Some(tx) = tx {
+        tx.commit().await?;
+    }
     if let Some((_, target_keys)) = local_target {
         let keys = load_local_playlist(&mut *pool.acquire().await?, local_playlist_id)
             .await?

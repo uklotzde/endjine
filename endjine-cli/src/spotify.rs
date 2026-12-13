@@ -148,7 +148,7 @@ struct SyncArgs {
     /// Apply the changes.
     ///
     /// Otherwise only report what would be changed. Automatic matches
-    /// are stored in any case.
+    /// are stored in any case. Engine DJ must be closed.
     #[arg(long)]
     apply: bool,
 
