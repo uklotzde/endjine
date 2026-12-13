@@ -11,11 +11,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::json_file::{read_json_file, write_json_file};
 
+use super::Side;
+
 /// Identifies a paired track by both its local and remote key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PairKey {
     pub local: String,
     pub remote: String,
+}
+
+impl PairKey {
+    /// The key of one side.
+    #[must_use]
+    pub fn key(&self, side: Side) -> &str {
+        match side {
+            Side::Local => &self.local,
+            Side::Remote => &self.remote,
+        }
+    }
 }
 
 /// How a mapping has been established.
@@ -119,6 +132,17 @@ impl MappingStore {
     #[must_use]
     pub const fn is_modified(&self) -> bool {
         self.modified
+    }
+
+    /// Saves the mappings if they have been modified.
+    ///
+    /// Returns `true` if the mappings have been saved.
+    pub fn save_if_modified(&mut self, path: &Path) -> anyhow::Result<bool> {
+        if !self.modified {
+            return Ok(false);
+        }
+        self.save(path)?;
+        Ok(true)
     }
 
     #[must_use]

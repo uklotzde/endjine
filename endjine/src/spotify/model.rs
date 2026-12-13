@@ -46,6 +46,11 @@ impl PlaylistItem {
     pub(crate) fn playable(&self) -> Option<&PlayableItem> {
         self.item.as_ref().or(self.track.as_ref())
     }
+
+    #[must_use]
+    pub(crate) fn into_playable(self) -> Option<PlayableItem> {
+        self.item.or(self.track)
+    }
 }
 
 /// The contents of a playlist item.

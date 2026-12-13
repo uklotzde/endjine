@@ -3,30 +3,57 @@
 
 //! Planning of a bidirectional synchronization.
 
-use std::{collections::HashSet, hash::Hash};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+};
 
 use itertools::Itertools as _;
 
-use super::merge::{MergeConflict, Side, merge};
+use super::{
+    PairKey,
+    merge::{MergeConflict, Side, insert_missing_from, merge},
+};
+
+/// The key of an item on one side.
+pub(crate) trait SideKey: Clone + Eq + Hash {
+    /// The key of the item within a [`PairKey`].
+    ///
+    /// `None` if the item could not be paired.
+    fn pair_key(&self) -> Option<&str>;
+}
+
+impl SideKey for String {
+    fn pair_key(&self) -> Option<&str> {
+        Some(self)
+    }
+}
 
 /// An item of a playlist on one side of a synchronization.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum SideItem<P, K> {
+pub(crate) enum SideItem<K> {
     /// An item with a counterpart on the other side, identified by the pair.
-    Paired(P),
+    Paired(PairKey),
 
     /// An item without a counterpart on the other side.
     ///
     /// Remains on its side and is not propagated.
     Unpaired(K),
+
+    /// An item that cannot be identified, e.g. an unavailable remote item.
+    ///
+    /// Remains on its side like an unpaired item. It might be the counterpart
+    /// of any pair of the base that is missing on its side. Such pairs are
+    /// neither removed nor propagated, and they are retained in the new base.
+    Unknown(K),
 }
 
-impl<P, K> SideItem<P, K> {
+impl<K> SideItem<K> {
     #[must_use]
-    pub(crate) const fn paired(&self) -> Option<&P> {
+    pub(crate) const fn paired(&self) -> Option<&PairKey> {
         match self {
             Self::Paired(pair) => Some(pair),
-            Self::Unpaired(_) => None,
+            Self::Unpaired(_) | Self::Unknown(_) => None,
         }
     }
 }
@@ -49,18 +76,18 @@ pub enum InitialSync {
 
 /// Planned synchronization.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SyncPlan<P, L, R> {
+pub(crate) struct SyncPlan<L, R> {
     /// The merged sequence of pairs, i.e. the new common base.
-    pub merged: Vec<P>,
+    pub merged: Vec<PairKey>,
 
     /// The new contents of the local playlist.
-    pub local_target: Vec<SideItem<P, L>>,
+    pub local_target: Vec<SideItem<L>>,
 
     /// The new contents of the remote playlist.
-    pub remote_target: Vec<SideItem<P, R>>,
+    pub remote_target: Vec<SideItem<R>>,
 
     /// Conflicts that have been resolved automatically.
-    pub conflicts: Vec<MergeConflict<P>>,
+    pub conflicts: Vec<MergeConflict<PairKey>>,
 }
 
 /// Plans a bidirectional synchronization.
@@ -70,37 +97,63 @@ pub(crate) struct SyncPlan<P, L, R> {
 /// combined. Unpaired items stay on their side after their nearest paired
 /// predecessor.
 ///
+/// With a base, pairs of the base are reconciled with the current pairing
+/// before merging, so that only changes of the playlists are merged:
+///
+/// - Unpaired items whose keys are no longer paired as in the base,
+///   e.g. after remapping one of the keys, are removed.
+/// - Unpaired items that are still paired as in the base, e.g. after
+///   ignoring the mapping, are considered as paired.
+/// - Pairs of the base that might be hidden by [unknown](SideItem::Unknown)
+///   items are considered as present on that side.
+///
 /// Both sides must not contain duplicate items, duplicates are ignored.
 #[must_use]
-pub(crate) fn plan_sync<P, L, R>(
-    base: Option<&[P]>,
-    local: &[SideItem<P, L>],
-    remote: &[SideItem<P, R>],
+pub(crate) fn plan_sync<L, R>(
+    base: Option<&[PairKey]>,
+    mut local: Vec<SideItem<L>>,
+    mut remote: Vec<SideItem<R>>,
     initial: InitialSync,
     preferred: Side,
-) -> SyncPlan<P, L, R>
+) -> SyncPlan<L, R>
 where
-    P: Clone + Eq + Hash,
-    L: Clone + Eq + Hash,
-    R: Clone + Eq + Hash,
+    L: SideKey,
+    R: SideKey,
 {
-    let local_pairs = paired_items(local);
-    let remote_pairs = paired_items(remote);
+    let mut local_pairs = paired_items(&local);
+    let mut remote_pairs = paired_items(&remote);
+    let mut local_unknown = HashSet::new();
+    let mut remote_unknown = HashSet::new();
     let (merged, conflicts) = match (base, initial) {
         (None, InitialSync::Local) => (local_pairs, Vec::new()),
         (None, InitialSync::Remote) => (remote_pairs, Vec::new()),
-        (base, _) => {
-            let outcome = merge(
-                base.unwrap_or_default(),
-                &local_pairs,
-                &remote_pairs,
-                preferred,
-            );
+        (None, InitialSync::Union) => {
+            let outcome = merge(&[], &local_pairs, &remote_pairs, preferred);
+            (outcome.merged, outcome.conflicts)
+        }
+        (Some(base), _) => {
+            remove_superseded_items(base, &mut local, &mut remote);
+            protect_base_pairs(base, &mut local, &mut remote);
+            local_unknown = unknown_pairs(base, &local, Side::Local);
+            remote_unknown = unknown_pairs(base, &remote, Side::Remote);
+            if !local_unknown.is_empty() || !remote_unknown.is_empty() {
+                log::warn!(
+                    "Keeping {count} track(s) that might be unavailable on one side",
+                    count = local_unknown.len() + remote_unknown.len()
+                );
+            }
+            local_pairs = paired_items(&local);
+            remote_pairs = paired_items(&remote);
+            insert_missing_from(&mut local_pairs, base, |pair| local_unknown.contains(pair));
+            insert_missing_from(&mut remote_pairs, base, |pair| {
+                remote_unknown.contains(pair)
+            });
+            let outcome = merge(base, &local_pairs, &remote_pairs, preferred);
             (outcome.merged, outcome.conflicts)
         }
     };
-    let local_target = side_target(local, &merged);
-    let remote_target = side_target(remote, &merged);
+    let local_target = side_target(&local, &merged, &local_unknown);
+    let remote_target = side_target(&remote, &merged, &remote_unknown);
     SyncPlan {
         merged,
         local_target,
@@ -109,10 +162,7 @@ where
     }
 }
 
-fn paired_items<P, K>(items: &[SideItem<P, K>]) -> Vec<P>
-where
-    P: Clone + Eq + Hash,
-{
+fn paired_items<K>(items: &[SideItem<K>]) -> Vec<PairKey> {
     items
         .iter()
         .filter_map(SideItem::paired)
@@ -121,16 +171,148 @@ where
         .collect()
 }
 
-/// Composes the target of a side from the merged pairs and its unpaired items.
-fn side_target<P, K>(current: &[SideItem<P, K>], merged: &[P]) -> Vec<SideItem<P, K>>
+/// Removes the previous counterparts of remapped keys.
+///
+/// If a key of a pair of the base is now paired with a different key, e.g.
+/// after it has been remapped manually, its previous counterpart would be
+/// kept as an unpaired item next to the new counterpart. Such unpaired items
+/// are removed, unless their keys are paired otherwise.
+fn remove_superseded_items<L, R>(
+    base: &[PairKey],
+    local: &mut Vec<SideItem<L>>,
+    remote: &mut Vec<SideItem<R>>,
+) where
+    L: SideKey,
+    R: SideKey,
+{
+    let current = local
+        .iter()
+        .filter_map(SideItem::paired)
+        .chain(remote.iter().filter_map(SideItem::paired))
+        .collect::<HashSet<_>>();
+    let paired_keys = |side| {
+        current
+            .iter()
+            .map(|pair| pair.key(side))
+            .collect::<HashSet<_>>()
+    };
+    let paired_locals = paired_keys(Side::Local);
+    let paired_remotes = paired_keys(Side::Remote);
+    let mut superseded_locals = HashSet::new();
+    let mut superseded_remotes = HashSet::new();
+    for pair in base.iter().filter(|pair| !current.contains(pair)) {
+        let local_paired = paired_locals.contains(pair.local.as_str());
+        let remote_paired = paired_remotes.contains(pair.remote.as_str());
+        if local_paired && !remote_paired {
+            superseded_remotes.insert(pair.remote.clone());
+        }
+        if remote_paired && !local_paired {
+            superseded_locals.insert(pair.local.clone());
+        }
+    }
+    remove_unpaired(local, &superseded_locals);
+    remove_unpaired(remote, &superseded_remotes);
+}
+
+fn remove_unpaired<K: SideKey>(items: &mut Vec<SideItem<K>>, keys: &HashSet<String>) {
+    if keys.is_empty() {
+        return;
+    }
+    items.retain(|item| {
+        !matches!(item, SideItem::Unpaired(key)
+            if key.pair_key().is_some_and(|key| keys.contains(key)))
+    });
+}
+
+/// Prevents removals of pairs of the base that the user did not cause.
+///
+/// A pair of the base might no longer be paired on a side although its item
+/// is still present, e.g. if the mapping is ignored now. Such items are
+/// considered as kept, unless their keys are paired differently by now.
+fn protect_base_pairs<L, R>(base: &[PairKey], local: &mut [SideItem<L>], remote: &mut [SideItem<R>])
 where
-    P: Clone + Eq + Hash,
+    L: SideKey,
+    R: SideKey,
+{
+    let mut paired_by_local = HashMap::<&str, Vec<&PairKey>>::new();
+    let mut paired_by_remote = HashMap::<&str, Vec<&PairKey>>::new();
+    for pair in local
+        .iter()
+        .filter_map(SideItem::paired)
+        .chain(remote.iter().filter_map(SideItem::paired))
+    {
+        paired_by_local.entry(&pair.local).or_default().push(pair);
+        paired_by_remote.entry(&pair.remote).or_default().push(pair);
+    }
+    let is_repaired_by = |paired: &HashMap<&str, Vec<&PairKey>>, key: &str, pair: &PairKey| {
+        paired
+            .get(key)
+            .is_some_and(|others| others.iter().any(|other| *other != pair))
+    };
+    // The first base pair of a key wins.
+    let mut protected_by_local = HashMap::<&str, &PairKey>::new();
+    let mut protected_by_remote = HashMap::<&str, &PairKey>::new();
+    for pair in base.iter().filter(|pair| {
+        !is_repaired_by(&paired_by_local, &pair.local, pair)
+            && !is_repaired_by(&paired_by_remote, &pair.remote, pair)
+    }) {
+        protected_by_local.entry(&pair.local).or_insert(pair);
+        protected_by_remote.entry(&pair.remote).or_insert(pair);
+    }
+    pair_unpaired(local, &protected_by_local);
+    pair_unpaired(remote, &protected_by_remote);
+}
+
+fn pair_unpaired<K: SideKey>(items: &mut [SideItem<K>], pairs: &HashMap<&str, &PairKey>) {
+    for item in items {
+        if let SideItem::Unpaired(key) = item
+            && let Some(pair) = key.pair_key().and_then(|key| pairs.get(key))
+        {
+            *item = SideItem::Paired((*pair).clone());
+        }
+    }
+}
+
+/// Pairs of the base that are missing on a side with unknown items.
+fn unknown_pairs<K: SideKey>(
+    base: &[PairKey],
+    items: &[SideItem<K>],
+    side: Side,
+) -> HashSet<PairKey> {
+    if !items
+        .iter()
+        .any(|item| matches!(item, SideItem::Unknown(_)))
+    {
+        return HashSet::new();
+    }
+    let present = items
+        .iter()
+        .filter_map(|item| match item {
+            SideItem::Paired(pair) => Some(pair.key(side)),
+            SideItem::Unpaired(key) | SideItem::Unknown(key) => key.pair_key(),
+        })
+        .collect::<HashSet<_>>();
+    base.iter()
+        .filter(|pair| !present.contains(pair.key(side)))
+        .cloned()
+        .collect()
+}
+
+/// Composes the target of a side from the merged pairs and its other items.
+///
+/// Pairs that are only considered as present on that side are omitted.
+fn side_target<K>(
+    current: &[SideItem<K>],
+    merged: &[PairKey],
+    unknown: &HashSet<PairKey>,
+) -> Vec<SideItem<K>>
+where
     K: Clone + Eq + Hash,
 {
     let merged_set = merged.iter().collect::<HashSet<_>>();
-    // Unpaired items, grouped by their nearest predecessor that remains.
+    // Other items, grouped by their nearest predecessor that remains.
     let mut leading = Vec::new();
-    let mut anchored = Vec::<(&P, Vec<&K>)>::new();
+    let mut anchored = HashMap::<&PairKey, Vec<&SideItem<K>>>::new();
     let mut anchor = None;
     let mut seen = HashSet::new();
     for item in current {
@@ -143,24 +325,23 @@ where
                     anchor = Some(pair);
                 }
             }
-            SideItem::Unpaired(key) => {
+            SideItem::Unpaired(_) | SideItem::Unknown(_) => {
                 if let Some(anchor) = anchor {
-                    match anchored.last_mut() {
-                        Some((last_anchor, keys)) if *last_anchor == anchor => keys.push(key),
-                        _ => anchored.push((anchor, vec![key])),
-                    }
+                    anchored.entry(anchor).or_default().push(item);
                 } else {
-                    leading.push(key);
+                    leading.push(item);
                 }
             }
         }
     }
     let mut target = Vec::with_capacity(merged.len() + seen.len());
-    target.extend(leading.into_iter().cloned().map(SideItem::Unpaired));
+    target.extend(leading.into_iter().cloned());
     for pair in merged {
-        target.push(SideItem::Paired(pair.clone()));
-        if let Some((_, keys)) = anchored.iter().find(|(anchor, _)| *anchor == pair) {
-            target.extend(keys.iter().copied().cloned().map(SideItem::Unpaired));
+        if !unknown.contains(pair) {
+            target.push(SideItem::Paired(pair.clone()));
+        }
+        if let Some(items) = anchored.get(pair) {
+            target.extend(items.iter().copied().cloned());
         }
     }
     target
@@ -170,16 +351,25 @@ where
 mod tests {
     use super::*;
 
-    type Item = SideItem<char, char>;
+    type Item = SideItem<String>;
 
-    /// Uppercase letters are paired, lowercase are unpaired.
+    fn pair(c: char) -> PairKey {
+        PairKey {
+            local: c.to_string(),
+            remote: c.to_string(),
+        }
+    }
+
+    /// Uppercase letters are paired, lowercase are unpaired, digits are unknown.
     fn items(s: &str) -> Vec<Item> {
         s.chars()
             .map(|c| {
                 if c.is_uppercase() {
-                    SideItem::Paired(c)
+                    SideItem::Paired(pair(c))
+                } else if c.is_ascii_digit() {
+                    SideItem::Unknown(c.to_string())
                 } else {
-                    SideItem::Unpaired(c)
+                    SideItem::Unpaired(c.to_string())
                 }
             })
             .collect()
@@ -189,22 +379,27 @@ mod tests {
         items
             .iter()
             .map(|item| match item {
-                SideItem::Paired(c) | SideItem::Unpaired(c) => *c,
+                SideItem::Paired(pair) => pair.local.as_str(),
+                SideItem::Unpaired(key) | SideItem::Unknown(key) => key.as_str(),
             })
             .collect()
     }
 
+    fn base(base: &str) -> Vec<PairKey> {
+        base.chars().map(pair).collect()
+    }
+
     fn sync(
-        base: Option<&str>,
+        base_pairs: Option<&str>,
         local: &str,
         remote: &str,
         initial: InitialSync,
     ) -> (String, String) {
-        let base = base.map(|base| base.chars().collect::<Vec<_>>());
+        let base_pairs = base_pairs.map(base);
         let plan = plan_sync(
-            base.as_deref(),
-            &items(local),
-            &items(remote),
+            base_pairs.as_deref(),
+            items(local),
+            items(remote),
             initial,
             Side::Local,
         );
@@ -254,6 +449,67 @@ mod tests {
         assert_eq!(
             sync(None, "ABx", "BCy", InitialSync::Union),
             ("ABxC".into(), "ABCy".into())
+        );
+    }
+
+    #[test]
+    fn unpaired_but_present_items_are_kept() {
+        // "B" is still present remotely, but no longer paired.
+        let plan = plan_sync(
+            Some(&base("AB")),
+            items("AB"),
+            vec![SideItem::Paired(pair('A')), SideItem::Unpaired("B".into())],
+            InitialSync::Union,
+            Side::Local,
+        );
+        assert_eq!(plan.merged, base("AB"));
+        assert_eq!(plan.local_target, items("AB"));
+        assert_eq!(plan.remote_target, items("AB"));
+    }
+
+    #[test]
+    fn pairs_hidden_by_unknown_items_are_kept() {
+        // "B" became unavailable remotely.
+        let plan = plan_sync(
+            Some(&base("ABC")),
+            items("ABC"),
+            items("A1C"),
+            InitialSync::Union,
+            Side::Local,
+        );
+        assert_eq!(plan.merged, base("ABC"));
+        assert_eq!(render(&plan.local_target), "ABC");
+        assert_eq!(plan.remote_target, items("A1C"));
+        // Removals without unknown items are propagated.
+        assert_eq!(
+            sync(Some("AB"), "AB", "A", InitialSync::Union),
+            ("A".into(), "A".into())
+        );
+        // Local removals are still propagated.
+        assert_eq!(
+            sync(Some("ABC"), "AC", "A1C", InitialSync::Union),
+            ("AC".into(), "A1C".into())
+        );
+    }
+
+    #[test]
+    fn previous_counterparts_of_remapped_keys_are_removed() {
+        // "a" has been remapped from the remote "a" to "c".
+        let remapped = PairKey {
+            local: "a".into(),
+            remote: "c".into(),
+        };
+        let plan = plan_sync(
+            Some(&[pair('a'), pair('b')]),
+            vec![Item::Paired(remapped.clone()), SideItem::Paired(pair('b'))],
+            vec![Item::Unpaired("a".into()), Item::Paired(pair('b'))],
+            InitialSync::Union,
+            Side::Local,
+        );
+        assert_eq!(plan.merged, [remapped.clone(), pair('b')]);
+        assert_eq!(
+            plan.remote_target,
+            [SideItem::Paired(remapped), SideItem::Paired(pair('b'))]
         );
     }
 }

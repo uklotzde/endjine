@@ -45,15 +45,18 @@ batch = ["dep:tokio"]
 file-tags = ["dep:lofty"]
 # Synchronize playlists with external playlists, independent of the source.
 #
-# Matching, merging, and planning of changes. Currently only needed by "spotify".
+# Matching, merging, and planning of changes. Reads the ISRC from audio files.
+# Currently only needed by "spotify".
 playlist-sync = [
+    "file-tags",
     "dep:serde_json",
     "dep:strsim",
+    "dep:tokio",
     "dep:unicode-normalization",
+    "tokio/rt",
 ]
 # Synchronize playlists with Spotify playlists.
 spotify = [
-    "file-tags",
     "playlist-sync",
     "dep:data-encoding",
     "dep:getrandom",
@@ -64,6 +67,7 @@ spotify = [
     "tokio/macros",
     "tokio/net",
     "tokio/rt",
+    "tokio/sync",
     "tokio/time",
 ]
 

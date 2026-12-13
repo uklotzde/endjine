@@ -6,6 +6,8 @@
 //! Independent of the external source:
 //!
 //! - Normalization and fuzzy matching of tracks by their metadata.
+//! - Pairing of the tracks of both playlists, using the local library
+//!   and searching the remote service.
 //! - Persistent [mappings](MappingStore) between local and remote tracks.
 //! - Three-way merge of ordered lists relative to the [state](SyncState)
 //!   of the previous synchronization.
@@ -18,6 +20,8 @@ mod edit;
 #[cfg(test)]
 pub(crate) use self::edit::move_range;
 pub(crate) use self::edit::{ListEdit, plan_list_edits};
+
+mod isrc;
 
 mod library;
 pub(crate) use self::library::LocalLibrary;
@@ -33,20 +37,23 @@ pub use self::matching::MatchThresholds;
 pub(crate) use self::matching::{MatchOutcome, TrackMetadata, select_best_match};
 
 mod merge;
-pub(crate) use self::merge::MergeConflict;
-pub use self::merge::Side;
+pub use self::merge::{MergeConflict, Side};
 
 mod normalize;
-pub(crate) use self::normalize::normalize_isrc;
+
+mod pairing;
+pub(crate) use self::pairing::{
+    Entries, LocalEntry, PairingParams, RemoteCandidate, RemoteEntry, RemoteSearch, RemoteTrack,
+    Status, pair_entries,
+};
 
 mod plan;
 pub use self::plan::InitialSync;
-pub(crate) use self::plan::{SideItem, SyncPlan, plan_sync};
+pub(crate) use self::plan::{SideItem, SideKey, SyncPlan, plan_sync};
 
 mod report;
 pub use self::report::{
-    ReportCandidate, ReportConflict, ReportTrack, SideChanges, SyncReport, UnpairedReason,
-    UnpairedTrack,
+    ReportCandidate, ReportTrack, SideChanges, SyncReport, UnpairedReason, UnpairedTrack,
 };
 
 mod state;

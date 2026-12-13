@@ -17,4 +17,4 @@ pub use self::client::{SpotifyClient, parse_spotify_id, parse_spotify_track_uri}
 mod model;
 
 mod sync;
-pub use self::sync::{SpotifySyncOutcome, SpotifySyncParams, sync_spotify_playlist};
+pub use self::sync::{SpotifySyncParams, sync_spotify_playlist};

@@ -16,8 +16,8 @@ use endjine::{
         local_track_key,
     },
     spotify::{
-        DEFAULT_REDIRECT_PORT, SpotifyClient, SpotifySyncParams, login, parse_spotify_id,
-        parse_spotify_track_uri, redirect_uri, sync_spotify_playlist,
+        DEFAULT_REDIRECT_PORT, SpotifyClient, SpotifySyncParams, login as login_spotify,
+        parse_spotify_id, parse_spotify_track_uri, redirect_uri, sync_spotify_playlist,
     },
 };
 
@@ -44,9 +44,12 @@ pub(crate) struct SpotifyArgs {
 }
 
 impl SpotifyArgs {
-    /// Checks if the command needs the database.
-    pub(crate) const fn needs_database(&self) -> bool {
-        !matches!(self.command, SpotifyCommand::Login(_))
+    /// The arguments of the login command, which doesn't need the database.
+    pub(crate) const fn login_args(&self) -> Option<&LoginArgs> {
+        match &self.command {
+            SpotifyCommand::Login(login_args) => Some(login_args),
+            SpotifyCommand::Sync(_) | SpotifyCommand::Map(_) => None,
+        }
     }
 }
 
@@ -76,7 +79,7 @@ enum SpotifyCommand {
 }
 
 #[derive(Debug, Args)]
-struct LoginArgs {
+pub(crate) struct LoginArgs {
     /// Client id of your Spotify app.
     #[arg(long, env = "SPOTIFY_CLIENT_ID")]
     client_id: String,
@@ -218,43 +221,40 @@ fn config_file(file: Option<&PathBuf>, default: impl AsRef<Path>) -> anyhow::Res
 
 /// Saves the mappings if they have been modified.
 fn save_mappings(mappings: &mut MappingStore, mapping_file: &Path) -> anyhow::Result<()> {
-    if !mappings.is_modified() {
-        return Ok(());
+    if mappings
+        .save_if_modified(mapping_file)
+        .context("save mappings")?
+    {
+        log::info!(
+            "Stored mappings in \"{mapping_file}\"",
+            mapping_file = mapping_file.display()
+        );
     }
-    mappings.save(mapping_file).context("save mappings")?;
-    log::info!(
-        "Stored mappings in \"{mapping_file}\"",
-        mapping_file = mapping_file.display()
-    );
     Ok(())
 }
 
-/// Runs a command that doesn't need the database.
-pub(crate) async fn run_without_database(args: &SpotifyArgs) -> anyhow::Result<()> {
-    match &args.command {
-        SpotifyCommand::Login(LoginArgs {
-            client_id,
-            redirect_port,
-        }) => {
-            let token_file = config_file(args.token_file.as_ref(), "token.json")?;
-            log::info!(
-                "The redirect URI \"{redirect_uri}\" must be registered for your Spotify app",
-                redirect_uri = redirect_uri(*redirect_port)
-            );
-            let token = login(client_id, *redirect_port, |url| {
-                println!("Open the following URL in your browser to authorize access:\n\n{url}\n");
-            })
-            .await
-            .context("log in to Spotify")?;
-            token.save(&token_file)?;
-            log::info!(
-                "Stored Spotify token in \"{token_file}\"",
-                token_file = token_file.display()
-            );
-            Ok(())
-        }
-        SpotifyCommand::Sync(_) | SpotifyCommand::Map(_) => unreachable!("needs database"),
-    }
+/// Authorizes access and stores the token.
+pub(crate) async fn login(args: &SpotifyArgs, login_args: &LoginArgs) -> anyhow::Result<()> {
+    let LoginArgs {
+        client_id,
+        redirect_port,
+    } = login_args;
+    let token_file = config_file(args.token_file.as_ref(), "token.json")?;
+    log::info!(
+        "The redirect URI \"{redirect_uri}\" must be registered for your Spotify app",
+        redirect_uri = redirect_uri(*redirect_port)
+    );
+    let token = login_spotify(client_id, *redirect_port, |url| {
+        println!("Open the following URL in your browser to authorize access:\n\n{url}\n");
+    })
+    .await
+    .context("log in to Spotify")?;
+    token.save(&token_file)?;
+    log::info!(
+        "Stored Spotify token in \"{token_file}\"",
+        token_file = token_file.display()
+    );
+    Ok(())
 }
 
 /// Runs a command with the database.
@@ -265,7 +265,7 @@ pub(crate) async fn run(
     args: &SpotifyArgs,
 ) -> anyhow::Result<()> {
     match &args.command {
-        SpotifyCommand::Login(_) => run_without_database(args).await,
+        SpotifyCommand::Login(login_args) => login(args, login_args).await,
         SpotifyCommand::Sync(sync_args) => {
             sync(pool, db_file_path, library_path, args, sync_args).await
         }
@@ -326,7 +326,7 @@ async fn sync(
 
     let mapping_file = config_file(args.mapping_file.as_ref(), "mappings.json")?;
     let mut mappings = MappingStore::load(&mapping_file).context("load mappings")?;
-    let mut client = SpotifyClient::new(config_file(args.token_file.as_ref(), "token.json")?)?;
+    let client = SpotifyClient::new(config_file(args.token_file.as_ref(), "token.json")?)?;
 
     let backup_file_path = (*apply && !no_backup)
         .then(|| backup_file_path(db_file_path))
@@ -346,41 +346,18 @@ async fn sync(
         search: !no_search,
         apply: *apply,
         backup_file_path: backup_file_path.as_deref(),
+        state_file: &state_file,
+        mapping_file: &mapping_file,
     };
-    let result =
-        sync_spotify_playlist(pool, &mut client, &mut mappings, state.as_ref(), &params).await;
-
-    // Store automatic matches even if the synchronization failed.
-    let mappings_saved = save_mappings(&mut mappings, &mapping_file);
-    let outcome = match result {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            if let Err(save_err) = mappings_saved {
-                log::error!("Failed to save mappings: {save_err:#}");
-            }
-            return Err(err);
-        }
-    };
-
-    // Store the sync state first, because both playlists have already been
-    // modified. Otherwise the next synchronization would merge against an
-    // outdated base.
-    if let Some(state) = &outcome.state {
-        state.save(&state_file).context("save sync state")?;
-        log::info!(
-            "Stored sync state in \"{state_file}\"",
-            state_file = state_file.display()
-        );
-    }
-    mappings_saved?;
-
-    outcome.report.save(&report_file).context("save report")?;
-    log_report(&outcome.report);
+    let report =
+        sync_spotify_playlist(pool, &client, &mut mappings, state.as_ref(), &params).await?;
+    report.save(&report_file).context("save report")?;
+    log_report(&report);
     log::info!(
         "Stored report in \"{report_file}\"",
         report_file = report_file.display()
     );
-    if outcome.state.is_none() {
+    if !report.applied {
         log::info!("Dry run: nothing has been modified, use --apply to apply the changes");
     }
     Ok(())

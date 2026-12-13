@@ -210,9 +210,9 @@ async fn main() -> anyhow::Result<()> {
 
     #[cfg(feature = "spotify")]
     if let Command::Spotify(args) = &command
-        && !args.needs_database()
+        && let Some(login_args) = args.login_args()
     {
-        return spotify::run_without_database(args).await;
+        return spotify::login(args, login_args).await;
     }
 
     let db_file_path = path::absolute(db_file.as_deref().unwrap_or(Path::new(DEFAULT_DB_FILE)))?;

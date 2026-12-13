@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use crate::OriginTrackRef;
 
 use super::{
+    isrc::LocalIsrcs,
     local::LocalTrack,
     matching::{
         MatchOutcome, MatchThresholds, TrackMetadata, match_score_at_least, select_best_match,
@@ -114,14 +115,13 @@ impl LocalLibrary {
     /// Finds a track in the library.
     ///
     /// The best candidates by metadata are compared by their ISRC, which is
-    /// read with `read_isrc`. The indexes of the outcome refer
+    /// only read for them. The indexes of the outcome refer
     /// to [`LocalLibrary::tracks()`].
-    #[must_use]
-    pub(crate) fn find(
+    pub(crate) async fn find(
         &self,
         metadata: &TrackMetadata,
         thresholds: &MatchThresholds,
-        read_isrc: impl Fn(&LocalTrack) -> Option<String>,
+        isrcs: &LocalIsrcs<'_>,
     ) -> MatchOutcome {
         let mut scored = self
             .candidate_indexes(metadata)
@@ -137,28 +137,16 @@ impl LocalLibrary {
             .into_iter()
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        let candidates = indexes
-            .iter()
-            .map(|&index| {
-                if metadata.isrc.is_none() {
-                    return self.metadata[index].clone();
-                }
-                let track = &self.tracks[index];
-                track.metadata(read_isrc(track).as_deref())
-            })
-            .collect::<Vec<_>>();
-        match select_best_match(metadata, &candidates, thresholds) {
-            MatchOutcome::Matched { index, score } => MatchOutcome::Matched {
-                index: indexes[index],
-                score,
-            },
-            MatchOutcome::Ambiguous { candidates } => MatchOutcome::Ambiguous {
-                candidates: candidates
-                    .into_iter()
-                    .map(|(index, score)| (indexes[index], score))
-                    .collect(),
-            },
-            MatchOutcome::Unmatched => MatchOutcome::Unmatched,
+        let mut candidates = Vec::with_capacity(indexes.len());
+        for &index in &indexes {
+            let candidate = self.metadata[index].clone();
+            candidates.push(if metadata.isrc.is_some() {
+                let isrc = isrcs.get(&self.tracks[index]).await;
+                candidate.with_isrc(isrc.as_deref())
+            } else {
+                candidate
+            });
         }
+        select_best_match(metadata, &candidates, thresholds).map_index(|index| indexes[index])
     }
 }

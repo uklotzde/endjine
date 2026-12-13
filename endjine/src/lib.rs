@@ -91,9 +91,9 @@ pub use self::smartlist::{
 #[cfg(feature = "spotify")]
 pub mod spotify;
 
-#[cfg(any(feature = "file-tags", feature = "playlist-sync"))]
+#[cfg(feature = "file-tags")]
 mod temp_file;
-#[cfg(any(feature = "file-tags", feature = "playlist-sync"))]
+#[cfg(feature = "file-tags")]
 pub use self::temp_file::TEMP_FILE_SUFFIX;
 
 mod track;

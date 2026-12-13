@@ -32,17 +32,26 @@ impl Side {
 }
 
 /// A conflict that has been resolved automatically while merging.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MergeConflict<K> {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum MergeConflict<K> {
     /// The item has been removed on one side and moved on the other side.
     ///
     /// The removal wins.
-    RemovedAndMoved { item: K, removed_on: Side },
+    RemovedAndMoved {
+        #[serde(rename = "pair")]
+        item: K,
+        removed_on: Side,
+    },
 
     /// The item has been moved on both sides.
     ///
     /// The position of the preferred side wins.
-    MovedOnBothSides { item: K, winner: Side },
+    MovedOnBothSides {
+        #[serde(rename = "pair")]
+        item: K,
+        winner: Side,
+    },
 }
 
 /// Result of a three-way merge.
@@ -77,9 +86,9 @@ where
     let base = dedup(base);
     let local = dedup(local);
     let remote = dedup(remote);
-    let lists = Lists {
-        local: &local,
-        remote: &remote,
+    let list = |side: Side| match side {
+        Side::Local => &local[..],
+        Side::Remote => &remote[..],
     };
 
     let base_set = base.iter().collect::<HashSet<_>>();
@@ -91,8 +100,8 @@ where
     // Report items that have been removed on one side and moved on the other side.
     for side in [Side::Local, Side::Remote] {
         let (this_set, other_list, other_set) = match side {
-            Side::Local => (&local_set, lists.remote, &remote_set),
-            Side::Remote => (&remote_set, lists.local, &local_set),
+            Side::Local => (&local_set, &remote[..], &remote_set),
+            Side::Remote => (&remote_set, &local[..], &local_set),
         };
         let kept_by_other = base
             .iter()
@@ -128,7 +137,7 @@ where
     let kept_base = restrict(&base);
     let kept_local = restrict(&local);
     let kept_remote = restrict(&remote);
-    let merged = if kept_local == kept_base {
+    let mut merged = if kept_local == kept_base {
         kept_remote
     } else if kept_remote == kept_base || kept_local == kept_remote {
         kept_local
@@ -147,12 +156,11 @@ where
                 });
             }
         }
-        let mut merged = MergedList::new(
-            kept_base
-                .iter()
-                .filter(|item| !moved_local.contains(item) && !moved_remote.contains(item))
-                .cloned(),
-        );
+        let mut merged = kept_base
+            .iter()
+            .filter(|item| !moved_local.contains(item) && !moved_remote.contains(item))
+            .cloned()
+            .collect();
         // Items moved on the preferred side first, including those moved
         // on both sides, then the items only moved on the other side.
         for side in [preferred, preferred.other()] {
@@ -160,35 +168,17 @@ where
                 Side::Local => &moved_local,
                 Side::Remote => &moved_remote,
             };
-            merged.insert_missing_from(lists.get(side), |item| moved.contains(item));
+            insert_missing_from(&mut merged, list(side), |item| moved.contains(item));
         }
-        merged.into_vec()
+        merged
     };
 
     // Insert added items, first from the preferred side.
-    let mut merged_list = MergedList::new(merged);
     for side in [preferred, preferred.other()] {
-        merged_list.insert_missing_from(lists.get(side), |item| !base_set.contains(item));
+        insert_missing_from(&mut merged, list(side), |item| !base_set.contains(item));
     }
 
-    MergeOutcome {
-        merged: merged_list.into_vec(),
-        conflicts,
-    }
-}
-
-struct Lists<'a, K> {
-    local: &'a [K],
-    remote: &'a [K],
-}
-
-impl<K> Lists<'_, K> {
-    const fn get(&self, side: Side) -> &[K] {
-        match side {
-            Side::Local => self.local,
-            Side::Remote => self.remote,
-        }
-    }
+    MergeOutcome { merged, conflicts }
 }
 
 fn dedup<K>(list: &[K]) -> Vec<K>
@@ -267,56 +257,37 @@ fn longest_increasing_subsequence(values: &[usize]) -> Vec<usize> {
     sequence
 }
 
-/// A list that supports inserting items relative to their neighbors.
-struct MergedList<K> {
-    items: Vec<K>,
-}
-
-impl<K> MergedList<K>
+/// Inserts the selected items from a source list that are still missing.
+///
+/// Each item is inserted after its nearest predecessor in the source list
+/// that is already contained, or at the front if there is none. Items that
+/// are not contained in the source list, i.e. those that have been inserted
+/// from the other side, are skipped. This keeps the items of the side that
+/// has been inserted first next to their predecessors.
+pub(super) fn insert_missing_from<K>(items: &mut Vec<K>, source: &[K], select: impl Fn(&K) -> bool)
 where
     K: Clone + Eq + Hash,
 {
-    fn new(items: impl IntoIterator<Item = K>) -> Self {
-        Self {
-            items: items.into_iter().collect(),
+    let source_set = source.iter().collect::<HashSet<_>>();
+    let mut contained = items.iter().cloned().collect::<HashSet<_>>();
+    for (source_index, item) in source.iter().enumerate() {
+        if !select(item) || contained.contains(item) {
+            continue;
         }
-    }
-
-    /// Inserts the selected items from a list that are still missing.
-    ///
-    /// Each item is inserted after its nearest predecessor in the source list
-    /// that is already contained, or at the front if there is none. Items that
-    /// are not contained in the source list, i.e. those that have been inserted
-    /// from the other side, are skipped. This keeps the items of the side that
-    /// has been inserted first next to their predecessors.
-    fn insert_missing_from(&mut self, source: &[K], select: impl Fn(&K) -> bool) {
-        let source_set = source.iter().collect::<HashSet<_>>();
-        for (source_index, item) in source.iter().enumerate() {
-            if !select(item) || self.items.contains(item) {
-                continue;
-            }
-            let mut position = source[..source_index]
-                .iter()
-                .rev()
-                .find_map(|predecessor| self.position(predecessor).map(|index| index + 1))
-                .unwrap_or(0);
-            while self
-                .items
-                .get(position)
-                .is_some_and(|next| !source_set.contains(next))
-            {
-                position += 1;
-            }
-            self.items.insert(position, item.clone());
+        let mut position = source[..source_index]
+            .iter()
+            .rev()
+            .filter(|predecessor| contained.contains(*predecessor))
+            .find_map(|predecessor| items.iter().position(|other| other == predecessor))
+            .map_or(0, |index| index + 1);
+        while items
+            .get(position)
+            .is_some_and(|next| !source_set.contains(next))
+        {
+            position += 1;
         }
-    }
-
-    fn position(&self, item: &K) -> Option<usize> {
-        self.items.iter().position(|other| other == item)
-    }
-
-    fn into_vec(self) -> Vec<K> {
-        self.items
+        items.insert(position, item.clone());
+        contained.insert(item.clone());
     }
 }
 

@@ -8,6 +8,8 @@ use std::{
     hash::Hash,
 };
 
+use itertools::Itertools as _;
+
 use super::merge::stable_items;
 
 /// An edit operation on a list.
@@ -31,6 +33,32 @@ pub(crate) enum ListEdit<K> {
 
     /// Inserts consecutive items at a position.
     Insert { position: usize, items: Vec<K> },
+}
+
+impl<K> ListEdit<K> {
+    /// Converts the items of the operation.
+    pub(crate) fn try_map_items<U, E>(
+        self,
+        mut map: impl FnMut(Vec<K>) -> Result<Vec<U>, E>,
+    ) -> Result<ListEdit<U>, E> {
+        let edit = match self {
+            Self::Remove { items } => ListEdit::Remove { items: map(items)? },
+            Self::Move {
+                from,
+                length,
+                insert_before,
+            } => ListEdit::Move {
+                from,
+                length,
+                insert_before,
+            },
+            Self::Insert { position, items } => ListEdit::Insert {
+                position,
+                items: map(items)?,
+            },
+        };
+        Ok(edit)
+    }
 }
 
 /// Applies an edit operation to a list.
@@ -84,16 +112,12 @@ where
     K: Clone + Eq + Hash,
 {
     debug_assert!(max_batch_size > 0);
-    debug_assert_eq!(
-        target.iter().collect::<HashSet<_>>().len(),
-        target.len(),
+    debug_assert!(
+        target.iter().all_unique(),
         "target must contain unique items"
     );
     let target_set = target.iter().collect::<HashSet<_>>();
-    let mut counts = HashMap::<&K, usize>::new();
-    for item in current {
-        *counts.entry(item).or_default() += 1;
-    }
+    let counts = current.iter().counts();
 
     let mut edits = Vec::new();
 

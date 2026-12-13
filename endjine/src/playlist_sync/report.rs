@@ -7,10 +7,7 @@ use std::{collections::HashSet, fmt, hash::Hash, path::Path};
 
 use serde::Serialize;
 
-use super::{
-    merge::{MergeConflict, Side},
-    state::PairKey,
-};
+use super::{merge::MergeConflict, state::PairKey};
 use crate::json_file::write_json_file;
 
 /// A track in the report.
@@ -123,31 +120,6 @@ impl UnpairedTrack {
     }
 }
 
-/// A conflict that has been resolved automatically.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "type", rename_all = "kebab-case")]
-pub enum ReportConflict {
-    /// Removed on one side and moved on the other side, the removal wins.
-    RemovedAndMoved { pair: PairKey, removed_on: Side },
-
-    /// Moved on both sides, the position of the winner is used.
-    MovedOnBothSides { pair: PairKey, winner: Side },
-}
-
-impl ReportConflict {
-    pub(crate) fn new(conflict: MergeConflict<PairKey>) -> Self {
-        match conflict {
-            MergeConflict::RemovedAndMoved { item, removed_on } => Self::RemovedAndMoved {
-                pair: item,
-                removed_on,
-            },
-            MergeConflict::MovedOnBothSides { item, winner } => {
-                Self::MovedOnBothSides { pair: item, winner }
-            }
-        }
-    }
-}
-
 /// Changes of one side.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SideChanges {
@@ -218,7 +190,7 @@ pub struct SyncReport {
     /// Number of ignored remote tracks.
     pub remote_ignored: usize,
 
-    pub conflicts: Vec<ReportConflict>,
+    pub conflicts: Vec<MergeConflict<PairKey>>,
 
     pub local_changes: SideChanges,
     pub remote_changes: SideChanges,

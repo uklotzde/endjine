@@ -32,6 +32,15 @@ pub(crate) struct TrackMetadata {
 }
 
 impl TrackMetadata {
+    /// Replaces the ISRC.
+    #[must_use]
+    pub(crate) fn with_isrc(self, isrc: Option<&str>) -> Self {
+        Self {
+            isrc: isrc.and_then(normalize_isrc),
+            ..self
+        }
+    }
+
     /// Prepares metadata for matching.
     ///
     /// `artists` might contain multiple names in a single string that
@@ -102,14 +111,15 @@ pub(crate) struct MatchScore {
 }
 
 /// Compares two tracks.
+#[cfg(test)]
 #[must_use]
-pub(crate) fn match_score(lhs: &TrackMetadata, rhs: &TrackMetadata) -> MatchScore {
+fn match_score(lhs: &TrackMetadata, rhs: &TrackMetadata) -> MatchScore {
     match_score_at_least(lhs, rhs, f64::NEG_INFINITY).expect("any score")
 }
 
 /// Compares two tracks, but only if they reach a minimum score.
 ///
-/// Cheaper than [`match_score()`] for rejecting mismatches,
+/// Cheaper than computing the full score for rejecting mismatches,
 /// if the minimum score exceeds the score of a mismatch.
 #[must_use]
 pub(crate) fn match_score_at_least(
@@ -246,6 +256,17 @@ pub struct MatchThresholds {
     pub candidate: f64,
 }
 
+impl MatchThresholds {
+    /// Candidates with a lower score cannot affect the outcome of [`select_best_match()`].
+    ///
+    /// They can neither be accepted nor reported, and they are too far behind
+    /// an accepted candidate to violate the margin.
+    #[must_use]
+    fn min_relevant_score(&self) -> f64 {
+        self.candidate.min(self.accept - self.margin)
+    }
+}
+
 impl Default for MatchThresholds {
     fn default() -> Self {
         Self {
@@ -274,6 +295,26 @@ pub(crate) enum MatchOutcome {
     Unmatched,
 }
 
+impl MatchOutcome {
+    /// Converts the candidate indexes.
+    #[must_use]
+    pub(crate) fn map_index(self, map: impl Fn(usize) -> usize) -> Self {
+        match self {
+            Self::Matched { index, score } => Self::Matched {
+                index: map(index),
+                score,
+            },
+            Self::Ambiguous { candidates } => Self::Ambiguous {
+                candidates: candidates
+                    .into_iter()
+                    .map(|(index, score)| (map(index), score))
+                    .collect(),
+            },
+            Self::Unmatched => Self::Unmatched,
+        }
+    }
+}
+
 /// Selects the best candidate for a track.
 ///
 /// Candidates with the same ISRC are preferred, ties are resolved
@@ -284,10 +325,27 @@ pub(crate) fn select_best_match<'a>(
     candidates: impl IntoIterator<Item = &'a TrackMetadata>,
     thresholds: &MatchThresholds,
 ) -> MatchOutcome {
+    select_best_match_at_least(
+        track,
+        candidates,
+        thresholds,
+        thresholds.min_relevant_score(),
+    )
+}
+
+/// Ignores candidates below a minimum score.
+fn select_best_match_at_least<'a>(
+    track: &TrackMetadata,
+    candidates: impl IntoIterator<Item = &'a TrackMetadata>,
+    thresholds: &MatchThresholds,
+    min_score: f64,
+) -> MatchOutcome {
     let mut scored = candidates
         .into_iter()
         .enumerate()
-        .map(|(index, candidate)| (index, match_score(track, candidate)))
+        .filter_map(|(index, candidate)| {
+            match_score_at_least(track, candidate, min_score).map(|score| (index, score))
+        })
         .collect::<Vec<_>>();
     if let Some((index, score)) = scored.iter().filter(|(_, score)| score.isrc_match).min_by(
         // Returns the first of equal candidates.
@@ -337,6 +395,7 @@ fn compare_duration_diff(lhs: Option<f64>, rhs: Option<f64>) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::playlist_sync::test_rng::TestRng;
 
     fn track(title: &str, artist: &str, duration_secs: Option<f64>) -> TrackMetadata {
         TrackMetadata::new(title, [artist], None, duration_secs, None)
@@ -362,6 +421,63 @@ mod tests {
                         (full.score >= min_score).then_some(full),
                         "{lhs:?} {rhs:?} {min_score}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ignoring_irrelevant_candidates_keeps_the_outcome() {
+        let with_isrc = |title: &str, artist: &str, duration_secs: f64| {
+            TrackMetadata::new(
+                title,
+                [artist],
+                None,
+                Some(duration_secs),
+                Some("USRC17607839"),
+            )
+        };
+        let tracks = [
+            track("Song", "Artist", Some(200.0)),
+            track("Song", "Artist", Some(203.0)),
+            track("Song", "Artist", Some(230.0)),
+            track("Song (Extended Mix)", "Artist", Some(201.0)),
+            track("Other Song", "Artist", Some(200.0)),
+            track("Song", "Another Artist", None),
+            track("Sonng", "Artits", Some(199.0)),
+            track("Song Two", "Artist", Some(200.0)),
+            track("Completely Different", "Somebody", None),
+            with_isrc("Song", "Artist", 200.0),
+            with_isrc("Something Else", "Nobody", 100.0),
+        ];
+        let mut rng = TestRng(42);
+        for accept in [0.0, 0.5, 0.6, 0.7, 0.85, 1.0] {
+            for margin in [0.0, 0.05, 0.3] {
+                let thresholds = MatchThresholds {
+                    accept,
+                    margin,
+                    ..Default::default()
+                };
+                for track in &tracks {
+                    for _ in 0..20 {
+                        let count = rng.next() % (tracks.len() + 1);
+                        let candidates = rng
+                            .permutation(tracks.len())
+                            .into_iter()
+                            .take(count)
+                            .map(|index| &tracks[index])
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            select_best_match(track, candidates.iter().copied(), &thresholds),
+                            select_best_match_at_least(
+                                track,
+                                candidates.iter().copied(),
+                                &thresholds,
+                                f64::NEG_INFINITY
+                            ),
+                            "{track:?} {candidates:?} {thresholds:?}"
+                        );
+                    }
                 }
             }
         }

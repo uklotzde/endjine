@@ -8,6 +8,7 @@ use std::{path::PathBuf, time::Duration};
 use anyhow::{Context as _, bail};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
+use tokio::sync::Mutex;
 
 use super::{
     auth::{Token, ensure_scopes, http_client, refresh_token},
@@ -21,6 +22,15 @@ pub(crate) const MAX_ITEMS_PER_REQUEST: usize = 100;
 
 /// Maximum number of items per page when reading playlists.
 const PLAYLIST_ITEMS_PAGE_SIZE: usize = 100;
+
+/// Fields of a playlist item that are deserialized, see [`PlaylistItem`].
+///
+/// Both the item and its deprecated alias are requested.
+const PLAYLIST_ITEM_FIELDS: &str = concat!(
+    "is_local,",
+    "item(type,uri,name,duration_ms,is_local,external_ids(isrc),artists(name),album(name),linked_from(uri)),",
+    "track(type,uri,name,duration_ms,is_local,external_ids(isrc),artists(name),album(name),linked_from(uri))",
+);
 
 /// Maximum number of search results.
 const MAX_SEARCH_LIMIT: usize = 10;
@@ -36,11 +46,12 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
 
 /// Client for the Spotify Web API.
 ///
-/// Refreshes the access token when needed and stores it.
+/// Refreshes the access token when needed and stores it. Requests
+/// can be sent concurrently.
 #[derive(Debug)]
 pub struct SpotifyClient {
     http: reqwest::Client,
-    token: Token,
+    token: Mutex<Token>,
     token_path: PathBuf,
 }
 
@@ -52,15 +63,25 @@ impl SpotifyClient {
         ensure_scopes(&token)?;
         Ok(Self {
             http,
-            token,
+            token: Mutex::new(token),
             token_path,
         })
     }
 
-    async fn refresh_token(&mut self) -> anyhow::Result<()> {
-        log::debug!("Refreshing Spotify access token");
-        self.token = refresh_token(&self.http, &self.token).await?;
-        self.token.save(&self.token_path)
+    /// Returns a valid access token.
+    ///
+    /// The token is refreshed if it expires soon or if it equals the
+    /// `rejected` token. Concurrent requests wait for a single refresh.
+    async fn access_token(&self, rejected: Option<&str>) -> anyhow::Result<String> {
+        let mut token = self.token.lock().await;
+        if token.expires_within(TOKEN_REFRESH_MARGIN)
+            || rejected.is_some_and(|rejected| rejected == token.access_token)
+        {
+            log::debug!("Refreshing Spotify access token");
+            *token = refresh_token(&self.http, &token).await?;
+            token.save(&self.token_path)?;
+        }
+        Ok(token.access_token.clone())
     }
 
     /// Sends a request with retries.
@@ -70,22 +91,18 @@ impl SpotifyClient {
     /// `idempotent` requests are also retried after timeouts and server
     /// errors, because the server might have applied them anyway.
     async fn send(
-        &mut self,
+        &self,
         idempotent: bool,
         build: impl Fn(&reqwest::Client) -> RequestBuilder,
     ) -> anyhow::Result<Response> {
         let mut retries = 0;
-        // Only refreshes after a rejected token count, a proactive refresh
+        // Only one refresh after a rejected token, a proactive refresh
         // before the expiry must not prevent a refresh after a 401.
+        let mut rejected = None;
         let mut refreshed_after_unauthorized = false;
         loop {
-            if self.token.expires_within(TOKEN_REFRESH_MARGIN) {
-                self.refresh_token().await?;
-            }
-            let response = build(&self.http)
-                .bearer_auth(&self.token.access_token)
-                .send()
-                .await;
+            let access_token = self.access_token(rejected.take().as_deref()).await?;
+            let response = build(&self.http).bearer_auth(&access_token).send().await;
             let response = match response {
                 Ok(response) => response,
                 Err(err)
@@ -105,7 +122,7 @@ impl SpotifyClient {
                 return Ok(response);
             }
             if status == StatusCode::UNAUTHORIZED && !refreshed_after_unauthorized {
-                self.refresh_token().await?;
+                rejected = Some(access_token);
                 refreshed_after_unauthorized = true;
                 continue;
             }
@@ -128,7 +145,7 @@ impl SpotifyClient {
         }
     }
 
-    async fn get<T: DeserializeOwned>(&mut self, url: &str) -> anyhow::Result<T> {
+    async fn get<T: DeserializeOwned>(&self, url: &str) -> anyhow::Result<T> {
         self.send(true, |http| http.get(url))
             .await?
             .json()
@@ -140,7 +157,7 @@ impl SpotifyClient {
     ///
     /// Only `idempotent` requests are retried after ambiguous failures.
     async fn send_json<B: Serialize, T: DeserializeOwned>(
-        &mut self,
+        &self,
         method: Method,
         url: &str,
         body: &B,
@@ -156,19 +173,19 @@ impl SpotifyClient {
     }
 
     /// Fetches the metadata of a playlist.
-    pub(crate) async fn playlist(&mut self, playlist_id: &str) -> anyhow::Result<Playlist> {
+    pub(crate) async fn playlist(&self, playlist_id: &str) -> anyhow::Result<Playlist> {
         let url = format!("{API_BASE_URL}/playlists/{playlist_id}?fields=name,snapshot_id");
         self.get(&url).await.context("get playlist")
     }
 
     /// Fetches all items of a playlist in order.
     pub(crate) async fn playlist_items(
-        &mut self,
+        &self,
         playlist_id: &str,
     ) -> anyhow::Result<Vec<PlaylistItem>> {
         let mut items = Vec::new();
         let mut next = Some(format!(
-            "{API_BASE_URL}/playlists/{playlist_id}/items?limit={PLAYLIST_ITEMS_PAGE_SIZE}&additional_types=track,episode&market=from_token"
+            "{API_BASE_URL}/playlists/{playlist_id}/items?limit={PLAYLIST_ITEMS_PAGE_SIZE}&additional_types=track,episode&market=from_token&fields=next,items({PLAYLIST_ITEM_FIELDS})"
         ));
         while let Some(url) = next {
             let page: Paging<PlaylistItem> = self.get(&url).await.context("get playlist items")?;
@@ -181,7 +198,7 @@ impl SpotifyClient {
     /// Searches for tracks.
     ///
     /// Returns at most [`MAX_SEARCH_LIMIT`] tracks.
-    pub(crate) async fn search_tracks(&mut self, query: &str) -> anyhow::Result<Vec<Track>> {
+    pub(crate) async fn search_tracks(&self, query: &str) -> anyhow::Result<Vec<Track>> {
         let limit = MAX_SEARCH_LIMIT.to_string();
         let response: SearchResponse = self
             .send(true, |http| {
@@ -204,7 +221,7 @@ impl SpotifyClient {
     ///
     /// Returns the new snapshot id.
     pub(crate) async fn add_items(
-        &mut self,
+        &self,
         playlist_id: &str,
         uris: &[String],
         position: usize,
@@ -228,7 +245,7 @@ impl SpotifyClient {
     ///
     /// Returns the new snapshot id.
     pub(crate) async fn remove_items(
-        &mut self,
+        &self,
         playlist_id: &str,
         uris: &[String],
         snapshot_id: &str,
@@ -261,7 +278,7 @@ impl SpotifyClient {
     /// Both positions refer to the playlist before the move.
     /// Returns the new snapshot id.
     pub(crate) async fn move_items(
-        &mut self,
+        &self,
         playlist_id: &str,
         range_start: usize,
         range_length: usize,
