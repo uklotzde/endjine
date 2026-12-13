@@ -128,7 +128,7 @@ where
     let kept_base = restrict(&base);
     let kept_local = restrict(&local);
     let kept_remote = restrict(&remote);
-    let mut merged = if kept_local == kept_base {
+    let merged = if kept_local == kept_base {
         kept_remote
     } else if kept_remote == kept_base || kept_local == kept_remote {
         kept_local
@@ -139,7 +139,6 @@ where
         let moved_remote = moved_items(&kept_base, &kept_remote)
             .into_iter()
             .collect::<HashSet<_>>();
-        let other = preferred.other();
         for item in &kept_base {
             if moved_local.contains(item) && moved_remote.contains(item) {
                 conflicts.push(MergeConflict::MovedOnBothSides {
@@ -154,21 +153,20 @@ where
                 .filter(|item| !moved_local.contains(item) && !moved_remote.contains(item))
                 .cloned(),
         );
-        // Items moved on the preferred side, including those moved on both sides.
-        merged.insert_missing_from(lists.get(preferred), |item| match preferred {
-            Side::Local => moved_local.contains(item),
-            Side::Remote => moved_remote.contains(item),
-        });
-        // Items only moved on the other side.
-        merged.insert_missing_from(lists.get(other), |item| match other {
-            Side::Local => moved_local.contains(item),
-            Side::Remote => moved_remote.contains(item),
-        });
+        // Items moved on the preferred side first, including those moved
+        // on both sides, then the items only moved on the other side.
+        for side in [preferred, preferred.other()] {
+            let moved = match side {
+                Side::Local => &moved_local,
+                Side::Remote => &moved_remote,
+            };
+            merged.insert_missing_from(lists.get(side), |item| moved.contains(item));
+        }
         merged.into_vec()
     };
 
     // Insert added items, first from the preferred side.
-    let mut merged_list = MergedList::new(merged.drain(..));
+    let mut merged_list = MergedList::new(merged);
     for side in [preferred, preferred.other()] {
         merged_list.insert_missing_from(lists.get(side), |item| !base_set.contains(item));
     }
@@ -209,30 +207,41 @@ where
     K: Clone + Eq + Hash,
 {
     debug_assert_eq!(before.len(), after.len());
-    let before_index = before
+    let stable = stable_items(before, after);
+    after
+        .iter()
+        .filter(|item| !stable.contains(item))
+        .cloned()
+        .collect()
+}
+
+/// Determines the items of a list that keep their relative order
+/// in another list, i.e. a longest common subsequence.
+///
+/// All items of `list` must be contained in `order`.
+pub(super) fn stable_items<'a, K>(order: &[K], list: &'a [K]) -> HashSet<&'a K>
+where
+    K: Eq + Hash,
+{
+    let order_index = order
         .iter()
         .enumerate()
         .map(|(index, item)| (item, index))
         .collect::<HashMap<_, _>>();
-    let positions = after
+    let positions = list
         .iter()
-        .map(|item| before_index[item])
+        .map(|item| order_index[item])
         .collect::<Vec<_>>();
-    let stable = longest_increasing_subsequence(&positions)
+    longest_increasing_subsequence(&positions)
         .into_iter()
-        .collect::<HashSet<_>>();
-    after
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !stable.contains(index))
-        .map(|(_, item)| item.clone())
+        .map(|index| &list[index])
         .collect()
 }
 
 /// Computes a longest strictly increasing subsequence.
 ///
 /// Returns the indexes of the elements in ascending order.
-pub(super) fn longest_increasing_subsequence(values: &[usize]) -> Vec<usize> {
+fn longest_increasing_subsequence(values: &[usize]) -> Vec<usize> {
     // Index of the smallest tail element of all increasing subsequences
     // with length i + 1.
     let mut tails: Vec<usize> = Vec::new();

@@ -238,11 +238,8 @@ pub(crate) async fn load_local_playlist(
     // Track rows of multiple origin databases might share the same
     // reference. Keep the first one, like a single lookup would.
     let mut tracks = HashMap::<OriginTrackRef, LocalTrack>::with_capacity(entries.len());
-    sqlx::query_as::<_, TrackRow>(concat!(
-        r#"SELECT "Track"."originDatabaseUuid","Track"."originTrackId","Track"."path","Track"."uri","Track"."title","Track"."artist","Track"."album","Track"."remixer","Track"."length" "#,
-        r#"FROM "PlaylistEntity" JOIN "Track" "#,
-        r#"ON "Track"."originDatabaseUuid"="PlaylistEntity"."databaseUuid" AND "Track"."originTrackId"="PlaylistEntity"."trackId" "#,
-        r#"WHERE "PlaylistEntity"."listId"=?1 ORDER BY "Track"."id""#
+    sqlx::query_as::<_, TrackRow>(select_tracks!(
+        r#"JOIN "PlaylistEntity" ON "Track"."originDatabaseUuid"="PlaylistEntity"."databaseUuid" AND "Track"."originTrackId"="PlaylistEntity"."trackId" WHERE "PlaylistEntity"."listId"=?1 ORDER BY "Track"."id""#
     ))
     .bind(playlist_id)
     .fetch(&mut *connection)

@@ -152,7 +152,7 @@ struct SyncArgs {
     #[arg(long)]
     apply: bool,
 
-    /// Don't create a backup of the database before applying changes.
+    /// Don't create a backup of the database before modifying the local playlist.
     #[arg(long, requires = "apply")]
     no_backup: bool,
 
@@ -208,17 +208,11 @@ fn config_dir() -> anyhow::Result<PathBuf> {
     Ok(config_dir.join("endjine").join("spotify"))
 }
 
-fn token_file(args: &SpotifyArgs) -> anyhow::Result<PathBuf> {
-    match &args.token_file {
-        Some(token_file) => Ok(token_file.clone()),
-        None => Ok(config_dir()?.join("token.json")),
-    }
-}
-
-fn mapping_file(args: &SpotifyArgs) -> anyhow::Result<PathBuf> {
-    match &args.mapping_file {
-        Some(mapping_file) => Ok(mapping_file.clone()),
-        None => Ok(config_dir()?.join("mappings.json")),
+/// Returns the given file or the default file in the configuration directory.
+fn config_file(file: Option<&PathBuf>, default: impl AsRef<Path>) -> anyhow::Result<PathBuf> {
+    match file {
+        Some(file) => Ok(file.clone()),
+        None => Ok(config_dir()?.join(default)),
     }
 }
 
@@ -242,7 +236,7 @@ pub(crate) async fn run_without_database(args: &SpotifyArgs) -> anyhow::Result<(
             client_id,
             redirect_port,
         }) => {
-            let token_file = token_file(args)?;
+            let token_file = config_file(args.token_file.as_ref(), "token.json")?;
             log::info!(
                 "The redirect URI \"{redirect_uri}\" must be registered for your Spotify app",
                 redirect_uri = redirect_uri(*redirect_port)
@@ -312,12 +306,10 @@ async fn sync(
         bail!("playlist \"{playlist_path}\" not found");
     };
 
-    let state_file = match state_file {
-        Some(state_file) => state_file.clone(),
-        None => config_dir()?
-            .join("playlists")
-            .join(format!("{spotify_playlist_id}.json")),
-    };
+    let state_file = config_file(
+        state_file.as_ref(),
+        Path::new("playlists").join(format!("{spotify_playlist_id}.json")),
+    )?;
     let report_file = report_file
         .clone()
         .unwrap_or_else(|| state_file.with_extension("report.json"));
@@ -332,14 +324,13 @@ async fn sync(
         }
     };
 
-    let mapping_file = mapping_file(args)?;
+    let mapping_file = config_file(args.mapping_file.as_ref(), "mappings.json")?;
     let mut mappings = MappingStore::load(&mapping_file).context("load mappings")?;
-    let mut client = SpotifyClient::new(token_file(args)?)?;
+    let mut client = SpotifyClient::new(config_file(args.token_file.as_ref(), "token.json")?)?;
 
-    if *apply && !no_backup {
-        backup_database(pool, db_file_path).await?;
-    }
-
+    let backup_file_path = (*apply && !no_backup)
+        .then(|| backup_file_path(db_file_path))
+        .transpose()?;
     let thresholds = MatchThresholds {
         accept: *min_score,
         ..Default::default()
@@ -354,6 +345,7 @@ async fn sync(
         thresholds,
         search: !no_search,
         apply: *apply,
+        backup_file_path: backup_file_path.as_deref(),
     };
     let result =
         sync_spotify_playlist(pool, &mut client, &mut mappings, state.as_ref(), &params).await;
@@ -380,8 +372,8 @@ async fn sync(
     Ok(())
 }
 
-/// Creates a consistent copy of the database next to the database file.
-async fn backup_database(pool: &SqlitePool, db_file_path: &Path) -> anyhow::Result<()> {
+/// A new timestamped file next to the database file.
+fn backup_file_path(db_file_path: &Path) -> anyhow::Result<PathBuf> {
     let mut backup_file_name = db_file_path
         .file_name()
         .context("missing database file name")?
@@ -390,15 +382,7 @@ async fn backup_database(pool: &SqlitePool, db_file_path: &Path) -> anyhow::Resu
         ".backup-{timestamp}",
         timestamp = UnixTimestamp::now().seconds_since_epoch_origin
     ));
-    let backup_file_path = db_file_path.with_file_name(backup_file_name);
-    endjine::backup_database(pool, &backup_file_path)
-        .await
-        .context("back up database")?;
-    log::info!(
-        "Backed up database into \"{backup_file_path}\"",
-        backup_file_path = backup_file_path.display()
-    );
-    Ok(())
+    Ok(db_file_path.with_file_name(backup_file_name))
 }
 
 fn log_unpaired(side: &str, unpaired: &[UnpairedTrack]) {
@@ -503,7 +487,7 @@ async fn map(
         .as_deref()
         .map(parse_spotify_track_uri)
         .transpose()?;
-    let mapping_file = mapping_file(args)?;
+    let mapping_file = config_file(args.mapping_file.as_ref(), "mappings.json")?;
     let mut mappings = MappingStore::load(&mapping_file).context("load mappings")?;
     match (local.as_deref(), spotify.as_deref()) {
         (Some(local), Some(spotify)) => {

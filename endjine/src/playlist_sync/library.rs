@@ -3,13 +3,15 @@
 
 //! Matching remote tracks with the local library.
 
-use std::{cell::OnceCell, collections::HashMap};
+use std::collections::HashMap;
 
 use crate::OriginTrackRef;
 
 use super::{
     local::LocalTrack,
-    matching::{MatchOutcome, MatchThresholds, TrackMetadata, match_score, select_best_match},
+    matching::{
+        MatchOutcome, MatchThresholds, TrackMetadata, match_score_at_least, select_best_match,
+    },
 };
 
 /// Number of the best candidates whose ISRC is compared.
@@ -27,8 +29,6 @@ pub(crate) struct LocalLibrary {
     by_key: HashMap<String, usize>,
     /// Indexes of the tracks by the words of their title and artists.
     by_word: HashMap<String, Vec<usize>>,
-    /// Lazily read ISRCs.
-    isrcs: Vec<OnceCell<Option<String>>>,
 }
 
 /// Words of the title and the artists.
@@ -63,13 +63,11 @@ impl LocalLibrary {
                 }
             }
         }
-        let isrcs = tracks.iter().map(|_| OnceCell::new()).collect();
         Self {
             tracks,
             metadata,
             by_key,
             by_word,
-            isrcs,
         }
     }
 
@@ -83,12 +81,6 @@ impl LocalLibrary {
         self.by_key
             .get(key)
             .map(|&index| self.tracks[index].track_ref)
-    }
-
-    /// The ISRC of a track, if it has already been read.
-    #[must_use]
-    pub(crate) fn isrc(&self, index: usize) -> Option<&str> {
-        self.isrcs[index].get()?.as_deref()
     }
 
     /// Indexes of all tracks that share at least one word with the given metadata.
@@ -122,7 +114,7 @@ impl LocalLibrary {
     /// Finds a track in the library.
     ///
     /// The best candidates by metadata are compared by their ISRC, which is
-    /// read once per track with `read_isrc`. The indexes of the outcome refer
+    /// read with `read_isrc`. The indexes of the outcome refer
     /// to [`LocalLibrary::tracks()`].
     #[must_use]
     pub(crate) fn find(
@@ -134,8 +126,10 @@ impl LocalLibrary {
         let mut scored = self
             .candidate_indexes(metadata)
             .into_iter()
-            .map(|index| (index, match_score(metadata, &self.metadata[index]).score))
-            .filter(|(_, score)| *score >= thresholds.candidate)
+            .filter_map(|index| {
+                match_score_at_least(metadata, &self.metadata[index], thresholds.candidate)
+                    .map(|score| (index, score.score))
+            })
             .collect::<Vec<_>>();
         scored.sort_by(|(_, lhs), (_, rhs)| rhs.total_cmp(lhs));
         scored.truncate(MAX_ISRC_CANDIDATES);
@@ -150,8 +144,7 @@ impl LocalLibrary {
                     return self.metadata[index].clone();
                 }
                 let track = &self.tracks[index];
-                let isrc = self.isrcs[index].get_or_init(|| read_isrc(track));
-                track.metadata(isrc.as_deref())
+                track.metadata(read_isrc(track).as_deref())
             })
             .collect::<Vec<_>>();
         match select_best_match(metadata, &candidates, thresholds) {

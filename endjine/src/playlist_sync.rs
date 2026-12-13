@@ -15,6 +15,8 @@
 //! - [Reports](SyncReport) for manual post-processing.
 
 mod edit;
+#[cfg(test)]
+pub(crate) use self::edit::move_range;
 pub(crate) use self::edit::{ListEdit, plan_list_edits};
 
 mod library;

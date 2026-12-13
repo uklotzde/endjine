@@ -8,7 +8,7 @@ use std::{
     hash::Hash,
 };
 
-use super::merge::longest_increasing_subsequence;
+use super::merge::stable_items;
 
 /// An edit operation on a list.
 ///
@@ -18,11 +18,16 @@ pub(crate) enum ListEdit<K> {
     /// Removes all occurrences of the items.
     Remove { items: Vec<K> },
 
-    /// Moves a single item.
+    /// Moves a range of consecutive items.
     ///
     /// `insert_before` is the position of the item before which the moved
-    /// item is inserted, or the length of the list for moving it to the end.
-    Move { from: usize, insert_before: usize },
+    /// items are inserted, or the length of the list for moving them to the end.
+    /// It must not be within the moved range.
+    Move {
+        from: usize,
+        length: usize,
+        insert_before: usize,
+    },
 
     /// Inserts consecutive items at a position.
     Insert { position: usize, items: Vec<K> },
@@ -40,20 +45,25 @@ where
         }
         ListEdit::Move {
             from,
+            length,
             insert_before,
-        } => {
-            let item = list.remove(*from);
-            let position = if insert_before > from {
-                insert_before - 1
-            } else {
-                *insert_before
-            };
-            list.insert(position, item);
-        }
+        } => move_range(list, *from, *length, *insert_before),
         ListEdit::Insert { position, items } => {
             list.splice(*position..*position, items.iter().cloned());
         }
     }
+}
+
+/// Moves a range of consecutive items, see [`ListEdit::Move`].
+pub(crate) fn move_range<T>(list: &mut Vec<T>, from: usize, length: usize, insert_before: usize) {
+    debug_assert!(insert_before <= from || insert_before >= from + length);
+    let items = list.drain(from..from + length).collect::<Vec<_>>();
+    let position = if insert_before > from {
+        insert_before - length
+    } else {
+        insert_before
+    };
+    list.splice(position..position, items);
 }
 
 /// Plans edit operations for transforming a list into a target list.
@@ -110,24 +120,30 @@ where
         .enumerate()
         .map(|(index, item)| (item, index))
         .collect::<HashMap<_, _>>();
-    let positions = working
-        .iter()
-        .map(|item| target_index[item])
-        .collect::<Vec<_>>();
-    let stable = longest_increasing_subsequence(&positions)
+    let stable = stable_items(target, &working)
         .into_iter()
-        .map(|index| working[index].clone())
+        .cloned()
         .collect::<HashSet<_>>();
     let mut ordered = working.clone();
     ordered.sort_by_key(|item| target_index[item]);
-    for (ordered_index, item) in ordered.iter().enumerate() {
+    let mut ordered_index = 0;
+    while ordered_index < ordered.len() {
+        let item = &ordered[ordered_index];
         if stable.contains(item) {
+            ordered_index += 1;
             continue;
         }
         let from = working
             .iter()
             .position(|other| other == item)
             .expect("contained");
+        // Extend the range with the following moved items that are
+        // already consecutive.
+        let length = 1 + ordered[ordered_index + 1..]
+            .iter()
+            .zip(&working[from + 1..])
+            .take_while(|(next, other)| !stable.contains(*next) && next == other)
+            .count();
         // Insert after the predecessor in the target order, which
         // is either stable or has already been moved.
         let insert_before = if ordered_index == 0 {
@@ -140,12 +156,14 @@ where
                 .expect("contained")
                 + 1
         };
-        if insert_before == from || insert_before == from + 1 {
+        ordered_index += length;
+        if insert_before == from || insert_before == from + length {
             // Already in place.
             continue;
         }
         let edit = ListEdit::Move {
             from,
+            length,
             insert_before,
         };
         apply_list_edit(&mut working, &edit);
@@ -209,6 +227,7 @@ mod tests {
             check(&[1, 2, 3, 4], &[2, 3, 4, 1], 10),
             [ListEdit::Move {
                 from: 0,
+                length: 1,
                 insert_before: 4
             }]
         );
@@ -216,7 +235,24 @@ mod tests {
             check(&[1, 2, 3, 4], &[4, 1, 2, 3], 10),
             [ListEdit::Move {
                 from: 3,
+                length: 1,
                 insert_before: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn consecutive_items_are_moved_together() {
+        assert!(matches!(
+            check(&[1, 2, 3, 4, 5, 6], &[4, 5, 6, 1, 2, 3], 10)[..],
+            [ListEdit::Move { length: 3, .. }]
+        ));
+        assert_eq!(
+            check(&[1, 2, 3, 4, 5, 6, 7], &[1, 5, 6, 2, 3, 4, 7], 10),
+            [ListEdit::Move {
+                from: 4,
+                length: 2,
+                insert_before: 1
             }]
         );
     }

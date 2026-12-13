@@ -3,7 +3,12 @@
 
 //! Bidirectional synchronization of a local playlist with a Spotify playlist.
 
-use std::{cell::OnceCell, collections::HashSet, fmt};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::{HashMap, HashSet},
+    fmt,
+    path::Path,
+};
 
 use anyhow::{Context as _, bail, ensure};
 use itertools::Itertools as _;
@@ -11,7 +16,7 @@ use sqlx::SqlitePool;
 use tokio::task::block_in_place;
 
 use crate::{
-    OriginTrackRef, Playlist, PlaylistId, TrackFileResolver,
+    OriginTrackRef, Playlist, PlaylistId, TrackFileResolver, backup_database,
     playlist_sync::{
         InitialSync, ListEdit, LocalLibrary, LocalPlaylistItem, LocalTrack, Mapping, MappingStatus,
         MappingStore, MatchOutcome, MatchThresholds, MergeConflict, PairKey, ReportCandidate,
@@ -92,6 +97,11 @@ pub struct SpotifySyncParams<'a> {
 
     /// Apply the changes. Otherwise only report what would be changed.
     pub apply: bool,
+
+    /// Back up the database into this new file before modifying the local playlist.
+    ///
+    /// No backup is created if the local playlist remains unchanged.
+    pub backup_file_path: Option<&'a Path>,
 }
 
 /// Result of a synchronization.
@@ -146,8 +156,8 @@ struct LocalEntry {
     item: LocalPlaylistItem,
     key: String,
     status: Status,
-    /// Lazily read from the file.
-    isrc: OnceCell<Option<String>>,
+    /// Lazily prepared for matching.
+    metadata: OnceCell<TrackMetadata>,
 }
 
 impl LocalEntry {
@@ -158,11 +168,12 @@ impl LocalEntry {
         }
     }
 
-    fn isrc(&self, resolver: &TrackFileResolver) -> Option<String> {
+    fn metadata(&self, isrcs: &LocalIsrcs<'_>) -> Option<&TrackMetadata> {
         let track = self.track()?;
-        self.isrc
-            .get_or_init(|| read_local_isrc(resolver, track))
-            .clone()
+        Some(
+            self.metadata
+                .get_or_init(|| track.metadata(isrcs.get(track).as_deref())),
+        )
     }
 }
 
@@ -368,7 +379,7 @@ async fn read_playlists(
             key: item.key(),
             item,
             status: Status::Pending,
-            isrc: OnceCell::new(),
+            metadata: OnceCell::new(),
         })
         .collect();
     let (remote_current_keys, remote) = remote_entries(&spotify_items, remote_duplicates);
@@ -397,9 +408,10 @@ async fn pair_entries(
         search,
         ..
     } = *params;
+    let isrcs = &LocalIsrcs::new(resolver);
 
     entries.apply_mappings(mappings);
-    match_within_playlists(mappings, entries, resolver, &thresholds);
+    match_within_playlists(mappings, entries, isrcs, &thresholds);
     entries.apply_mappings(mappings);
     if entries
         .remote
@@ -407,10 +419,10 @@ async fn pair_entries(
         .any(|entry| entry.status.is_open() && entry.track.is_some())
     {
         let library = load_library(pool, library).await?;
-        match_with_library(mappings, entries, library, resolver, &thresholds);
+        match_with_library(mappings, entries, library, isrcs, &thresholds);
         entries.apply_mappings(mappings);
     }
-    search_local_tracks(client, mappings, entries, resolver, &thresholds, search).await;
+    search_local_tracks(client, mappings, entries, isrcs, &thresholds, search).await;
     entries.apply_mappings(mappings);
     ensure_local_availability(pool, entries, library).await
 }
@@ -419,17 +431,16 @@ async fn pair_entries(
 fn match_within_playlists(
     mappings: &mut MappingStore,
     entries: &Entries,
-    resolver: &TrackFileResolver,
+    isrcs: &LocalIsrcs<'_>,
     thresholds: &MatchThresholds,
 ) {
     for entry in &entries.local {
         if !entry.status.is_open() {
             continue;
         }
-        let Some(track) = entry.track() else {
+        let Some(metadata) = entry.metadata(isrcs) else {
             continue;
         };
-        let metadata = track.metadata(entry.isrc(resolver).as_deref());
         if !metadata.is_matchable() {
             continue;
         }
@@ -445,7 +456,7 @@ fn match_within_playlists(
             .filter(|(uri, _)| mappings.find_by_remote(uri).is_none())
             .unzip();
         if let MatchOutcome::Matched { index, score } =
-            select_best_match(&metadata, candidates, thresholds)
+            select_best_match(metadata, candidates, thresholds)
         {
             mappings.insert_auto(&entry.key, keys[index], score.score);
         }
@@ -457,7 +468,7 @@ fn match_with_library(
     mappings: &mut MappingStore,
     entries: &mut Entries,
     library: &LocalLibrary,
-    resolver: &TrackFileResolver,
+    isrcs: &LocalIsrcs<'_>,
     thresholds: &MatchThresholds,
 ) {
     for entry in &mut entries.remote {
@@ -467,11 +478,10 @@ fn match_with_library(
         let Some(RemoteTrack { track, metadata }) = &entry.track else {
             continue;
         };
-        let outcome = library.find(metadata, thresholds, |local| {
-            read_local_isrc(resolver, local)
-        });
+        let outcome = library.find(metadata, thresholds, |local| isrcs.get(local));
         let report_candidate = |index: usize, score: f64| ReportCandidate {
-            track: library.tracks()[index].report_track(None, library.isrc(index)),
+            track: library.tracks()[index]
+                .report_track(None, isrcs.cached(&library.tracks()[index]).as_deref()),
             score,
         };
         if let Some((reason, candidates)) = resolve_outcome(
@@ -495,7 +505,7 @@ async fn search_local_tracks(
     client: &mut SpotifyClient,
     mappings: &mut MappingStore,
     entries: &mut Entries,
-    resolver: &TrackFileResolver,
+    isrcs: &LocalIsrcs<'_>,
     thresholds: &MatchThresholds,
     search: bool,
 ) {
@@ -505,11 +515,9 @@ async fn search_local_tracks(
             .iter()
             .filter(|entry| entry.status.is_open())
             .filter(|entry| {
-                entry.track().is_some_and(|track| {
-                    track
-                        .metadata(entry.isrc(resolver).as_deref())
-                        .is_matchable()
-                })
+                entry
+                    .metadata(isrcs)
+                    .is_some_and(TrackMetadata::is_matchable)
             })
             .count()
     } else {
@@ -532,16 +540,18 @@ async fn search_local_tracks(
                 Status::Unpaired(UnpairedTrack::new(report_track, UnpairedReason::Missing));
             continue;
         };
-        let isrc = entry.isrc(resolver);
+        let isrc = isrcs.get(track);
         let report_track = track.report_track(Some(position), isrc.as_deref());
-        let metadata = track.metadata(isrc.as_deref());
+        let metadata = entry
+            .metadata
+            .get_or_init(|| track.metadata(isrc.as_deref()));
         let unpaired = if !metadata.is_matchable() {
             UnpairedTrack::new(report_track, UnpairedReason::InsufficientMetadata)
         } else if !search {
             UnpairedTrack::new(report_track, UnpairedReason::NotFound)
                 .with_message("not found in the Spotify playlist, searching is disabled")
         } else {
-            match search_spotify(client, mappings, &entry.key, &metadata, thresholds).await {
+            match search_spotify(client, mappings, &entry.key, metadata, thresholds).await {
                 Ok(None) => {
                     entry
                         .status
@@ -571,11 +581,16 @@ async fn ensure_local_availability(
     entries: &mut Entries,
     library: &mut Option<LocalLibrary>,
 ) -> anyhow::Result<()> {
+    let playlist_keys = entries
+        .local
+        .iter()
+        .map(|entry| entry.key.as_str())
+        .collect::<HashSet<_>>();
     for entry in &mut entries.remote {
         let Some(local_key) = entry.status.pair().map(|pair| pair.local.clone()) else {
             continue;
         };
-        if entries.local.iter().any(|local| local.key == local_key) {
+        if playlist_keys.contains(local_key.as_str()) {
             continue;
         }
         let library = load_library(pool, library).await?;
@@ -642,13 +657,18 @@ fn local_track_refs(
     entries: &Entries,
     library: Option<&LocalLibrary>,
 ) -> anyhow::Result<Vec<OriginTrackRef>> {
+    // Reversed to keep the first entry of duplicate keys.
+    let playlist_refs = entries
+        .local
+        .iter()
+        .rev()
+        .map(|entry| (entry.key.as_str(), entry.item.track_ref()))
+        .collect::<HashMap<_, _>>();
     keys.iter()
         .map(|key| {
-            entries
-                .local
-                .iter()
-                .find(|entry| &entry.key == key)
-                .map(|entry| entry.item.track_ref())
+            playlist_refs
+                .get(key.as_str())
+                .copied()
                 .or_else(|| library.and_then(|library| library.track_ref(key)))
                 .with_context(|| format!("unknown local track \"{key}\""))
         })
@@ -688,9 +708,11 @@ fn plan_remote_edits(
             }),
             ListEdit::Move {
                 from,
+                length,
                 insert_before,
             } => Ok(ListEdit::Move {
                 from,
+                length,
                 insert_before,
             }),
             ListEdit::Insert { position, items } => Ok(ListEdit::Insert {
@@ -730,27 +752,43 @@ fn protect_base_pairs(
     local: &mut [SideItem<PairKey, String>],
     remote: &mut [SideItem<PairKey, RemoteKey>],
 ) -> Vec<PairKey> {
-    let paired = local
+    let mut paired_by_local = HashMap::<&str, Vec<&PairKey>>::new();
+    let mut paired_by_remote = HashMap::<&str, Vec<&PairKey>>::new();
+    for pair in local
         .iter()
         .filter_map(SideItem::paired)
         .chain(remote.iter().filter_map(SideItem::paired))
-        .cloned()
-        .collect::<HashSet<_>>();
-    let is_repaired = |pair: &PairKey| {
-        paired.iter().any(|other| {
-            other != pair && (other.local == pair.local || other.remote == pair.remote)
-        })
+    {
+        paired_by_local.entry(&pair.local).or_default().push(pair);
+        paired_by_remote.entry(&pair.remote).or_default().push(pair);
+    }
+    let is_repaired_by = |paired: &HashMap<&str, Vec<&PairKey>>, key: &str, pair: &PairKey| {
+        paired
+            .get(key)
+            .is_some_and(|others| others.iter().any(|other| *other != pair))
     };
-    for pair in base.iter().filter(|pair| !is_repaired(pair)) {
-        for item in &mut *local {
-            if matches!(item, SideItem::Unpaired(key) if *key == pair.local) {
-                *item = SideItem::Paired(pair.clone());
-            }
+    // The first base pair of a key wins.
+    let mut protected_by_local = HashMap::<&str, &PairKey>::new();
+    let mut protected_by_remote = HashMap::<&str, &PairKey>::new();
+    for pair in base.iter().filter(|pair| {
+        !is_repaired_by(&paired_by_local, &pair.local, pair)
+            && !is_repaired_by(&paired_by_remote, &pair.remote, pair)
+    }) {
+        protected_by_local.entry(&pair.local).or_insert(pair);
+        protected_by_remote.entry(&pair.remote).or_insert(pair);
+    }
+    for item in &mut *local {
+        if let SideItem::Unpaired(key) = item
+            && let Some(pair) = protected_by_local.get(key.as_str())
+        {
+            *item = SideItem::Paired((*pair).clone());
         }
-        for item in &mut *remote {
-            if matches!(item, SideItem::Unpaired(RemoteKey::Uri(uri)) if *uri == pair.remote) {
-                *item = SideItem::Paired(pair.clone());
-            }
+    }
+    for item in &mut *remote {
+        if let SideItem::Unpaired(RemoteKey::Uri(uri)) = item
+            && let Some(pair) = protected_by_remote.get(uri.as_str())
+        {
+            *item = SideItem::Paired((*pair).clone());
         }
     }
 
@@ -852,10 +890,21 @@ async fn apply_changes(
         local_playlist_path,
         local_playlist_id,
         spotify_playlist_id,
+        backup_file_path,
         ..
     } = *params;
     if local_target.is_none() && remote_edits.is_empty() {
         return Ok(snapshot_id);
+    }
+    // A backup cannot be created within a transaction, i.e. after locking.
+    if let (Some(backup_file_path), Some(_)) = (backup_file_path, &local_target) {
+        backup_database(pool, backup_file_path)
+            .await
+            .context("back up database")?;
+        log::info!(
+            "Backed up database into \"{backup_file_path}\"",
+            backup_file_path = backup_file_path.display()
+        );
     }
     // Lock the database before modifying the Spotify playlist. This fails
     // early if another application like Engine DJ is accessing it, and the
@@ -990,6 +1039,41 @@ fn remote_entries(
     (keys, entries)
 }
 
+/// ISRCs of local tracks, read lazily from their files.
+///
+/// Shared by the playlist entries and the library, so that
+/// each file is read at most once.
+struct LocalIsrcs<'a> {
+    resolver: &'a TrackFileResolver,
+    by_key: RefCell<HashMap<String, Option<String>>>,
+}
+
+impl<'a> LocalIsrcs<'a> {
+    fn new(resolver: &'a TrackFileResolver) -> Self {
+        Self {
+            resolver,
+            by_key: RefCell::default(),
+        }
+    }
+
+    /// Reads the ISRC of a track once.
+    fn get(&self, track: &LocalTrack) -> Option<String> {
+        if let Some(isrc) = self.by_key.borrow().get(&track.key) {
+            return isrc.clone();
+        }
+        let isrc = read_local_isrc(self.resolver, track);
+        self.by_key
+            .borrow_mut()
+            .insert(track.key.clone(), isrc.clone());
+        isrc
+    }
+
+    /// The ISRC of a track, if it has already been read.
+    fn cached(&self, track: &LocalTrack) -> Option<String> {
+        self.by_key.borrow().get(&track.key).cloned().flatten()
+    }
+}
+
 fn read_local_isrc(resolver: &TrackFileResolver, track: &LocalTrack) -> Option<String> {
     let path = track.path.as_deref()?;
     let file_path = resolver
@@ -1101,11 +1185,12 @@ async fn apply_remote_edit(
         }
         ListEdit::Move {
             from,
+            length,
             insert_before,
         } => {
-            log::debug!("Moving item from {from} before {insert_before}");
+            log::debug!("Moving {length} item(s) from {from} before {insert_before}");
             snapshot_id = client
-                .move_item(playlist_id, from, insert_before, &snapshot_id)
+                .move_items(playlist_id, from, length, insert_before, &snapshot_id)
                 .await?;
         }
         ListEdit::Insert { position, items } => {
@@ -1139,6 +1224,7 @@ async fn verify_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::playlist_sync::move_range;
 
     fn uri(id: &str) -> RemoteKey {
         RemoteKey::Uri(format!("spotify:track:{id}"))
@@ -1157,16 +1243,9 @@ mod tests {
                 }
                 ListEdit::Move {
                     from,
+                    length,
                     insert_before,
-                } => {
-                    let uri = uris.remove(from);
-                    let position = if insert_before > from {
-                        insert_before - 1
-                    } else {
-                        insert_before
-                    };
-                    uris.insert(position, uri);
-                }
+                } => move_range(&mut uris, from, length, insert_before),
                 ListEdit::Insert { position, items } => {
                     uris.splice(position..position, items.into_iter().map(Some));
                 }

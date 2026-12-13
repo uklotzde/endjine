@@ -23,7 +23,7 @@ pub(crate) const MAX_ITEMS_PER_REQUEST: usize = 100;
 const PLAYLIST_ITEMS_PAGE_SIZE: usize = 100;
 
 /// Maximum number of search results.
-pub(crate) const MAX_SEARCH_LIMIT: usize = 10;
+const MAX_SEARCH_LIMIT: usize = 10;
 
 /// Refresh the access token if it expires within this duration.
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
@@ -156,8 +156,7 @@ impl SpotifyClient {
 
     /// Fetches the metadata of a playlist.
     pub(crate) async fn playlist(&mut self, playlist_id: &str) -> anyhow::Result<Playlist> {
-        let url =
-            format!("{API_BASE_URL}/playlists/{playlist_id}?fields=id,name,snapshot_id,owner(id)");
+        let url = format!("{API_BASE_URL}/playlists/{playlist_id}?fields=name,snapshot_id");
         self.get(&url).await.context("get playlist")
     }
 
@@ -256,14 +255,15 @@ impl SpotifyClient {
         Ok(response.snapshot_id)
     }
 
-    /// Moves a single item within a playlist.
+    /// Moves a range of consecutive items within a playlist.
     ///
     /// Both positions refer to the playlist before the move.
     /// Returns the new snapshot id.
-    pub(crate) async fn move_item(
+    pub(crate) async fn move_items(
         &mut self,
         playlist_id: &str,
         range_start: usize,
+        range_length: usize,
         insert_before: usize,
         snapshot_id: &str,
     ) -> anyhow::Result<String> {
@@ -278,7 +278,7 @@ impl SpotifyClient {
         let body = Body {
             range_start,
             insert_before,
-            range_length: 1,
+            range_length,
             snapshot_id,
         };
         let response: SnapshotResponse = self

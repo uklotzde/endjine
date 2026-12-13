@@ -67,9 +67,9 @@ impl Mapping {
 const MAPPING_STORE_VERSION: u32 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
-struct MappingStoreFile {
+struct MappingStoreFile<M> {
     version: u32,
-    mappings: Vec<Mapping>,
+    mappings: M,
 }
 
 /// One-to-one mappings between local and remote tracks.
@@ -88,7 +88,7 @@ impl MappingStore {
     ///
     /// Returns an empty store if the file doesn't exist.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let Some(file) = read_json_file::<MappingStoreFile>(path)? else {
+        let Some(file) = read_json_file::<MappingStoreFile<Vec<Mapping>>>(path)? else {
             return Ok(Self::default());
         };
         if file.version != MAPPING_STORE_VERSION {
@@ -109,7 +109,7 @@ impl MappingStore {
     pub fn save(&mut self, path: &Path) -> anyhow::Result<()> {
         let file = MappingStoreFile {
             version: MAPPING_STORE_VERSION,
-            mappings: self.mappings.clone(),
+            mappings: self.mappings.as_slice(),
         };
         write_json_file(path, &file)?;
         self.modified = false;
@@ -158,8 +158,6 @@ impl MappingStore {
     ///
     /// Replaces all existing mappings of both keys.
     pub fn set_manual(&mut self, local: &str, remote: &str) {
-        self.remove_local(local);
-        self.remove_remote(remote);
         self.insert(Mapping {
             local: Some(local.to_owned()),
             remote: Some(remote.to_owned()),
@@ -172,7 +170,6 @@ impl MappingStore {
     ///
     /// Replaces an existing mapping.
     pub fn ignore_local(&mut self, local: &str) {
-        self.remove_local(local);
         self.insert(Mapping {
             local: Some(local.to_owned()),
             remote: None,
@@ -185,7 +182,6 @@ impl MappingStore {
     ///
     /// Replaces an existing mapping.
     pub fn ignore_remote(&mut self, remote: &str) {
-        self.remove_remote(remote);
         self.insert(Mapping {
             local: None,
             remote: Some(remote.to_owned()),
@@ -224,28 +220,36 @@ impl MappingStore {
         if let Some(remote) = &mapping.remote {
             self.remove_remote(remote);
         }
+        let index = self.mappings.len();
+        if let Some(local) = &mapping.local {
+            self.by_local.insert(local.clone(), index);
+        }
+        if let Some(remote) = &mapping.remote {
+            self.by_remote.insert(remote.clone(), index);
+        }
         self.mappings.push(mapping);
-        self.rebuild_index();
         self.modified = true;
     }
 
     fn remove_at(&mut self, index: usize) {
-        self.mappings.remove(index);
-        self.rebuild_index();
-        self.modified = true;
-    }
-
-    fn rebuild_index(&mut self) {
-        self.by_local.clear();
-        self.by_remote.clear();
-        for (index, mapping) in self.mappings.iter().enumerate() {
-            if let Some(local) = &mapping.local {
-                self.by_local.insert(local.clone(), index);
-            }
-            if let Some(remote) = &mapping.remote {
-                self.by_remote.insert(remote.clone(), index);
+        let mapping = self.mappings.remove(index);
+        if let Some(local) = &mapping.local {
+            self.by_local.remove(local);
+        }
+        if let Some(remote) = &mapping.remote {
+            self.by_remote.remove(remote);
+        }
+        // Preserve the order of the stored mappings.
+        for other in self
+            .by_local
+            .values_mut()
+            .chain(self.by_remote.values_mut())
+        {
+            if *other > index {
+                *other -= 1;
             }
         }
+        self.modified = true;
     }
 }
 

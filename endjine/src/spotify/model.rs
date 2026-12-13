@@ -5,6 +5,7 @@
 //!
 //! Only the fields that are needed for synchronization.
 
+use itertools::Itertools as _;
 use serde::Deserialize;
 
 /// A page of items.
@@ -96,7 +97,6 @@ impl Track {
         self.artists
             .iter()
             .map(|artist| artist.name.as_str())
-            .collect::<Vec<_>>()
             .join(", ")
     }
 

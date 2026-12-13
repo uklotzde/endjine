@@ -5,6 +5,7 @@
 
 use std::cmp::Ordering;
 
+use itertools::Itertools as _;
 use strsim::sorensen_dice;
 
 use super::normalize::{normalize_isrc, normalize_text, normalize_title, split_artists};
@@ -44,20 +45,15 @@ impl TrackMetadata {
         isrc: Option<&str>,
     ) -> Self {
         let title = normalize_title(title);
-        let mut all_artists = Vec::new();
-        for artist in artists.into_iter().flat_map(split_artists) {
-            if !all_artists.contains(&artist) {
-                all_artists.push(artist);
-            }
-        }
-        for artist in title.featured_artists {
-            if !all_artists.contains(&artist) {
-                all_artists.push(artist);
-            }
-        }
+        let artists = artists
+            .into_iter()
+            .flat_map(split_artists)
+            .chain(title.featured_artists)
+            .unique()
+            .collect();
         Self {
             title: title.title,
-            artists: all_artists,
+            artists,
             album: album.map(normalize_text).filter(|album| !album.is_empty()),
             duration_secs: duration_secs.filter(|secs| *secs > 0.0),
             isrc: isrc.and_then(normalize_isrc),
@@ -108,38 +104,59 @@ pub(crate) struct MatchScore {
 /// Compares two tracks.
 #[must_use]
 pub(crate) fn match_score(lhs: &TrackMetadata, rhs: &TrackMetadata) -> MatchScore {
+    match_score_at_least(lhs, rhs, f64::NEG_INFINITY).expect("any score")
+}
+
+/// Compares two tracks, but only if they reach a minimum score.
+///
+/// Cheaper than [`match_score()`] for rejecting mismatches,
+/// if the minimum score exceeds the score of a mismatch.
+#[must_use]
+pub(crate) fn match_score_at_least(
+    lhs: &TrackMetadata,
+    rhs: &TrackMetadata,
+    min_score: f64,
+) -> Option<MatchScore> {
     let duration_diff_secs = lhs
         .duration_secs
         .zip(rhs.duration_secs)
         .map(|(lhs, rhs)| (lhs - rhs).abs());
     let isrc_match = lhs.isrc.is_some() && lhs.isrc == rhs.isrc;
-    if isrc_match {
-        return MatchScore {
-            score: 1.0,
-            isrc_match,
-            duration_diff_secs,
-        };
-    }
-    let title_similarity = text_similarity(&lhs.title, &rhs.title);
-    let artist_similarity = artist_similarity(&lhs.artists, &rhs.artists);
-    let mut score = TITLE_WEIGHT * title_similarity + ARTIST_WEIGHT * artist_similarity;
-    if let Some(diff) = duration_diff_secs {
-        score += DURATION_WEIGHT * duration_similarity(diff);
+    let score = if isrc_match {
+        1.0
     } else {
-        // Redistribute the weight if the duration is unknown.
-        score /= TITLE_WEIGHT + ARTIST_WEIGHT;
-    }
-    if title_similarity < MIN_TITLE_SIMILARITY || artist_similarity < MIN_ARTIST_SIMILARITY {
-        score = score.min(MISMATCH_SCORE);
-    }
-    if duration_diff_secs.is_some_and(|diff| diff >= DURATION_MISMATCH_SECS) {
-        score = score.min(MISMATCH_SCORE);
-    }
-    MatchScore {
+        // Mismatches are rejected before the expensive comparisons.
+        let reject_mismatch = min_score > MISMATCH_SCORE;
+        let duration_mismatch =
+            duration_diff_secs.is_some_and(|diff| diff >= DURATION_MISMATCH_SECS);
+        if reject_mismatch && duration_mismatch {
+            return None;
+        }
+        let title_similarity = text_similarity(&lhs.title, &rhs.title);
+        if reject_mismatch && title_similarity < MIN_TITLE_SIMILARITY {
+            return None;
+        }
+        let artist_similarity = artist_similarity(&lhs.artists, &rhs.artists);
+        let mut score = TITLE_WEIGHT * title_similarity + ARTIST_WEIGHT * artist_similarity;
+        if let Some(diff) = duration_diff_secs {
+            score += DURATION_WEIGHT * duration_similarity(diff);
+        } else {
+            // Redistribute the weight if the duration is unknown.
+            score /= TITLE_WEIGHT + ARTIST_WEIGHT;
+        }
+        if duration_mismatch
+            || title_similarity < MIN_TITLE_SIMILARITY
+            || artist_similarity < MIN_ARTIST_SIMILARITY
+        {
+            score = score.min(MISMATCH_SCORE);
+        }
+        score
+    };
+    (score >= min_score).then_some(MatchScore {
         score,
         isrc_match,
         duration_diff_secs,
-    }
+    })
 }
 
 fn duration_similarity(diff_secs: f64) -> f64 {
@@ -213,9 +230,7 @@ fn artist_similarity(lhs: &[String], rhs: &[String]) -> f64 {
 }
 
 fn sorted_joined(names: &[String]) -> String {
-    let mut names = names.iter().map(String::as_str).collect::<Vec<_>>();
-    names.sort_unstable();
-    names.join(" ")
+    names.iter().sorted_unstable().join(" ")
 }
 
 /// Thresholds for accepting a match.
@@ -242,7 +257,7 @@ impl Default for MatchThresholds {
 }
 
 /// Maximum number of candidates that are reported for ambiguous matches.
-pub(crate) const MAX_REPORTED_CANDIDATES: usize = 3;
+const MAX_REPORTED_CANDIDATES: usize = 3;
 
 /// Outcome of matching a track against candidates.
 #[derive(Debug, Clone, PartialEq)]
@@ -275,10 +290,8 @@ pub(crate) fn select_best_match<'a>(
         .map(|(index, candidate)| (index, match_score(track, candidate)))
         .collect::<Vec<_>>();
     if let Some((index, score)) = scored.iter().filter(|(_, score)| score.isrc_match).min_by(
-        |(lhs_index, lhs), (rhs_index, rhs)| {
-            compare_duration_diff(lhs.duration_diff_secs, rhs.duration_diff_secs)
-                .then(lhs_index.cmp(rhs_index))
-        },
+        // Returns the first of equal candidates.
+        |(_, lhs), (_, rhs)| compare_duration_diff(lhs.duration_diff_secs, rhs.duration_diff_secs),
     ) {
         return MatchOutcome::Matched {
             index: *index,
@@ -327,6 +340,31 @@ mod tests {
 
     fn track(title: &str, artist: &str, duration_secs: Option<f64>) -> TrackMetadata {
         TrackMetadata::new(title, [artist], None, duration_secs, None)
+    }
+
+    #[test]
+    fn minimum_score_rejects_like_full_score() {
+        let tracks = [
+            track("Song", "Artist", Some(200.0)),
+            track("Song", "Artist", Some(230.0)),
+            track("Song (Extended Mix)", "Artist", Some(201.0)),
+            track("Other Song", "Artist", Some(200.0)),
+            track("Song", "Another Artist", None),
+            track("Sonng", "Artits", Some(199.0)),
+            track("Completely Different", "Somebody", None),
+        ];
+        for lhs in &tracks {
+            for rhs in &tracks {
+                let full = match_score(lhs, rhs);
+                for min_score in [0.0, 0.5, 0.6, 0.85, 1.0] {
+                    assert_eq!(
+                        match_score_at_least(lhs, rhs, min_score),
+                        (full.score >= min_score).then_some(full),
+                        "{lhs:?} {rhs:?} {min_score}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

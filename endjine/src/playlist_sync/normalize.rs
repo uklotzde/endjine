@@ -3,6 +3,7 @@
 
 //! Normalization of track titles and artist names for matching.
 
+use itertools::Itertools as _;
 use unicode_normalization::{UnicodeNormalization as _, char::is_combining_mark};
 
 /// Normalizes text for comparison.
@@ -76,14 +77,12 @@ pub(crate) fn split_artists(artists: &str) -> Vec<String> {
             .map(ToOwned::to_owned)
             .collect();
     }
-    let mut names = Vec::with_capacity(parts.len());
-    for part in parts {
-        let name = normalize_text(&part);
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
+    parts
+        .iter()
+        .map(|part| normalize_text(part))
+        .filter(|name| !name.is_empty())
+        .unique()
+        .collect()
 }
 
 /// Prefixes of featured artists within titles, all lowercase.
@@ -138,11 +137,7 @@ pub(crate) fn normalize_title(title: &str) -> NormalizedTitle {
             .filter(|_| is_decoration)
             .find_map(|prefix| lowercase.strip_prefix(prefix))
         {
-            for artist in split_artists(artists) {
-                if !featured_artists.contains(&artist) {
-                    featured_artists.push(artist);
-                }
-            }
+            featured_artists.extend(split_artists(artists));
             continue;
         }
         if is_decoration && is_ignored_decoration(&normalize_text(&lowercase)) {
@@ -152,25 +147,24 @@ pub(crate) fn normalize_title(title: &str) -> NormalizedTitle {
     }
     NormalizedTitle {
         title: normalize_text(&kept_parts.join(" ")),
-        featured_artists,
+        featured_artists: featured_artists.into_iter().unique().collect(),
     }
 }
 
 fn is_ignored_decoration(decoration: &str) -> bool {
-    if decoration.is_empty() || IGNORED_TITLE_DECORATIONS.contains(&decoration) {
-        return true;
-    }
     // Skip a leading year, e.g. "2011 remaster".
-    let without_year = decoration
+    let decoration = decoration
         .split_once(' ')
         .filter(|(first, _)| first.len() == 4 && first.chars().all(|c| c.is_ascii_digit()))
         .map_or(decoration, |(_, rest)| rest);
-    IGNORED_TITLE_DECORATION_PREFIXES
-        .iter()
-        .any(|prefix| decoration.starts_with(prefix))
+    decoration.is_empty()
+        || IGNORED_TITLE_DECORATIONS.contains(&decoration)
+        || IGNORED_TITLE_DECORATION_PREFIXES
+            .iter()
+            .any(|prefix| decoration.starts_with(prefix))
         || IGNORED_TITLE_DECORATION_SUFFIXES
             .iter()
-            .any(|suffix| without_year.ends_with(suffix))
+            .any(|suffix| decoration.ends_with(suffix))
 }
 
 /// Splits a title into its main part and decorations.
@@ -278,6 +272,15 @@ mod tests {
         );
         assert_eq!(normalize_title("Song - 2011 Remaster").title, "song");
         assert_eq!(normalize_title("Song - Remastered 2009").title, "song");
+        // A leading year is skipped for all decorations.
+        assert_eq!(normalize_title("Song - 1999 Single Version").title, "song");
+        assert_eq!(
+            normalize_title("Song (2004 Remaster of 1983)").title,
+            "song"
+        );
+        assert_eq!(normalize_title("Song (1999 From \"Movie\")").title, "song");
+        // A year alone is preserved.
+        assert_eq!(normalize_title("Song (2011)").title, "song 2011");
         assert_eq!(normalize_title("Song [Explicit]").title, "song");
         assert_eq!(
             normalize_title("Song (feat. B & C) [Extended Mix]"),

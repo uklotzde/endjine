@@ -86,17 +86,17 @@ where
 {
     let local_pairs = paired_items(local);
     let remote_pairs = paired_items(remote);
-    let (merged, conflicts) = if let Some(base) = base {
-        let outcome = merge(base, &local_pairs, &remote_pairs, preferred);
-        (outcome.merged, outcome.conflicts)
-    } else {
-        match initial {
-            InitialSync::Local => (local_pairs, Vec::new()),
-            InitialSync::Remote => (remote_pairs, Vec::new()),
-            InitialSync::Union => {
-                let outcome = merge(&[], &local_pairs, &remote_pairs, preferred);
-                (outcome.merged, outcome.conflicts)
-            }
+    let (merged, conflicts) = match (base, initial) {
+        (None, InitialSync::Local) => (local_pairs, Vec::new()),
+        (None, InitialSync::Remote) => (remote_pairs, Vec::new()),
+        (base, _) => {
+            let outcome = merge(
+                base.unwrap_or_default(),
+                &local_pairs,
+                &remote_pairs,
+                preferred,
+            );
+            (outcome.merged, outcome.conflicts)
         }
     };
     let local_target = side_target(local, &merged);
