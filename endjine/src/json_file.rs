@@ -3,13 +3,12 @@
 
 //! Reading and writing JSON files.
 
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::{fs, io, path::Path};
 
 use anyhow::Context as _;
 use serde::{Serialize, de::DeserializeOwned};
+
+use crate::temp_file::TempFile;
 
 /// Reads a JSON file.
 ///
@@ -37,7 +36,7 @@ pub(crate) fn write_json_file<T: Serialize>(path: &Path, value: &T) -> anyhow::R
 /// Writes a file atomically by replacing it with a temporary file.
 ///
 /// Creates missing parent directories.
-pub(crate) fn write_file_atomically(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+fn write_file_atomically(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -45,10 +44,7 @@ pub(crate) fn write_file_atomically(path: &Path, contents: &[u8]) -> anyhow::Res
         fs::create_dir_all(parent)
             .with_context(|| format!("create directory \"{}\"", parent.display()))?;
     }
-    let mut temp_path = PathBuf::from(path).into_os_string();
-    temp_path.push(".tmp");
-    let temp_path = PathBuf::from(temp_path);
-    fs::write(&temp_path, contents)
-        .with_context(|| format!("write file \"{}\"", temp_path.display()))?;
-    fs::rename(&temp_path, path).with_context(|| format!("replace file \"{}\"", path.display()))
+    TempFile::write_beside(path, contents)
+        .and_then(|temp_file| temp_file.replace(path))
+        .with_context(|| format!("write file \"{}\"", path.display()))
 }

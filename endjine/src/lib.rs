@@ -22,7 +22,7 @@ pub use self::album_art::{AlbumArt, AlbumArtId};
 mod audio_file_comment;
 #[cfg(feature = "file-tags")]
 pub use self::audio_file_comment::{
-    FileWriteMode, TEMP_FILE_SUFFIX, read_audio_file_comment, update_audio_file_comment,
+    FileWriteMode, read_audio_file_comment, update_audio_file_comment,
 };
 
 #[cfg(feature = "file-tags")]
@@ -82,6 +82,11 @@ pub use self::smartlist::{
 
 #[cfg(feature = "spotify")]
 pub mod spotify;
+
+#[cfg(any(feature = "file-tags", feature = "playlist-sync"))]
+mod temp_file;
+#[cfg(any(feature = "file-tags", feature = "playlist-sync"))]
+pub use self::temp_file::TEMP_FILE_SUFFIX;
 
 mod track;
 pub use self::track::{
