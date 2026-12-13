@@ -33,7 +33,7 @@ impl Side {
 
 /// A conflict that has been resolved automatically while merging.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MergeConflict<K> {
+pub(crate) enum MergeConflict<K> {
     /// The item has been removed on one side and moved on the other side.
     ///
     /// The removal wins.
@@ -47,7 +47,7 @@ pub enum MergeConflict<K> {
 
 /// Result of a three-way merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergeOutcome<K> {
+pub(crate) struct MergeOutcome<K> {
     /// The merged list.
     pub merged: Vec<K>,
 
@@ -70,7 +70,7 @@ pub struct MergeOutcome<K> {
 /// union of both lists in the order of the `preferred` side, with additional
 /// items from the other side inserted after their predecessors.
 #[must_use]
-pub fn merge<K>(base: &[K], local: &[K], remote: &[K], preferred: Side) -> MergeOutcome<K>
+pub(crate) fn merge<K>(base: &[K], local: &[K], remote: &[K], preferred: Side) -> MergeOutcome<K>
 where
     K: Clone + Eq + Hash,
 {

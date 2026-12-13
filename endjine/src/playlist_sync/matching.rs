@@ -13,7 +13,7 @@ use super::normalize::{normalize_isrc, normalize_text, normalize_title, split_ar
 ///
 /// Prepared once from the raw metadata and then compared repeatedly.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct TrackMetadata {
+pub(crate) struct TrackMetadata {
     /// Normalized title without featured artists and ignored decorations.
     pub title: String,
 
@@ -36,7 +36,7 @@ impl TrackMetadata {
     /// `artists` might contain multiple names in a single string that
     /// are split by common separators.
     #[must_use]
-    pub fn new<'a>(
+    pub(crate) fn new<'a>(
         title: &str,
         artists: impl IntoIterator<Item = &'a str>,
         album: Option<&str>,
@@ -66,7 +66,7 @@ impl TrackMetadata {
 
     /// Checks if the metadata is sufficient for matching.
     #[must_use]
-    pub const fn is_matchable(&self) -> bool {
+    pub(crate) const fn is_matchable(&self) -> bool {
         self.isrc.is_some() || (!self.title.is_empty() && !self.artists.is_empty())
     }
 }
@@ -94,7 +94,7 @@ const MISMATCH_SCORE: f64 = 0.5;
 
 /// Result of comparing two tracks.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MatchScore {
+pub(crate) struct MatchScore {
     /// Overall similarity in the range [0, 1].
     pub score: f64,
 
@@ -107,7 +107,7 @@ pub struct MatchScore {
 
 /// Compares two tracks.
 #[must_use]
-pub fn match_score(lhs: &TrackMetadata, rhs: &TrackMetadata) -> MatchScore {
+pub(crate) fn match_score(lhs: &TrackMetadata, rhs: &TrackMetadata) -> MatchScore {
     let duration_diff_secs = lhs
         .duration_secs
         .zip(rhs.duration_secs)
@@ -242,11 +242,11 @@ impl Default for MatchThresholds {
 }
 
 /// Maximum number of candidates that are reported for ambiguous matches.
-pub const MAX_REPORTED_CANDIDATES: usize = 3;
+pub(crate) const MAX_REPORTED_CANDIDATES: usize = 3;
 
 /// Outcome of matching a track against candidates.
 #[derive(Debug, Clone, PartialEq)]
-pub enum MatchOutcome {
+pub(crate) enum MatchOutcome {
     /// Unambiguous match with the index of the selected candidate.
     Matched { index: usize, score: MatchScore },
 
@@ -264,7 +264,7 @@ pub enum MatchOutcome {
 /// Candidates with the same ISRC are preferred, ties are resolved
 /// by the duration difference and then by the order of the candidates.
 #[must_use]
-pub fn select_best_match<'a>(
+pub(crate) fn select_best_match<'a>(
     track: &TrackMetadata,
     candidates: impl IntoIterator<Item = &'a TrackMetadata>,
     thresholds: &MatchThresholds,

@@ -6,13 +6,18 @@
 use futures_util::TryStreamExt as _;
 use sqlx::{FromRow, SqliteConnection, SqliteExecutor};
 
-use crate::{DbUuid, OriginTrackRef, PlaylistEntity, PlaylistId, TrackId};
+use anyhow::{Context as _, bail};
+
+use crate::{
+    DbUuid, FilePath, LibraryPath, OriginTrackRef, PlaylistEntity, PlaylistId, Track, TrackId,
+    import_track_file_path,
+};
 
 use super::{matching::TrackMetadata, normalize::normalize_text, report::ReportTrack};
 
 /// A track of the local library.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalTrack {
+pub(crate) struct LocalTrack {
     /// Stable key that identifies the track, see [`LocalTrack::key()`].
     pub key: String,
 
@@ -40,13 +45,13 @@ const TRACK_KEY_PREFIX: &str = "track:";
 impl LocalTrack {
     /// Checks if a key is the path of a track, see [`LocalTrack::key()`].
     #[must_use]
-    pub fn is_path_key(key: &str) -> bool {
+    pub(crate) fn is_path_key(key: &str) -> bool {
         !key.starts_with(URI_KEY_PREFIX) && !key.starts_with(TRACK_KEY_PREFIX)
     }
 
     /// Duration in seconds.
     #[must_use]
-    pub fn duration_secs(&self) -> Option<f64> {
+    pub(crate) fn duration_secs(&self) -> Option<f64> {
         #[expect(clippy::cast_precision_loss, reason = "durations are small")]
         self.length.map(|length| length as f64)
     }
@@ -57,7 +62,7 @@ impl LocalTrack {
     /// a re-import, then the URI of streaming tracks, and finally the
     /// reference in the origin database.
     #[must_use]
-    pub fn key(path: Option<&str>, uri: Option<&str>, track_ref: &OriginTrackRef) -> String {
+    pub(crate) fn key(path: Option<&str>, uri: Option<&str>, track_ref: &OriginTrackRef) -> String {
         if let Some(path) = path.filter(|path| !path.is_empty()) {
             return path.to_owned();
         }
@@ -73,7 +78,7 @@ impl LocalTrack {
     /// The remixer is appended to the title if it is not mentioned yet,
     /// because remote services usually include it in the title.
     #[must_use]
-    pub fn metadata(&self, isrc: Option<&str>) -> TrackMetadata {
+    pub(crate) fn metadata(&self, isrc: Option<&str>) -> TrackMetadata {
         let title = self.title.as_deref().unwrap_or_default();
         let title = match self
             .remixer
@@ -96,7 +101,7 @@ impl LocalTrack {
 
     /// Summary for reports.
     #[must_use]
-    pub fn report_track(&self, position: Option<usize>, isrc: Option<&str>) -> ReportTrack {
+    pub(crate) fn report_track(&self, position: Option<usize>, isrc: Option<&str>) -> ReportTrack {
         ReportTrack {
             key: self.key.clone(),
             artist: self.artist.clone(),
@@ -163,7 +168,7 @@ macro_rules! select_tracks {
 }
 
 /// Loads all tracks of the library.
-pub async fn load_local_tracks<'a>(
+pub(crate) async fn load_local_tracks<'a>(
     executor: impl SqliteExecutor<'a> + 'a,
 ) -> sqlx::Result<Vec<LocalTrack>> {
     sqlx::query_as::<_, TrackRow>(select_tracks!(r#"ORDER BY "id""#))
@@ -173,9 +178,29 @@ pub async fn load_local_tracks<'a>(
         .await
 }
 
+/// Determines the key of a local track for manual mappings.
+///
+/// Accepts the path of an audio file, the path of a track in the database,
+/// or the key of a track without a path. Fails if the track is not found.
+pub async fn local_track_key(
+    executor: impl SqliteExecutor<'_>,
+    library_path: &LibraryPath,
+    track: &str,
+) -> anyhow::Result<String> {
+    if !LocalTrack::is_path_key(track) {
+        return Ok(track.to_owned());
+    }
+    let path = import_track_file_path(library_path, FilePath::import_path(track))
+        .with_context(|| format!("import track file path \"{track}\""))?;
+    if Track::find_ref_by_path(executor, &path).await?.is_none() {
+        bail!("track \"{path}\" not found in the library");
+    }
+    Ok(path.into_owned().into_string())
+}
+
 /// An entry of a local playlist.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LocalPlaylistItem {
+pub(crate) enum LocalPlaylistItem {
     /// An entry with its track.
     Track(LocalTrack),
 
@@ -185,7 +210,7 @@ pub enum LocalPlaylistItem {
 
 impl LocalPlaylistItem {
     #[must_use]
-    pub const fn track_ref(&self) -> OriginTrackRef {
+    pub(crate) const fn track_ref(&self) -> OriginTrackRef {
         match self {
             Self::Track(track) => track.track_ref,
             Self::Missing(track_ref) => *track_ref,
@@ -194,7 +219,7 @@ impl LocalPlaylistItem {
 
     /// Stable key, see [`LocalTrack::key()`].
     #[must_use]
-    pub fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         match self {
             Self::Track(track) => track.key.clone(),
             Self::Missing(track_ref) => LocalTrack::key(None, None, track_ref),
@@ -203,7 +228,7 @@ impl LocalPlaylistItem {
 }
 
 /// Loads the entries of a playlist in order.
-pub async fn load_local_playlist(
+pub(crate) async fn load_local_playlist(
     connection: &mut SqliteConnection,
     playlist_id: PlaylistId,
 ) -> sqlx::Result<Vec<LocalPlaylistItem>> {

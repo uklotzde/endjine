@@ -17,13 +17,13 @@ use super::{
 const API_BASE_URL: &str = "https://api.spotify.com/v1";
 
 /// Maximum number of items per request for modifying playlists.
-pub const MAX_ITEMS_PER_REQUEST: usize = 100;
+pub(crate) const MAX_ITEMS_PER_REQUEST: usize = 100;
 
 /// Maximum number of items per page when reading playlists.
 const PLAYLIST_ITEMS_PAGE_SIZE: usize = 100;
 
 /// Maximum number of search results.
-pub const MAX_SEARCH_LIMIT: usize = 10;
+pub(crate) const MAX_SEARCH_LIMIT: usize = 10;
 
 /// Refresh the access token if it expires within this duration.
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
@@ -142,14 +142,17 @@ impl SpotifyClient {
     }
 
     /// Fetches the metadata of a playlist.
-    pub async fn playlist(&mut self, playlist_id: &str) -> anyhow::Result<Playlist> {
+    pub(crate) async fn playlist(&mut self, playlist_id: &str) -> anyhow::Result<Playlist> {
         let url =
             format!("{API_BASE_URL}/playlists/{playlist_id}?fields=id,name,snapshot_id,owner(id)");
         self.get(&url).await.context("get playlist")
     }
 
     /// Fetches all items of a playlist in order.
-    pub async fn playlist_items(&mut self, playlist_id: &str) -> anyhow::Result<Vec<PlaylistItem>> {
+    pub(crate) async fn playlist_items(
+        &mut self,
+        playlist_id: &str,
+    ) -> anyhow::Result<Vec<PlaylistItem>> {
         let mut items = Vec::new();
         let mut next = Some(format!(
             "{API_BASE_URL}/playlists/{playlist_id}/items?limit={PLAYLIST_ITEMS_PAGE_SIZE}&additional_types=track,episode&market=from_token"
@@ -165,7 +168,7 @@ impl SpotifyClient {
     /// Searches for tracks.
     ///
     /// Returns at most [`MAX_SEARCH_LIMIT`] tracks.
-    pub async fn search_tracks(&mut self, query: &str) -> anyhow::Result<Vec<Track>> {
+    pub(crate) async fn search_tracks(&mut self, query: &str) -> anyhow::Result<Vec<Track>> {
         let limit = MAX_SEARCH_LIMIT.to_string();
         let response: SearchResponse = self
             .send(|http| {
@@ -187,7 +190,7 @@ impl SpotifyClient {
     /// Inserts items into a playlist.
     ///
     /// Returns the new snapshot id.
-    pub async fn add_items(
+    pub(crate) async fn add_items(
         &mut self,
         playlist_id: &str,
         uris: &[String],
@@ -210,7 +213,7 @@ impl SpotifyClient {
     /// Removes all occurrences of items from a playlist.
     ///
     /// Returns the new snapshot id.
-    pub async fn remove_items(
+    pub(crate) async fn remove_items(
         &mut self,
         playlist_id: &str,
         uris: &[String],
@@ -242,7 +245,7 @@ impl SpotifyClient {
     ///
     /// Both positions refer to the playlist before the move.
     /// Returns the new snapshot id.
-    pub async fn move_item(
+    pub(crate) async fn move_item(
         &mut self,
         playlist_id: &str,
         range_start: usize,

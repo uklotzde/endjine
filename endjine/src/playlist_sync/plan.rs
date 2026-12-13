@@ -11,7 +11,7 @@ use super::merge::{MergeConflict, Side, merge};
 
 /// An item of a playlist on one side of a synchronization.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum SideItem<P, K> {
+pub(crate) enum SideItem<P, K> {
     /// An item with a counterpart on the other side, identified by the pair.
     Paired(P),
 
@@ -23,7 +23,7 @@ pub enum SideItem<P, K> {
 
 impl<P, K> SideItem<P, K> {
     #[must_use]
-    pub const fn paired(&self) -> Option<&P> {
+    pub(crate) const fn paired(&self) -> Option<&P> {
         match self {
             Self::Paired(pair) => Some(pair),
             Self::Unpaired(_) => None,
@@ -49,7 +49,7 @@ pub enum InitialSync {
 
 /// Planned synchronization.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyncPlan<P, L, R> {
+pub(crate) struct SyncPlan<P, L, R> {
     /// The merged sequence of pairs, i.e. the new common base.
     pub merged: Vec<P>,
 
@@ -72,7 +72,7 @@ pub struct SyncPlan<P, L, R> {
 ///
 /// Both sides must not contain duplicate items, duplicates are ignored.
 #[must_use]
-pub fn plan_sync<P, L, R>(
+pub(crate) fn plan_sync<P, L, R>(
     base: Option<&[P]>,
     local: &[SideItem<P, L>],
     remote: &[SideItem<P, R>],

@@ -5,37 +5,40 @@
 //!
 //! Independent of the external source:
 //!
-//! - Normalization and fuzzy [matching](select_best_match) of tracks by their metadata.
+//! - Normalization and fuzzy matching of tracks by their metadata.
 //! - Persistent [mappings](MappingStore) between local and remote tracks.
-//! - Three-way [merge](merge()) of ordered lists relative to the [state](SyncState)
+//! - Three-way merge of ordered lists relative to the [state](SyncState)
 //!   of the previous synchronization.
-//! - [Planning](plan_sync) of the target contents of both sides, keeping
+//! - Planning of the target contents of both sides, keeping
 //!   unpaired tracks in place.
-//! - [Edit operations](plan_list_edits) for transforming a remote list.
+//! - Edit operations for transforming a remote list.
 //! - [Reports](SyncReport) for manual post-processing.
 
 mod edit;
-pub use self::edit::{ListEdit, apply_list_edit, plan_list_edits};
+pub(crate) use self::edit::{ListEdit, plan_list_edits};
 
 mod library;
-pub use self::library::LocalLibrary;
+pub(crate) use self::library::LocalLibrary;
 
 mod local;
-pub use self::local::{LocalPlaylistItem, LocalTrack, load_local_playlist, load_local_tracks};
-
-mod matching;
-pub use self::matching::{
-    MAX_REPORTED_CANDIDATES, MatchOutcome, MatchScore, MatchThresholds, TrackMetadata, match_score,
-    select_best_match,
+pub use self::local::local_track_key;
+pub(crate) use self::local::{
+    LocalPlaylistItem, LocalTrack, load_local_playlist, load_local_tracks,
 };
 
-mod merge;
-pub use self::merge::{MergeConflict, MergeOutcome, Side, merge};
+mod matching;
+pub use self::matching::MatchThresholds;
+pub(crate) use self::matching::{MatchOutcome, TrackMetadata, select_best_match};
 
-pub mod normalize;
+mod merge;
+pub(crate) use self::merge::MergeConflict;
+pub use self::merge::Side;
+
+mod normalize;
 
 mod plan;
-pub use self::plan::{InitialSync, SideItem, SyncPlan, plan_sync};
+pub use self::plan::InitialSync;
+pub(crate) use self::plan::{SideItem, SyncPlan, plan_sync};
 
 mod report;
 pub use self::report::{

@@ -10,15 +10,14 @@ use clap::{Args, Subcommand, ValueEnum};
 use sqlx::SqlitePool;
 
 use endjine::{
-    FilePath, LibraryPath, Playlist, Track, UnixTimestamp, import_track_file_path,
+    LibraryPath, Playlist, UnixTimestamp,
     playlist_sync::{
-        InitialSync, LocalTrack, MappingStore, MatchThresholds, Side, SyncReport, SyncState,
-        UnpairedTrack,
+        InitialSync, MappingStore, MatchThresholds, Side, SyncReport, SyncState, UnpairedTrack,
+        local_track_key,
     },
     spotify::{
-        SpotifyClient, SpotifySyncParams,
-        auth::{DEFAULT_REDIRECT_PORT, login, redirect_uri},
-        parse_spotify_id, parse_spotify_track_uri, sync_spotify_playlist,
+        DEFAULT_REDIRECT_PORT, SpotifyClient, SpotifySyncParams, login, parse_spotify_id,
+        parse_spotify_track_uri, redirect_uri, sync_spotify_playlist,
     },
 };
 
@@ -481,23 +480,6 @@ fn log_report(report: &SyncReport) {
             "Use \"spotify map\" to pair or ignore unpaired tracks manually, see the report for details"
         );
     }
-}
-
-/// Converts a local track argument into the key of the track.
-async fn local_track_key(
-    pool: &SqlitePool,
-    library_path: &LibraryPath,
-    local: &str,
-) -> anyhow::Result<String> {
-    if !LocalTrack::is_path_key(local) {
-        return Ok(local.to_owned());
-    }
-    let path = import_track_file_path(library_path, FilePath::import_path(local))
-        .with_context(|| format!("import track file path \"{local}\""))?;
-    if Track::find_ref_by_path(pool, &path).await?.is_none() {
-        bail!("track \"{path}\" not found in the library");
-    }
-    Ok(path.into_owned().into_string())
 }
 
 async fn map(

@@ -14,10 +14,10 @@ use crate::{
     OriginTrackRef, Playlist, PlaylistId, TrackFileResolver,
     playlist_sync::{
         InitialSync, ListEdit, LocalLibrary, LocalPlaylistItem, LocalTrack, Mapping, MappingStatus,
-        MappingStore, MatchOutcome, MatchThresholds, PairKey, ReportCandidate, ReportTrack, Side,
-        SideChanges, SideItem, SyncPlan, SyncReport, SyncState, TrackMetadata, UnpairedReason,
-        UnpairedTrack, load_local_playlist, load_local_tracks, plan_list_edits, plan_sync,
-        select_best_match,
+        MappingStore, MatchOutcome, MatchThresholds, MergeConflict, PairKey, ReportCandidate,
+        ReportConflict, ReportTrack, Side, SideChanges, SideItem, SyncPlan, SyncReport, SyncState,
+        TrackMetadata, UnpairedReason, UnpairedTrack, load_local_playlist, load_local_tracks,
+        plan_list_edits, plan_sync, select_best_match,
     },
     read_audio_file_isrc,
 };
@@ -695,12 +695,8 @@ fn target_keys<K: Clone>(items: &[SideItem<PairKey, K>], paired: impl Fn(&PairKe
         .collect()
 }
 
-fn fill_report(
-    report: &mut SyncReport,
-    entries: Entries,
-    conflicts: Vec<crate::playlist_sync::MergeConflict<PairKey>>,
-) {
-    report.conflicts = conflicts.into_iter().map(Into::into).collect();
+fn fill_report(report: &mut SyncReport, entries: Entries, conflicts: Vec<MergeConflict<PairKey>>) {
+    report.conflicts = conflicts.into_iter().map(ReportConflict::new).collect();
     for entry in entries.local {
         match entry.status {
             Status::Ignored => report.local_ignored += 1,

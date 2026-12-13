@@ -10,7 +10,7 @@ use unicode_normalization::{UnicodeNormalization as _, char::is_combining_mark};
 /// Case-folded, diacritics removed, punctuation replaced by spaces,
 /// and whitespace collapsed.
 #[must_use]
-pub fn normalize_text(text: &str) -> String {
+pub(crate) fn normalize_text(text: &str) -> String {
     let mut normalized = String::with_capacity(text.len());
     let mut pending_space = false;
     for c in text.nfkd().filter(|c| !is_combining_mark(*c)) {
@@ -67,7 +67,7 @@ const ARTIST_SEPARATORS: &[&str] = &[
 ///
 /// Empty names and duplicates are omitted.
 #[must_use]
-pub fn split_artists(artists: &str) -> Vec<String> {
+pub(crate) fn split_artists(artists: &str) -> Vec<String> {
     let mut parts = vec![artists.to_lowercase()];
     for separator in ARTIST_SEPARATORS {
         parts = parts
@@ -113,7 +113,7 @@ const IGNORED_TITLE_DECORATION_SUFFIXES: &[&str] =
 
 /// A title that has been prepared for matching.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NormalizedTitle {
+pub(crate) struct NormalizedTitle {
     /// The normalized title without ignored decorations and featured artists.
     pub title: String,
 
@@ -126,7 +126,7 @@ pub struct NormalizedTitle {
 ///
 /// Version information like "Extended Mix" or "XYZ Remix" is preserved.
 #[must_use]
-pub fn normalize_title(title: &str) -> NormalizedTitle {
+pub(crate) fn normalize_title(title: &str) -> NormalizedTitle {
     let mut featured_artists = Vec::new();
     let mut kept_parts = Vec::new();
     for (part, is_decoration) in split_title_parts(title) {
@@ -227,7 +227,7 @@ fn push_title_part<'a>(parts: &mut Vec<(&'a str, bool)>, part: &'a str, is_decor
 /// Removes separators and converts to uppercase. Returns `None`
 /// if the result is not a valid ISRC with 12 alphanumeric characters.
 #[must_use]
-pub fn normalize_isrc(isrc: &str) -> Option<String> {
+pub(crate) fn normalize_isrc(isrc: &str) -> Option<String> {
     let normalized = isrc
         .chars()
         .filter(|c| !matches!(c, '-' | ' '))

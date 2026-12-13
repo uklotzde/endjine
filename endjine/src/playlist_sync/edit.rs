@@ -14,7 +14,7 @@ use super::merge::longest_increasing_subsequence;
 ///
 /// Positions refer to the list before the operation has been applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ListEdit<K> {
+pub(crate) enum ListEdit<K> {
     /// Removes all occurrences of the items.
     Remove { items: Vec<K> },
 
@@ -29,7 +29,7 @@ pub enum ListEdit<K> {
 }
 
 /// Applies an edit operation to a list.
-pub fn apply_list_edit<K>(list: &mut Vec<K>, edit: &ListEdit<K>)
+pub(crate) fn apply_list_edit<K>(list: &mut Vec<K>, edit: &ListEdit<K>)
 where
     K: Clone + Eq + Hash,
 {
@@ -65,11 +65,11 @@ where
 ///
 /// The operations are ordered: removals first, then moves, then inserts.
 #[must_use]
-#[expect(
-    clippy::missing_panics_doc,
-    reason = "only panics if invariants are violated"
-)]
-pub fn plan_list_edits<K>(current: &[K], target: &[K], max_batch_size: usize) -> Vec<ListEdit<K>>
+pub(crate) fn plan_list_edits<K>(
+    current: &[K],
+    target: &[K],
+    max_batch_size: usize,
+) -> Vec<ListEdit<K>>
 where
     K: Clone + Eq + Hash,
 {

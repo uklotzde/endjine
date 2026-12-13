@@ -9,7 +9,6 @@ use std::{collections::HashMap, path::Path};
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
-use super::merge::Side;
 use crate::json_file::{read_json_file, write_json_file};
 
 /// Identifies a paired track by both its local and remote key.
@@ -17,17 +16,6 @@ use crate::json_file::{read_json_file, write_json_file};
 pub struct PairKey {
     pub local: String,
     pub remote: String,
-}
-
-impl PairKey {
-    /// The key of one side.
-    #[must_use]
-    pub fn get(&self, side: Side) -> &str {
-        match side {
-            Side::Local => &self.local,
-            Side::Remote => &self.remote,
-        }
-    }
 }
 
 /// How a mapping has been established.

@@ -9,38 +9,31 @@ use serde::Deserialize;
 
 /// A page of items.
 #[derive(Debug, Clone, Deserialize)]
-pub struct Paging<T> {
-    pub items: Vec<T>,
+pub(crate) struct Paging<T> {
+    pub(crate) items: Vec<T>,
 
     /// URL of the next page.
     #[serde(default)]
-    pub next: Option<String>,
+    pub(crate) next: Option<String>,
 }
 
 /// Metadata of a playlist.
 #[derive(Debug, Clone, Deserialize)]
-pub struct Playlist {
-    pub id: String,
-    pub name: String,
-    pub snapshot_id: String,
-    pub owner: User,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct User {
-    pub id: String,
+pub(crate) struct Playlist {
+    pub(crate) name: String,
+    pub(crate) snapshot_id: String,
 }
 
 /// An item of a playlist.
 #[derive(Debug, Clone, Deserialize)]
-pub struct PlaylistItem {
+pub(crate) struct PlaylistItem {
     /// Local file that is not available on Spotify.
     #[serde(default)]
-    pub is_local: bool,
+    pub(crate) is_local: bool,
 
     /// The track or episode, `null` if unavailable.
     #[serde(default)]
-    pub item: Option<PlayableItem>,
+    pub(crate) item: Option<PlayableItem>,
 
     /// Deprecated alias of `item` that is still returned.
     #[serde(default)]
@@ -49,7 +42,7 @@ pub struct PlaylistItem {
 
 impl PlaylistItem {
     #[must_use]
-    pub fn playable(&self) -> Option<&PlayableItem> {
+    pub(crate) fn playable(&self) -> Option<&PlayableItem> {
         self.item.as_ref().or(self.track.as_ref())
     }
 }
@@ -57,7 +50,7 @@ impl PlaylistItem {
 /// The contents of a playlist item.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-pub enum PlayableItem {
+pub(crate) enum PlayableItem {
     Track(Track),
     Episode(Episode),
     #[serde(other)]
@@ -65,40 +58,36 @@ pub enum PlayableItem {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct Track {
-    /// `null` for local files.
-    #[serde(default)]
-    pub id: Option<String>,
+pub(crate) struct Track {
+    pub(crate) uri: String,
 
-    pub uri: String,
-
-    pub name: String,
+    pub(crate) name: String,
 
     #[serde(default)]
-    pub artists: Vec<Artist>,
+    pub(crate) artists: Vec<Artist>,
 
     #[serde(default)]
-    pub album: Option<Album>,
+    pub(crate) album: Option<Album>,
 
     #[serde(default)]
-    pub duration_ms: Option<u64>,
+    pub(crate) duration_ms: Option<u64>,
 
     #[serde(default)]
-    pub external_ids: Option<ExternalIds>,
+    pub(crate) external_ids: Option<ExternalIds>,
 
     #[serde(default)]
-    pub is_local: bool,
+    pub(crate) is_local: bool,
 }
 
 impl Track {
     #[must_use]
-    pub fn isrc(&self) -> Option<&str> {
+    pub(crate) fn isrc(&self) -> Option<&str> {
         self.external_ids.as_ref()?.isrc.as_deref()
     }
 
     /// Artist names joined by ", ".
     #[must_use]
-    pub fn artist_names(&self) -> String {
+    pub(crate) fn artist_names(&self) -> String {
         self.artists
             .iter()
             .map(|artist| artist.name.as_str())
@@ -107,38 +96,38 @@ impl Track {
     }
 
     #[must_use]
-    pub fn album_name(&self) -> Option<&str> {
+    pub(crate) fn album_name(&self) -> Option<&str> {
         self.album.as_ref().map(|album| album.name.as_str())
     }
 
     /// Duration in seconds.
     #[must_use]
-    pub fn duration_secs(&self) -> Option<f64> {
+    pub(crate) fn duration_secs(&self) -> Option<f64> {
         #[expect(clippy::cast_precision_loss, reason = "durations are small")]
         self.duration_ms.map(|ms| ms as f64 / 1000.0)
     }
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct Episode {
-    pub uri: String,
-    pub name: String,
+pub(crate) struct Episode {
+    pub(crate) uri: String,
+    pub(crate) name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct Artist {
-    pub name: String,
+pub(crate) struct Artist {
+    pub(crate) name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct Album {
-    pub name: String,
+pub(crate) struct Album {
+    pub(crate) name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct ExternalIds {
+pub(crate) struct ExternalIds {
     #[serde(default)]
-    pub isrc: Option<String>,
+    pub(crate) isrc: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

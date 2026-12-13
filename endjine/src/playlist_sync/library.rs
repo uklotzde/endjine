@@ -21,7 +21,7 @@ const MAX_TRACKS_PER_WORD: usize = 500;
 
 /// The local library, prepared for matching.
 #[derive(Debug)]
-pub struct LocalLibrary {
+pub(crate) struct LocalLibrary {
     tracks: Vec<LocalTrack>,
     metadata: Vec<TrackMetadata>,
     by_key: HashMap<String, usize>,
@@ -43,7 +43,7 @@ fn metadata_words(metadata: &TrackMetadata) -> impl Iterator<Item = &str> {
 
 impl LocalLibrary {
     #[must_use]
-    pub fn new(tracks: Vec<LocalTrack>) -> Self {
+    pub(crate) fn new(tracks: Vec<LocalTrack>) -> Self {
         let metadata = tracks
             .iter()
             .map(|track| track.metadata(None))
@@ -74,12 +74,12 @@ impl LocalLibrary {
     }
 
     #[must_use]
-    pub fn tracks(&self) -> &[LocalTrack] {
+    pub(crate) fn tracks(&self) -> &[LocalTrack] {
         &self.tracks
     }
 
     #[must_use]
-    pub fn track_ref(&self, key: &str) -> Option<OriginTrackRef> {
+    pub(crate) fn track_ref(&self, key: &str) -> Option<OriginTrackRef> {
         self.by_key
             .get(key)
             .map(|&index| self.tracks[index].track_ref)
@@ -87,7 +87,7 @@ impl LocalLibrary {
 
     /// The ISRC of a track, if it has already been read.
     #[must_use]
-    pub fn isrc(&self, index: usize) -> Option<&str> {
+    pub(crate) fn isrc(&self, index: usize) -> Option<&str> {
         self.isrcs[index].get()?.as_deref()
     }
 
@@ -125,7 +125,7 @@ impl LocalLibrary {
     /// read once per track with `read_isrc`. The indexes of the outcome refer
     /// to [`LocalLibrary::tracks()`].
     #[must_use]
-    pub fn find(
+    pub(crate) fn find(
         &self,
         metadata: &TrackMetadata,
         thresholds: &MatchThresholds,

@@ -134,9 +134,9 @@ pub enum ReportConflict {
     MovedOnBothSides { pair: PairKey, winner: Side },
 }
 
-impl From<MergeConflict<PairKey>> for ReportConflict {
-    fn from(from: MergeConflict<PairKey>) -> Self {
-        match from {
+impl ReportConflict {
+    pub(crate) fn new(conflict: MergeConflict<PairKey>) -> Self {
+        match conflict {
             MergeConflict::RemovedAndMoved { item, removed_on } => Self::RemovedAndMoved {
                 pair: item,
                 removed_on,

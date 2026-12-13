@@ -28,7 +28,7 @@ const AUTHORIZE_URL: &str = "https://accounts.spotify.com/authorize";
 pub(crate) const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 
 /// Scopes for reading and modifying the user's playlists.
-pub const SCOPES: &str = "playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public";
+pub(crate) const SCOPES: &str = "playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public";
 
 /// Default port of the redirect URI.
 pub const DEFAULT_REDIRECT_PORT: u16 = 8888;
@@ -300,7 +300,7 @@ async fn respond(stream: &mut tokio::net::TcpStream, status: &str, message: &str
 }
 
 /// Checks that the token grants all required scopes.
-pub fn ensure_scopes(token: &Token) -> anyhow::Result<()> {
+pub(crate) fn ensure_scopes(token: &Token) -> anyhow::Result<()> {
     let granted = token.scope.split(' ').collect::<Vec<_>>();
     let missing = SCOPES
         .split(' ')

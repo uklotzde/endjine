@@ -8,15 +8,13 @@
 //! redirect URI is needed but no client secret. See [`playlist_sync`](crate::playlist_sync)
 //! for the source-independent parts.
 
-pub mod auth;
+mod auth;
+pub use self::auth::{DEFAULT_REDIRECT_PORT, Token, login, redirect_uri};
 
 mod client;
-pub use self::client::{
-    MAX_ITEMS_PER_REQUEST, MAX_SEARCH_LIMIT, SpotifyClient, parse_spotify_id,
-    parse_spotify_track_uri,
-};
+pub use self::client::{SpotifyClient, parse_spotify_id, parse_spotify_track_uri};
 
-pub mod model;
+mod model;
 
 mod sync;
 pub use self::sync::{SpotifySyncOutcome, SpotifySyncParams, sync_spotify_playlist};

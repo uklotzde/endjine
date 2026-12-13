@@ -70,6 +70,14 @@ pub use self::playlist::{
 };
 
 #[cfg(feature = "playlist-sync")]
+#[cfg_attr(
+    not(feature = "spotify"),
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "only used for synchronizing with Spotify"
+    )
+)]
 pub mod playlist_sync;
 
 mod preparelist;
