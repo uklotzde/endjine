@@ -1,0 +1,274 @@
+// SPDX-FileCopyrightText: The endjine authors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Planning of edit operations for transforming a list into a target list.
+
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+};
+
+use super::merge::longest_increasing_subsequence;
+
+/// An edit operation on a list.
+///
+/// Positions refer to the list before the operation has been applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListEdit<K> {
+    /// Removes all occurrences of the items.
+    Remove { items: Vec<K> },
+
+    /// Moves a single item.
+    ///
+    /// `insert_before` is the position of the item before which the moved
+    /// item is inserted, or the length of the list for moving it to the end.
+    Move { from: usize, insert_before: usize },
+
+    /// Inserts consecutive items at a position.
+    Insert { position: usize, items: Vec<K> },
+}
+
+/// Applies an edit operation to a list.
+pub fn apply_list_edit<K>(list: &mut Vec<K>, edit: &ListEdit<K>)
+where
+    K: Clone + Eq + Hash,
+{
+    match edit {
+        ListEdit::Remove { items } => {
+            let items = items.iter().collect::<HashSet<_>>();
+            list.retain(|item| !items.contains(item));
+        }
+        ListEdit::Move {
+            from,
+            insert_before,
+        } => {
+            let item = list.remove(*from);
+            let position = if insert_before > from {
+                insert_before - 1
+            } else {
+                *insert_before
+            };
+            list.insert(position, item);
+        }
+        ListEdit::Insert { position, items } => {
+            list.splice(*position..*position, items.iter().cloned());
+        }
+    }
+}
+
+/// Plans edit operations for transforming a list into a target list.
+///
+/// The target must contain unique items. Duplicates in the current list
+/// are removed and re-inserted once, because only all occurrences of an item
+/// could be removed. Each insert operation contains at most `max_batch_size`
+/// items.
+///
+/// The operations are ordered: removals first, then moves, then inserts.
+#[must_use]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "only panics if invariants are violated"
+)]
+pub fn plan_list_edits<K>(current: &[K], target: &[K], max_batch_size: usize) -> Vec<ListEdit<K>>
+where
+    K: Clone + Eq + Hash,
+{
+    debug_assert!(max_batch_size > 0);
+    debug_assert_eq!(
+        target.iter().collect::<HashSet<_>>().len(),
+        target.len(),
+        "target must contain unique items"
+    );
+    let target_set = target.iter().collect::<HashSet<_>>();
+    let mut counts = HashMap::<&K, usize>::new();
+    for item in current {
+        *counts.entry(item).or_default() += 1;
+    }
+
+    let mut edits = Vec::new();
+
+    // Removals, including all duplicates.
+    let mut removed = Vec::new();
+    let mut removed_set = HashSet::new();
+    for item in current {
+        if (!target_set.contains(item) || counts[item] > 1) && removed_set.insert(item) {
+            removed.push(item.clone());
+        }
+    }
+    let mut working = current
+        .iter()
+        .filter(|item| !removed_set.contains(item))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !removed.is_empty() {
+        edits.push(ListEdit::Remove { items: removed });
+    }
+
+    // Moves of the remaining items into the target order.
+    let target_index = target
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item, index))
+        .collect::<HashMap<_, _>>();
+    let positions = working
+        .iter()
+        .map(|item| target_index[item])
+        .collect::<Vec<_>>();
+    let stable = longest_increasing_subsequence(&positions)
+        .into_iter()
+        .map(|index| working[index].clone())
+        .collect::<HashSet<_>>();
+    let mut ordered = working.clone();
+    ordered.sort_by_key(|item| target_index[item]);
+    for (ordered_index, item) in ordered.iter().enumerate() {
+        if stable.contains(item) {
+            continue;
+        }
+        let from = working
+            .iter()
+            .position(|other| other == item)
+            .expect("contained");
+        // Insert after the predecessor in the target order, which
+        // is either stable or has already been moved.
+        let insert_before = if ordered_index == 0 {
+            0
+        } else {
+            let predecessor = &ordered[ordered_index - 1];
+            working
+                .iter()
+                .position(|other| other == predecessor)
+                .expect("contained")
+                + 1
+        };
+        if insert_before == from || insert_before == from + 1 {
+            // Already in place.
+            continue;
+        }
+        let edit = ListEdit::Move {
+            from,
+            insert_before,
+        };
+        apply_list_edit(&mut working, &edit);
+        edits.push(edit);
+    }
+    debug_assert!(working == ordered);
+
+    // Inserts of missing items in ascending target order.
+    let working_set = working.iter().cloned().collect::<HashSet<_>>();
+    let mut pending: Option<(usize, Vec<K>)> = None;
+    for (position, item) in target.iter().enumerate() {
+        if working_set.contains(item) {
+            if let Some((position, items)) = pending.take() {
+                edits.push(ListEdit::Insert { position, items });
+            }
+            continue;
+        }
+        match &mut pending {
+            Some((_, items)) if items.len() < max_batch_size => items.push(item.clone()),
+            _ => {
+                if let Some((position, items)) = pending.take() {
+                    edits.push(ListEdit::Insert { position, items });
+                }
+                pending = Some((position, vec![item.clone()]));
+            }
+        }
+    }
+    if let Some((position, items)) = pending {
+        edits.push(ListEdit::Insert { position, items });
+    }
+
+    edits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::playlist_sync::test_rng::TestRng;
+
+    fn check(current: &[usize], target: &[usize], max_batch_size: usize) -> Vec<ListEdit<usize>> {
+        let edits = plan_list_edits(current, target, max_batch_size);
+        let mut list = current.to_vec();
+        for edit in &edits {
+            if let ListEdit::Insert { items, .. } = edit {
+                assert!(items.len() <= max_batch_size);
+            }
+            apply_list_edit(&mut list, edit);
+        }
+        assert_eq!(list, target, "{current:?} -> {target:?}: {edits:?}");
+        edits
+    }
+
+    #[test]
+    fn no_edits_if_equal() {
+        assert_eq!(check(&[1, 2, 3], &[1, 2, 3], 10), []);
+    }
+
+    #[test]
+    fn single_move() {
+        assert_eq!(
+            check(&[1, 2, 3, 4], &[2, 3, 4, 1], 10),
+            [ListEdit::Move {
+                from: 0,
+                insert_before: 4
+            }]
+        );
+        assert_eq!(
+            check(&[1, 2, 3, 4], &[4, 1, 2, 3], 10),
+            [ListEdit::Move {
+                from: 3,
+                insert_before: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn removals_and_inserts() {
+        assert_eq!(
+            check(&[1, 2, 3], &[5, 1, 3, 4], 10),
+            [
+                ListEdit::Remove { items: vec![2] },
+                ListEdit::Insert {
+                    position: 0,
+                    items: vec![5]
+                },
+                ListEdit::Insert {
+                    position: 3,
+                    items: vec![4]
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn batched_inserts() {
+        let edits = check(&[], &[1, 2, 3, 4, 5], 2);
+        assert_eq!(edits.len(), 3);
+    }
+
+    #[test]
+    fn duplicates_are_reinserted() {
+        check(&[1, 2, 1, 3], &[1, 2, 3], 10);
+        check(&[1, 1], &[1], 10);
+    }
+
+    #[test]
+    fn random_edits() {
+        let mut rng = TestRng(0xdead_beef_cafe_f00d);
+        for _ in 0..1000 {
+            let len = rng.next() % 12;
+            let mut current = rng.permutation(len);
+            current.retain(|_| !rng.next().is_multiple_of(5));
+            if rng.next().is_multiple_of(4) && !current.is_empty() {
+                // Duplicate.
+                let item = current[rng.next() % current.len()];
+                current.push(item);
+                rng.shuffle(&mut current);
+            }
+            let mut target = rng.permutation(len);
+            target.retain(|_| !rng.next().is_multiple_of(5));
+            target.extend(100..100 + rng.next() % 4);
+            rng.shuffle(&mut target);
+            check(&current, &target, 1 + rng.next() % 3);
+        }
+    }
+}

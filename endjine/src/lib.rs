@@ -25,6 +25,11 @@ pub use self::audio_file_comment::{
     FileWriteMode, TEMP_FILE_SUFFIX, read_audio_file_comment, update_audio_file_comment,
 };
 
+#[cfg(feature = "file-tags")]
+mod audio_file_isrc;
+#[cfg(feature = "file-tags")]
+pub use self::audio_file_isrc::read_audio_file_isrc;
+
 mod changelog;
 pub use self::changelog::{ChangeLog, ChangeLogId};
 
@@ -61,6 +66,9 @@ pub use self::playlist::{
     is_valid_playlist_path_segment, resolve_playlist_track_refs_from_file_paths,
 };
 
+#[cfg(feature = "playlist-sync")]
+pub mod playlist_sync;
+
 mod preparelist;
 pub use self::preparelist::{PreparelistEntity, PreparelistEntityId};
 
@@ -68,6 +76,9 @@ mod smartlist;
 pub use self::smartlist::{
     Smartlist, SmartlistRules, SmartlistRulesItem, SmartlistRulesMatch, SmartlistUuid,
 };
+
+#[cfg(feature = "spotify")]
+pub mod spotify;
 
 mod track;
 pub use self::track::{

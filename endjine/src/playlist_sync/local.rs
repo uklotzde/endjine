@@ -1,0 +1,211 @@
+// SPDX-FileCopyrightText: The endjine authors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Tracks of the local Engine DJ library for synchronization.
+
+use futures_util::TryStreamExt as _;
+use sqlx::{FromRow, SqliteConnection, SqliteExecutor};
+
+use crate::{DbUuid, OriginTrackRef, PlaylistEntity, PlaylistId, TrackId};
+
+use super::{matching::TrackMetadata, normalize::normalize_text, report::ReportTrack};
+
+/// A track of the local library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTrack {
+    /// Stable key that identifies the track, see [`LocalTrack::key()`].
+    pub key: String,
+
+    /// Reference for playlist entries.
+    pub track_ref: OriginTrackRef,
+
+    /// Path relative to the library directory.
+    pub path: Option<String>,
+
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub remixer: Option<String>,
+
+    /// Duration in seconds.
+    pub length: Option<u64>,
+}
+
+impl LocalTrack {
+    /// Determines the stable key of a track.
+    ///
+    /// The path of the file, which unlike the database id survives
+    /// a re-import, then the URI of streaming tracks, and finally the
+    /// reference in the origin database.
+    #[must_use]
+    pub fn key(path: Option<&str>, uri: Option<&str>, track_ref: &OriginTrackRef) -> String {
+        if let Some(path) = path.filter(|path| !path.is_empty()) {
+            return path.to_owned();
+        }
+        if let Some(uri) = uri.filter(|uri| !uri.is_empty()) {
+            return format!("uri:{uri}");
+        }
+        let OriginTrackRef { id, db_uuid } = track_ref;
+        format!("track:{db_uuid}:{id}")
+    }
+
+    /// Metadata for matching.
+    ///
+    /// The remixer is appended to the title if it is not mentioned yet,
+    /// because remote services usually include it in the title.
+    #[must_use]
+    pub fn metadata(&self, isrc: Option<&str>) -> TrackMetadata {
+        let title = self.title.as_deref().unwrap_or_default();
+        let title = match self
+            .remixer
+            .as_deref()
+            .filter(|remixer| !remixer.is_empty())
+        {
+            Some(remixer) if !normalize_text(title).contains(&normalize_text(remixer)) => {
+                format!("{title} ({remixer} Remix)")
+            }
+            _ => title.to_owned(),
+        };
+        #[expect(clippy::cast_precision_loss, reason = "durations are small")]
+        let duration_secs = self.length.map(|length| length as f64);
+        TrackMetadata::new(
+            &title,
+            self.artist.as_deref(),
+            self.album.as_deref(),
+            duration_secs,
+            isrc,
+        )
+    }
+
+    /// Summary for reports.
+    #[must_use]
+    pub fn report_track(&self, position: Option<usize>, isrc: Option<&str>) -> ReportTrack {
+        #[expect(clippy::cast_precision_loss, reason = "durations are small")]
+        let duration_secs = self.length.map(|length| length as f64);
+        ReportTrack {
+            key: self.key.clone(),
+            artist: self.artist.clone(),
+            title: self.title.clone(),
+            album: self.album.clone(),
+            duration_secs,
+            isrc: isrc.map(ToOwned::to_owned),
+            position,
+        }
+    }
+}
+
+#[derive(Debug, FromRow)]
+#[sqlx(rename_all = "camelCase")]
+struct TrackRow {
+    origin_database_uuid: DbUuid,
+    origin_track_id: TrackId,
+    path: Option<String>,
+    uri: Option<String>,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    remixer: Option<String>,
+    length: Option<u64>,
+}
+
+impl From<TrackRow> for LocalTrack {
+    fn from(from: TrackRow) -> Self {
+        let TrackRow {
+            origin_database_uuid,
+            origin_track_id,
+            path,
+            uri,
+            title,
+            artist,
+            album,
+            remixer,
+            length,
+        } = from;
+        let track_ref = OriginTrackRef {
+            id: origin_track_id,
+            db_uuid: origin_database_uuid,
+        };
+        Self {
+            key: Self::key(path.as_deref(), uri.as_deref(), &track_ref),
+            track_ref,
+            path,
+            title,
+            artist,
+            album,
+            remixer,
+            length,
+        }
+    }
+}
+
+macro_rules! select_tracks {
+    ($condition:literal) => {
+        concat!(
+            r#"SELECT "originDatabaseUuid","originTrackId","path","uri","title","artist","album","remixer","length" FROM "Track" "#,
+            $condition
+        )
+    };
+}
+
+/// Loads all tracks of the library.
+pub async fn load_local_tracks<'a>(
+    executor: impl SqliteExecutor<'a> + 'a,
+) -> sqlx::Result<Vec<LocalTrack>> {
+    sqlx::query_as::<_, TrackRow>(select_tracks!(r#"ORDER BY "id""#))
+        .fetch(executor)
+        .map_ok(Into::into)
+        .try_collect()
+        .await
+}
+
+/// An entry of a local playlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalPlaylistItem {
+    /// An entry with its track.
+    Track(LocalTrack),
+
+    /// An entry that references a missing track.
+    Missing(OriginTrackRef),
+}
+
+impl LocalPlaylistItem {
+    #[must_use]
+    pub const fn track_ref(&self) -> OriginTrackRef {
+        match self {
+            Self::Track(track) => track.track_ref,
+            Self::Missing(track_ref) => *track_ref,
+        }
+    }
+
+    /// Stable key, see [`LocalTrack::key()`].
+    #[must_use]
+    pub fn key(&self) -> String {
+        match self {
+            Self::Track(track) => track.key.clone(),
+            Self::Missing(track_ref) => LocalTrack::key(None, None, track_ref),
+        }
+    }
+}
+
+/// Loads the entries of a playlist in order.
+pub async fn load_local_playlist(
+    connection: &mut SqliteConnection,
+    playlist_id: PlaylistId,
+) -> sqlx::Result<Vec<LocalPlaylistItem>> {
+    let entries = PlaylistEntity::load_list(&mut *connection, playlist_id).await?;
+    let mut items = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let track_ref = entry.track_ref();
+        let row = sqlx::query_as::<_, TrackRow>(select_tracks!(
+            r#"WHERE "originDatabaseUuid"=?1 AND "originTrackId"=?2"#
+        ))
+        .bind(track_ref.db_uuid)
+        .bind(track_ref.id)
+        .fetch_optional(&mut *connection)
+        .await?;
+        items.push(row.map_or(LocalPlaylistItem::Missing(track_ref), |row| {
+            LocalPlaylistItem::Track(row.into())
+        }));
+    }
+    Ok(items)
+}

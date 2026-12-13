@@ -31,6 +31,9 @@ const DEFAULT_LOG_FILTER_LEVEL: LevelFilter = LevelFilter::Debug;
 #[cfg(not(debug_assertions))]
 const DEFAULT_LOG_FILTER_LEVEL: LevelFilter = LevelFilter::Info;
 
+#[cfg(feature = "spotify")]
+mod spotify;
+
 const DEFAULT_DB_FILE: &str = "m.db";
 
 #[derive(Debug, Subcommand)]
@@ -65,6 +68,9 @@ enum Command {
     ///
     /// Press Ctrl+C once to abort, the database then remains unmodified.
     RestoreCuesAndLoops(SyncCuesAndLoopsArgs),
+    /// Synchronize playlists with Spotify.
+    #[cfg(feature = "spotify")]
+    Spotify(spotify::SpotifyArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -201,6 +207,13 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let Args { db_file, command } = Args::parse();
+
+    #[cfg(feature = "spotify")]
+    if let Command::Spotify(args) = &command
+        && !args.needs_database()
+    {
+        return spotify::run_without_database(args).await;
+    }
 
     let db_file_path = path::absolute(db_file.as_deref().unwrap_or(Path::new(DEFAULT_DB_FILE)))?;
 
@@ -340,6 +353,10 @@ async fn main() -> anyhow::Result<()> {
             if summary.aborted {
                 bail!("aborted");
             }
+        }
+        #[cfg(feature = "spotify")]
+        Command::Spotify(args) => {
+            spotify::run(&pool, &db_file_path.to_path(), library_path, &args).await?;
         }
         Command::RestoreCuesAndLoops(args) => {
             let resolver = args.music_dir.track_file_resolver(library_path)?;

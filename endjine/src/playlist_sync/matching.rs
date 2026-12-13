@@ -1,0 +1,435 @@
+// SPDX-FileCopyrightText: The endjine authors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Fuzzy matching of tracks by their metadata.
+
+use std::cmp::Ordering;
+
+use strsim::sorensen_dice;
+
+use super::normalize::{normalize_isrc, normalize_text, normalize_title, split_artists};
+
+/// Metadata of a track for matching.
+///
+/// Prepared once from the raw metadata and then compared repeatedly.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TrackMetadata {
+    /// Normalized title without featured artists and ignored decorations.
+    pub title: String,
+
+    /// Normalized artist names, including featured artists from the title.
+    pub artists: Vec<String>,
+
+    /// Normalized album title.
+    pub album: Option<String>,
+
+    /// Duration in seconds.
+    pub duration_secs: Option<f64>,
+
+    /// Normalized ISRC.
+    pub isrc: Option<String>,
+}
+
+impl TrackMetadata {
+    /// Prepares metadata for matching.
+    ///
+    /// `artists` might contain multiple names in a single string that
+    /// are split by common separators.
+    #[must_use]
+    pub fn new<'a>(
+        title: &str,
+        artists: impl IntoIterator<Item = &'a str>,
+        album: Option<&str>,
+        duration_secs: Option<f64>,
+        isrc: Option<&str>,
+    ) -> Self {
+        let title = normalize_title(title);
+        let mut all_artists = Vec::new();
+        for artist in artists.into_iter().flat_map(split_artists) {
+            if !all_artists.contains(&artist) {
+                all_artists.push(artist);
+            }
+        }
+        for artist in title.featured_artists {
+            if !all_artists.contains(&artist) {
+                all_artists.push(artist);
+            }
+        }
+        Self {
+            title: title.title,
+            artists: all_artists,
+            album: album.map(normalize_text).filter(|album| !album.is_empty()),
+            duration_secs: duration_secs.filter(|secs| *secs > 0.0),
+            isrc: isrc.and_then(normalize_isrc),
+        }
+    }
+
+    /// Checks if the metadata is sufficient for matching.
+    #[must_use]
+    pub const fn is_matchable(&self) -> bool {
+        self.isrc.is_some() || (!self.title.is_empty() && !self.artists.is_empty())
+    }
+}
+
+/// Maximum duration difference in seconds that is considered as equal.
+///
+/// Accounts for rounding and different encodings.
+const DURATION_TOLERANCE_SECS: f64 = 3.0;
+
+/// Duration difference in seconds that is considered as a mismatch.
+const DURATION_MISMATCH_SECS: f64 = 15.0;
+
+const TITLE_WEIGHT: f64 = 0.45;
+const ARTIST_WEIGHT: f64 = 0.35;
+const DURATION_WEIGHT: f64 = 0.20;
+
+/// Similarity below which the title is considered as a mismatch.
+const MIN_TITLE_SIMILARITY: f64 = 0.7;
+
+/// Similarity below which the artists are considered as a mismatch.
+const MIN_ARTIST_SIMILARITY: f64 = 0.6;
+
+/// Score that is assigned to a mismatch.
+const MISMATCH_SCORE: f64 = 0.5;
+
+/// Result of comparing two tracks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MatchScore {
+    /// Overall similarity in the range [0, 1].
+    pub score: f64,
+
+    /// Both tracks have the same ISRC.
+    pub isrc_match: bool,
+
+    /// Absolute duration difference in seconds, if both are known.
+    pub duration_diff_secs: Option<f64>,
+}
+
+/// Compares two tracks.
+#[must_use]
+pub fn match_score(lhs: &TrackMetadata, rhs: &TrackMetadata) -> MatchScore {
+    let duration_diff_secs = lhs
+        .duration_secs
+        .zip(rhs.duration_secs)
+        .map(|(lhs, rhs)| (lhs - rhs).abs());
+    let isrc_match = lhs.isrc.is_some() && lhs.isrc == rhs.isrc;
+    if isrc_match {
+        return MatchScore {
+            score: 1.0,
+            isrc_match,
+            duration_diff_secs,
+        };
+    }
+    let title_similarity = text_similarity(&lhs.title, &rhs.title);
+    let artist_similarity = artist_similarity(&lhs.artists, &rhs.artists);
+    let mut score = TITLE_WEIGHT * title_similarity + ARTIST_WEIGHT * artist_similarity;
+    if let Some(diff) = duration_diff_secs {
+        score += DURATION_WEIGHT * duration_similarity(diff);
+    } else {
+        // Redistribute the weight if the duration is unknown.
+        score /= TITLE_WEIGHT + ARTIST_WEIGHT;
+    }
+    if title_similarity < MIN_TITLE_SIMILARITY || artist_similarity < MIN_ARTIST_SIMILARITY {
+        score = score.min(MISMATCH_SCORE);
+    }
+    if duration_diff_secs.is_some_and(|diff| diff >= DURATION_MISMATCH_SECS) {
+        score = score.min(MISMATCH_SCORE);
+    }
+    MatchScore {
+        score,
+        isrc_match,
+        duration_diff_secs,
+    }
+}
+
+fn duration_similarity(diff_secs: f64) -> f64 {
+    if diff_secs <= DURATION_TOLERANCE_SECS {
+        return 1.0;
+    }
+    (1.0 - (diff_secs - DURATION_TOLERANCE_SECS)
+        / (DURATION_MISMATCH_SECS - DURATION_TOLERANCE_SECS))
+        .max(0.0)
+}
+
+/// Similarity of two normalized strings.
+///
+/// The maximum of the Sørensen-Dice coefficient of character bigrams,
+/// which tolerates small differences, and the overlap of whole words,
+/// which is robust against reordered words.
+fn text_similarity(lhs: &str, rhs: &str) -> f64 {
+    if lhs == rhs {
+        return 1.0;
+    }
+    if lhs.is_empty() || rhs.is_empty() {
+        return 0.0;
+    }
+    sorensen_dice(lhs, rhs).max(word_overlap(lhs, rhs))
+}
+
+/// Dice coefficient of the words of two strings.
+fn word_overlap(lhs: &str, rhs: &str) -> f64 {
+    let lhs_words = lhs.split(' ').collect::<Vec<_>>();
+    let rhs_words = rhs.split(' ').collect::<Vec<_>>();
+    let common = lhs_words
+        .iter()
+        .filter(|word| rhs_words.contains(word))
+        .count();
+    #[expect(clippy::cast_precision_loss, reason = "small numbers")]
+    let overlap = (2 * common) as f64 / (lhs_words.len() + rhs_words.len()) as f64;
+    overlap
+}
+
+/// Similarity of two sets of normalized artist names.
+///
+/// Every artist of the smaller set is compared with the most similar
+/// artist of the other set. Additional artists are only slightly penalized,
+/// because featured artists are often missing.
+fn artist_similarity(lhs: &[String], rhs: &[String]) -> f64 {
+    if lhs.is_empty() || rhs.is_empty() {
+        return 0.0;
+    }
+    let (smaller, larger) = if lhs.len() <= rhs.len() {
+        (lhs, rhs)
+    } else {
+        (rhs, lhs)
+    };
+    let sum = smaller
+        .iter()
+        .map(|artist| {
+            larger
+                .iter()
+                .map(|other| text_similarity(artist, other))
+                .fold(0.0, f64::max)
+        })
+        .sum::<f64>();
+    #[expect(clippy::cast_precision_loss, reason = "small numbers")]
+    let average = sum / smaller.len() as f64;
+    #[expect(clippy::cast_precision_loss, reason = "small numbers")]
+    let penalty = 0.02 * (larger.len() - smaller.len()) as f64;
+    // Compare the joined names as a fallback, e.g. for names that
+    // have been split differently.
+    let joined = text_similarity(&sorted_joined(lhs), &sorted_joined(rhs));
+    (average - penalty).max(joined).max(0.0)
+}
+
+fn sorted_joined(names: &[String]) -> String {
+    let mut names = names.iter().map(String::as_str).collect::<Vec<_>>();
+    names.sort_unstable();
+    names.join(" ")
+}
+
+/// Thresholds for accepting a match.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MatchThresholds {
+    /// Minimum score of an accepted match.
+    pub accept: f64,
+
+    /// Minimum score difference between the best and the second best candidate.
+    pub margin: f64,
+
+    /// Minimum score of candidates that are reported for an ambiguous match.
+    pub candidate: f64,
+}
+
+impl Default for MatchThresholds {
+    fn default() -> Self {
+        Self {
+            accept: 0.85,
+            margin: 0.05,
+            candidate: 0.6,
+        }
+    }
+}
+
+/// Maximum number of candidates that are reported for ambiguous matches.
+pub const MAX_REPORTED_CANDIDATES: usize = 3;
+
+/// Outcome of matching a track against candidates.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MatchOutcome {
+    /// Unambiguous match with the index of the selected candidate.
+    Matched { index: usize, score: MatchScore },
+
+    /// Multiple candidates with similar scores, best first.
+    Ambiguous {
+        candidates: Vec<(usize, MatchScore)>,
+    },
+
+    /// No suitable candidate.
+    Unmatched,
+}
+
+/// Selects the best candidate for a track.
+///
+/// Candidates with the same ISRC are preferred, ties are resolved
+/// by the duration difference and then by the order of the candidates.
+#[must_use]
+pub fn select_best_match<'a>(
+    track: &TrackMetadata,
+    candidates: impl IntoIterator<Item = &'a TrackMetadata>,
+    thresholds: &MatchThresholds,
+) -> MatchOutcome {
+    let mut scored = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(index, candidate)| (index, match_score(track, candidate)))
+        .collect::<Vec<_>>();
+    if let Some((index, score)) = scored.iter().filter(|(_, score)| score.isrc_match).min_by(
+        |(lhs_index, lhs), (rhs_index, rhs)| {
+            compare_duration_diff(lhs.duration_diff_secs, rhs.duration_diff_secs)
+                .then(lhs_index.cmp(rhs_index))
+        },
+    ) {
+        return MatchOutcome::Matched {
+            index: *index,
+            score: *score,
+        };
+    }
+    // Stable sort preserves the order of candidates with equal scores.
+    scored.sort_by(|(_, lhs), (_, rhs)| rhs.score.total_cmp(&lhs.score));
+    let Some(&(best_index, best_score)) = scored.first() else {
+        return MatchOutcome::Unmatched;
+    };
+    let second_score = scored.get(1).map(|(_, score)| score.score);
+    if best_score.score >= thresholds.accept
+        && second_score.is_none_or(|second| best_score.score - second >= thresholds.margin)
+    {
+        return MatchOutcome::Matched {
+            index: best_index,
+            score: best_score,
+        };
+    }
+    let candidates = scored
+        .into_iter()
+        .filter(|(_, score)| score.score >= thresholds.candidate)
+        .take(MAX_REPORTED_CANDIDATES)
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        MatchOutcome::Unmatched
+    } else {
+        MatchOutcome::Ambiguous { candidates }
+    }
+}
+
+/// Unknown durations are considered as the worst.
+fn compare_duration_diff(lhs: Option<f64>, rhs: Option<f64>) -> Ordering {
+    match (lhs, rhs) {
+        (Some(lhs), Some(rhs)) => lhs.total_cmp(&rhs),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(title: &str, artist: &str, duration_secs: Option<f64>) -> TrackMetadata {
+        TrackMetadata::new(title, [artist], None, duration_secs, None)
+    }
+
+    #[test]
+    fn identical_tracks_match() {
+        let lhs = track("Song (Original Mix)", "Artist", Some(300.0));
+        let rhs = track("Song", "artist", Some(301.0));
+        let score = match_score(&lhs, &rhs);
+        assert!((score.score - 1.0).abs() < 1e-9, "{score:?}");
+    }
+
+    #[test]
+    fn featured_artists_in_title_are_artists() {
+        let lhs = track("Song (feat. B)", "A", Some(200.0));
+        let rhs = TrackMetadata::new("Song", ["A", "B"], None, Some(200.0), None);
+        assert_eq!(lhs.artists, rhs.artists);
+        assert!(match_score(&lhs, &rhs).score > 0.99);
+    }
+
+    #[test]
+    fn different_versions_do_not_match() {
+        let radio = track("Song (Radio Edit)", "Artist", Some(200.0));
+        let extended = track("Song (Extended Mix)", "Artist", Some(380.0));
+        assert!(match_score(&radio, &extended).score <= MISMATCH_SCORE);
+    }
+
+    #[test]
+    fn different_artists_do_not_match() {
+        let lhs = track("Song", "Somebody", Some(200.0));
+        let rhs = track("Song", "Nobody Else", Some(200.0));
+        assert!(match_score(&lhs, &rhs).score <= MISMATCH_SCORE);
+    }
+
+    #[test]
+    fn isrc_match_wins() {
+        let lhs = TrackMetadata::new("A", ["B"], None, Some(100.0), Some("USRC17607839"));
+        let rhs = TrackMetadata::new("Other", ["Other"], None, Some(300.0), Some("usrc17607839"));
+        let score = match_score(&lhs, &rhs);
+        assert!(score.isrc_match);
+        assert!((score.score - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn select_prefers_isrc_with_closest_duration() {
+        let wanted = TrackMetadata::new("A", ["B"], None, Some(100.0), Some("USRC17607839"));
+        let candidates = [
+            track("A", "B", Some(100.0)),
+            TrackMetadata::new("A", ["B"], None, Some(110.0), Some("USRC17607839")),
+            TrackMetadata::new("A", ["B"], None, Some(101.0), Some("USRC17607839")),
+        ];
+        assert!(matches!(
+            select_best_match(&wanted, &candidates, &MatchThresholds::default()),
+            MatchOutcome::Matched { index: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn select_reports_ambiguous_candidates() {
+        let wanted = track("Song", "Artist", None);
+        let candidates = [
+            track("Song", "Artist", Some(200.0)),
+            track("Song", "Artist", Some(300.0)),
+            track("Unrelated", "Nobody", Some(300.0)),
+        ];
+        let outcome = select_best_match(&wanted, &candidates, &MatchThresholds::default());
+        let MatchOutcome::Ambiguous { candidates } = outcome else {
+            panic!("unexpected outcome {outcome:?}");
+        };
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+    }
+
+    #[test]
+    fn select_accepts_unambiguous_match() {
+        let wanted = track("Song", "Artist", Some(200.0));
+        let candidates = [
+            track("Song (Extended Mix)", "Artist", Some(400.0)),
+            track("Song", "Artist", Some(201.0)),
+        ];
+        assert!(matches!(
+            select_best_match(&wanted, &candidates, &MatchThresholds::default()),
+            MatchOutcome::Matched { index: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn select_without_candidates() {
+        let wanted = track("Song", "Artist", Some(200.0));
+        assert_eq!(
+            select_best_match(&wanted, &[], &MatchThresholds::default()),
+            MatchOutcome::Unmatched
+        );
+        assert_eq!(
+            select_best_match(
+                &wanted,
+                &[track("Other", "Nobody", Some(10.0))],
+                &MatchThresholds::default()
+            ),
+            MatchOutcome::Unmatched
+        );
+    }
+}

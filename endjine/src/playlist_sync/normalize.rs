@@ -1,0 +1,307 @@
+// SPDX-FileCopyrightText: The endjine authors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Normalization of track titles and artist names for matching.
+
+use unicode_normalization::{UnicodeNormalization as _, char::is_combining_mark};
+
+/// Normalizes text for comparison.
+///
+/// Case-folded, diacritics removed, punctuation replaced by spaces,
+/// and whitespace collapsed.
+#[must_use]
+pub fn normalize_text(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for c in text.nfkd().filter(|c| !is_combining_mark(*c)) {
+        if c == '&' {
+            // Keep the semantics, e.g. for "Simon & Garfunkel".
+            push_word(&mut normalized, &mut pending_space, "and");
+            continue;
+        }
+        if c.is_alphanumeric() {
+            if pending_space && !normalized.is_empty() {
+                normalized.push(' ');
+            }
+            pending_space = false;
+            normalized.extend(c.to_lowercase());
+        } else if c == '\'' || c == '\u{2019}' {
+            // Ignore apostrophes, e.g. "Don't" -> "dont".
+        } else {
+            pending_space = true;
+        }
+    }
+    normalized
+}
+
+fn push_word(normalized: &mut String, pending_space: &mut bool, word: &str) {
+    if !normalized.is_empty() {
+        normalized.push(' ');
+    }
+    normalized.push_str(word);
+    *pending_space = true;
+}
+
+/// Separators between multiple artists, all lowercase.
+///
+/// Matched case-insensitively within the original text. Separators
+/// consisting of words are padded with spaces to only match whole words.
+const ARTIST_SEPARATORS: &[&str] = &[
+    ",",
+    ";",
+    "/",
+    "&",
+    " and ",
+    " feat. ",
+    " feat ",
+    " featuring ",
+    " ft. ",
+    " ft ",
+    " vs. ",
+    " vs ",
+    " x ",
+    " with ",
+];
+
+/// Splits a string with multiple artists into normalized artist names.
+///
+/// Empty names and duplicates are omitted.
+#[must_use]
+pub fn split_artists(artists: &str) -> Vec<String> {
+    let mut parts = vec![artists.to_lowercase()];
+    for separator in ARTIST_SEPARATORS {
+        parts = parts
+            .iter()
+            .flat_map(|part| part.split(separator))
+            .map(ToOwned::to_owned)
+            .collect();
+    }
+    let mut names = Vec::with_capacity(parts.len());
+    for part in parts {
+        let name = normalize_text(&part);
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Prefixes of featured artists within titles, all lowercase.
+const FEATURING_PREFIXES: &[&str] = &["feat. ", "feat ", "featuring ", "ft. ", "ft ", "with "];
+
+/// Decorations of titles that don't distinguish versions, all normalized.
+///
+/// Matched against the normalized contents of a bracketed or dash-separated
+/// title suffix.
+const IGNORED_TITLE_DECORATIONS: &[&str] = &[
+    "original mix",
+    "original version",
+    "album version",
+    "single version",
+    "explicit",
+    "clean",
+    "mono",
+    "stereo",
+];
+
+/// Prefixes of title decorations that don't distinguish versions, all normalized.
+const IGNORED_TITLE_DECORATION_PREFIXES: &[&str] = &["remaster", "from "];
+
+/// Suffixes of title decorations that don't distinguish versions, all normalized.
+const IGNORED_TITLE_DECORATION_SUFFIXES: &[&str] =
+    &["remaster", "remastered", "remastered version"];
+
+/// A title that has been prepared for matching.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NormalizedTitle {
+    /// The normalized title without ignored decorations and featured artists.
+    pub title: String,
+
+    /// Normalized names of featured artists that have been extracted from the title.
+    pub featured_artists: Vec<String>,
+}
+
+/// Normalizes a title by removing featured artists and decorations
+/// that don't distinguish between different versions of a track.
+///
+/// Version information like "Extended Mix" or "XYZ Remix" is preserved.
+#[must_use]
+pub fn normalize_title(title: &str) -> NormalizedTitle {
+    let mut featured_artists = Vec::new();
+    let mut kept_parts = Vec::new();
+    for (part, is_decoration) in split_title_parts(title) {
+        let lowercase = part.trim().to_lowercase();
+        if let Some(artists) = FEATURING_PREFIXES
+            .iter()
+            .find_map(|prefix| lowercase.strip_prefix(prefix))
+        {
+            for artist in split_artists(artists) {
+                if !featured_artists.contains(&artist) {
+                    featured_artists.push(artist);
+                }
+            }
+            continue;
+        }
+        if is_decoration && is_ignored_decoration(&normalize_text(&lowercase)) {
+            continue;
+        }
+        kept_parts.push(part);
+    }
+    NormalizedTitle {
+        title: normalize_text(&kept_parts.join(" ")),
+        featured_artists,
+    }
+}
+
+fn is_ignored_decoration(decoration: &str) -> bool {
+    if decoration.is_empty() || IGNORED_TITLE_DECORATIONS.contains(&decoration) {
+        return true;
+    }
+    // Skip a leading year, e.g. "2011 remaster".
+    let without_year = decoration
+        .split_once(' ')
+        .filter(|(first, _)| first.len() == 4 && first.chars().all(|c| c.is_ascii_digit()))
+        .map_or(decoration, |(_, rest)| rest);
+    IGNORED_TITLE_DECORATION_PREFIXES
+        .iter()
+        .any(|prefix| decoration.starts_with(prefix))
+        || IGNORED_TITLE_DECORATION_SUFFIXES
+            .iter()
+            .any(|suffix| without_year.ends_with(suffix))
+}
+
+/// Splits a title into its main part and decorations.
+///
+/// Decorations are enclosed in brackets or separated by " - ".
+/// Returns tuples of (part, `is_decoration`).
+fn split_title_parts(title: &str) -> Vec<(&str, bool)> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (index, c) in title.char_indices() {
+        match c {
+            '(' | '[' | '{' => {
+                if depth == 0 {
+                    push_title_part(&mut parts, &title[start..index], start > 0);
+                    start = index + c.len_utf8();
+                }
+                depth += 1;
+            }
+            ')' | ']' | '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    push_title_part(&mut parts, &title[start..index], true);
+                    start = index + c.len_utf8();
+                }
+            }
+            _ => (),
+        }
+    }
+    push_title_part(&mut parts, &title[start..], start > 0);
+    // Split dash-separated suffixes from the main part, e.g. "Title - Extended Mix".
+    let mut split_parts = Vec::with_capacity(parts.len());
+    for (part, is_decoration) in parts {
+        let mut segments = part.split(" - ");
+        if let Some(first) = segments.next() {
+            push_title_part(&mut split_parts, first, is_decoration);
+        }
+        for segment in segments {
+            push_title_part(&mut split_parts, segment, true);
+        }
+    }
+    split_parts
+}
+
+fn push_title_part<'a>(parts: &mut Vec<(&'a str, bool)>, part: &'a str, is_decoration: bool) {
+    let part = part.trim();
+    if part.is_empty() {
+        return;
+    }
+    // Only the first part could be the main part.
+    let is_decoration = is_decoration || !parts.is_empty();
+    parts.push((part, is_decoration));
+}
+
+/// Normalizes an ISRC.
+///
+/// Removes separators and converts to uppercase. Returns `None`
+/// if the result is not a valid ISRC with 12 alphanumeric characters.
+#[must_use]
+pub fn normalize_isrc(isrc: &str) -> Option<String> {
+    let normalized = isrc
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' '))
+        .map(|c| c.to_ascii_uppercase())
+        .collect::<String>();
+    (normalized.len() == 12 && normalized.chars().all(|c| c.is_ascii_alphanumeric()))
+        .then_some(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_text_folds_case_diacritics_and_punctuation() {
+        assert_eq!(normalize_text("  Beyoncé -- Halo!  "), "beyonce halo");
+        assert_eq!(normalize_text("Don't Stop"), "dont stop");
+        assert_eq!(normalize_text("Simon & Garfunkel"), "simon and garfunkel");
+        assert_eq!(normalize_text("Ｆｕｌｌｗｉｄｔｈ"), "fullwidth");
+        assert_eq!(normalize_text(""), "");
+    }
+
+    #[test]
+    fn split_artists_handles_separators() {
+        assert_eq!(
+            split_artists("Daft Punk feat. Pharrell Williams & Nile Rodgers"),
+            ["daft punk", "pharrell williams", "nile rodgers"]
+        );
+        assert_eq!(split_artists("A, B; C / D"), ["a", "b", "c", "d"]);
+        assert_eq!(split_artists("Above & Beyond"), ["above", "beyond"]);
+        assert_eq!(split_artists("Tiësto vs. Hardwell"), ["tiesto", "hardwell"]);
+        // No splitting within words.
+        assert_eq!(split_artists("Xavier Fifty"), ["xavier fifty"]);
+        assert_eq!(split_artists("A, a"), ["a"]);
+    }
+
+    #[test]
+    fn normalize_title_strips_decorations() {
+        assert_eq!(
+            normalize_title("Song (Original Mix)"),
+            NormalizedTitle {
+                title: "song".into(),
+                featured_artists: vec![],
+            }
+        );
+        assert_eq!(normalize_title("Song - 2011 Remaster").title, "song");
+        assert_eq!(normalize_title("Song - Remastered 2009").title, "song");
+        assert_eq!(normalize_title("Song [Explicit]").title, "song");
+        assert_eq!(
+            normalize_title("Song (feat. B & C) [Extended Mix]"),
+            NormalizedTitle {
+                title: "song extended mix".into(),
+                featured_artists: vec!["b".into(), "c".into()],
+            }
+        );
+        assert_eq!(normalize_title("Song - XYZ Remix").title, "song xyz remix");
+        assert_eq!(normalize_title("(Intro)").title, "intro");
+        assert_eq!(
+            normalize_title("A - B - Radio Edit").title,
+            "a b radio edit"
+        );
+    }
+
+    #[test]
+    fn normalize_isrc_validates() {
+        assert_eq!(
+            normalize_isrc("us-rc1-76-07839").as_deref(),
+            Some("USRC17607839")
+        );
+        assert_eq!(
+            normalize_isrc("USRC17607839").as_deref(),
+            Some("USRC17607839")
+        );
+        assert_eq!(normalize_isrc("USRC1760783"), None);
+        assert_eq!(normalize_isrc("USRC1760783?"), None);
+    }
+}

@@ -37,6 +37,26 @@ cargo run -p endjine-cli -- --help
 All modifying tasks are considered as experimental. Always keep a backup of the original database
 file!
 
+### Spotify synchronization
+
+Bidirectional synchronization of playlists with Spotify requires the feature `spotify`:
+
+```shell
+cargo run -p endjine-cli --features spotify -- spotify --help
+```
+
+1. Create an app in the [Spotify developer dashboard](https://developer.spotify.com/dashboard) with
+   the redirect URI `http://127.0.0.1:8888/callback`.
+2. `endjine spotify login --client-id <client id>`
+3. `endjine --db-file <m.db> spotify sync --playlist-path "Parent;Child" --spotify-playlist <URL>
+   --initial union` reports what would be changed. Add `--apply` to apply the changes.
+4. Tracks without a counterpart on the other side remain in place and are listed in the report. Pair
+   them with `endjine spotify map --local <file> --spotify <URL>` or exclude them with `--ignore`.
+
+Subsequent synchronizations merge the additions, removals, and reordering of both sides since the
+previous synchronization. The source-independent parts are available with the feature
+`playlist-sync`.
+
 ## Naming
 
 A phonetic wordplay and merge of the two words "Engine" and "DJ".

@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: The endjine authors
+// SPDX-License-Identifier: MPL-2.0
+
+//! Bidirectional synchronization of playlists with external playlists.
+//!
+//! Independent of the external source:
+//!
+//! - Normalization and fuzzy [matching](select_best_match) of tracks by their metadata.
+//! - Persistent [mappings](MappingStore) between local and remote tracks.
+//! - Three-way [merge](merge()) of ordered lists relative to the [state](SyncState)
+//!   of the previous synchronization.
+//! - [Planning](plan_sync) of the target contents of both sides, keeping
+//!   unpaired tracks in place.
+//! - [Edit operations](plan_list_edits) for transforming a remote list.
+//! - [Reports](SyncReport) for manual post-processing.
+
+mod edit;
+pub use self::edit::{ListEdit, apply_list_edit, plan_list_edits};
+
+mod local;
+pub use self::local::{LocalPlaylistItem, LocalTrack, load_local_playlist, load_local_tracks};
+
+mod matching;
+pub use self::matching::{
+    MAX_REPORTED_CANDIDATES, MatchOutcome, MatchScore, MatchThresholds, TrackMetadata, match_score,
+    select_best_match,
+};
+
+mod merge;
+pub use self::merge::{MergeConflict, MergeOutcome, Side, merge};
+
+pub mod normalize;
+
+mod plan;
+pub use self::plan::{InitialSync, SideItem, SyncPlan, plan_sync};
+
+mod report;
+pub use self::report::{
+    ReportCandidate, ReportConflict, ReportTrack, SideChanges, SyncReport, UnpairedReason,
+    UnpairedTrack,
+};
+
+pub(crate) mod state;
+pub use self::state::{Mapping, MappingStatus, MappingStore, PairKey, SyncState};
+
+#[cfg(test)]
+mod test_rng;
