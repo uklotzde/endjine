@@ -57,6 +57,18 @@ Subsequent synchronizations merge the additions, removals, and reordering of bot
 previous synchronization. The source-independent parts are available with the feature
 `playlist-sync`.
 
+Limitations:
+
+- Apps in development mode only have access to the playlists that are owned by the user who
+  logged in. Collaborative or followed playlists appear empty.
+- Local files, podcast episodes, and unavailable items in a Spotify playlist are never paired. They
+  remain in place and are reported as unsupported. Unavailable items cannot be removed through the
+  Spotify API.
+- Engine DJ playlists cannot contain a track twice. Duplicates in the Spotify playlist are removed,
+  keeping the first occurrence, and listed in the report.
+- Tracks are matched by their title, artists, and duration, and by their ISRC if the tags of the
+  local audio file contain one.
+
 ## Naming
 
 A phonetic wordplay and merge of the two words "Engine" and "DJ".
