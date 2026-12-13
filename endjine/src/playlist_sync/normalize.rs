@@ -234,6 +234,35 @@ pub(crate) fn normalize_isrc(isrc: &str) -> Option<String> {
         .then_some(normalized)
 }
 
+/// Separators between multiple ISRCs in a single tag value.
+const ISRC_SEPARATORS: &[char] = &[';', ',', '/', '|', '\n', '\r', '\0'];
+
+/// Parses all valid ISRCs from a tag value.
+///
+/// Tags might contain multiple ISRCs, e.g. "DEGE91100015;SEAYD8403110",
+/// and iTunes stores them with a prefix, e.g. "Provider:isrc:USRC17607839".
+/// Invalid values are ignored, duplicates are omitted.
+#[must_use]
+pub(crate) fn parse_isrcs(text: &str) -> Vec<String> {
+    text.split(ISRC_SEPARATORS)
+        .flat_map(|value| {
+            // Only the code after the last colon of prefixed values.
+            let value = value.rsplit(':').next().unwrap_or_default();
+            // Spaces are either within a single ISRC or separate multiple ISRCs.
+            normalize_isrc(value).map_or_else(
+                || {
+                    value
+                        .split_whitespace()
+                        .filter_map(normalize_isrc)
+                        .collect()
+                },
+                |isrc| vec![isrc],
+            )
+        })
+        .unique()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +347,24 @@ mod tests {
         );
         assert_eq!(normalize_isrc("USRC1760783"), None);
         assert_eq!(normalize_isrc("USRC1760783?"), None);
+    }
+
+    #[test]
+    fn parse_isrcs_handles_multiple_and_prefixed_values() {
+        assert_eq!(parse_isrcs("us-rc1-76-07839"), ["USRC17607839"]);
+        assert_eq!(
+            parse_isrcs("DEGE91100015;FRR849913902; SEAYD8403110"),
+            ["DEGE91100015", "FRR849913902", "SEAYD8403110"]
+        );
+        assert_eq!(
+            parse_isrcs("BMGRightsManagementUKLtd:isrc:DEC229200600"),
+            ["DEC229200600"]
+        );
+        assert_eq!(
+            parse_isrcs("USRC17607839 DEC229200600\0USRC17607839"),
+            ["USRC17607839", "DEC229200600"]
+        );
+        assert_eq!(parse_isrcs("invalid; "), Vec::<String>::new());
+        assert_eq!(parse_isrcs(""), Vec::<String>::new());
     }
 }

@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use itertools::Itertools as _;
 use strsim::sorensen_dice;
 
-use super::normalize::{normalize_isrc, normalize_text, normalize_title, split_artists};
+use super::normalize::{normalize_text, normalize_title, parse_isrcs, split_artists};
 
 /// Metadata of a track for matching.
 ///
@@ -27,18 +27,28 @@ pub(crate) struct TrackMetadata {
     /// Duration in seconds.
     pub duration_secs: Option<f64>,
 
-    /// Normalized ISRC.
-    pub isrc: Option<String>,
+    /// Normalized ISRCs.
+    ///
+    /// Tracks might have multiple ISRCs, e.g. for releases in different countries.
+    pub isrcs: Vec<String>,
 }
 
 impl TrackMetadata {
-    /// Replaces the ISRC.
+    /// Replaces the ISRCs.
+    ///
+    /// `isrc` might contain multiple ISRCs, see [`parse_isrcs()`].
     #[must_use]
     pub(crate) fn with_isrc(self, isrc: Option<&str>) -> Self {
         Self {
-            isrc: isrc.and_then(normalize_isrc),
+            isrcs: isrc.map_or_else(Vec::new, parse_isrcs),
             ..self
         }
+    }
+
+    /// Checks if both tracks share an ISRC.
+    #[must_use]
+    pub(crate) fn shares_isrc(&self, other: &Self) -> bool {
+        self.isrcs.iter().any(|isrc| other.isrcs.contains(isrc))
     }
 
     /// Prepares metadata for matching.
@@ -65,28 +75,25 @@ impl TrackMetadata {
             artists,
             album: album.map(normalize_text).filter(|album| !album.is_empty()),
             duration_secs: duration_secs.filter(|secs| *secs > 0.0),
-            isrc: isrc.and_then(normalize_isrc),
+            isrcs: isrc.map_or_else(Vec::new, parse_isrcs),
         }
     }
 
     /// Checks if the metadata is sufficient for matching.
     #[must_use]
     pub(crate) const fn is_matchable(&self) -> bool {
-        self.isrc.is_some() || (!self.title.is_empty() && !self.artists.is_empty())
+        !self.isrcs.is_empty() || (!self.title.is_empty() && !self.artists.is_empty())
     }
 }
 
-/// Maximum duration difference in seconds that is considered as equal.
+/// Minimum difference in seconds between the duration differences of
+/// equally scored candidates for selecting the closest one.
 ///
 /// Accounts for rounding and different encodings.
 const DURATION_TOLERANCE_SECS: f64 = 3.0;
 
-/// Duration difference in seconds that is considered as a mismatch.
-const DURATION_MISMATCH_SECS: f64 = 15.0;
-
 const TITLE_WEIGHT: f64 = 0.45;
 const ARTIST_WEIGHT: f64 = 0.35;
-const DURATION_WEIGHT: f64 = 0.20;
 
 /// Similarity below which the title is considered as a mismatch.
 const MIN_TITLE_SIMILARITY: f64 = 0.7;
@@ -107,6 +114,8 @@ pub(crate) struct MatchScore {
     pub isrc_match: bool,
 
     /// Absolute duration difference in seconds, if both are known.
+    ///
+    /// Not part of the score, only for selecting among similar candidates.
     pub duration_diff_secs: Option<f64>,
 }
 
@@ -118,6 +127,10 @@ fn match_score(lhs: &TrackMetadata, rhs: &TrackMetadata) -> MatchScore {
 }
 
 /// Compares two tracks, but only if they reach a minimum score.
+///
+/// The score only depends on the title and the artists, or the ISRC.
+/// Different versions of a track usually differ in their title, while
+/// durations of the same version are often reported inconsistently.
 ///
 /// Cheaper than computing the full score for rejecting mismatches,
 /// if the minimum score exceeds the score of a mismatch.
@@ -131,33 +144,20 @@ pub(crate) fn match_score_at_least(
         .duration_secs
         .zip(rhs.duration_secs)
         .map(|(lhs, rhs)| (lhs - rhs).abs());
-    let isrc_match = lhs.isrc.is_some() && lhs.isrc == rhs.isrc;
+    let isrc_match = lhs.shares_isrc(rhs);
     let score = if isrc_match {
         1.0
     } else {
         // Mismatches are rejected before the expensive comparisons.
         let reject_mismatch = min_score > MISMATCH_SCORE;
-        let duration_mismatch =
-            duration_diff_secs.is_some_and(|diff| diff >= DURATION_MISMATCH_SECS);
-        if reject_mismatch && duration_mismatch {
-            return None;
-        }
         let title_similarity = text_similarity(&lhs.title, &rhs.title);
         if reject_mismatch && title_similarity < MIN_TITLE_SIMILARITY {
             return None;
         }
         let artist_similarity = artist_similarity(&lhs.artists, &rhs.artists);
-        let mut score = TITLE_WEIGHT * title_similarity + ARTIST_WEIGHT * artist_similarity;
-        if let Some(diff) = duration_diff_secs {
-            score += DURATION_WEIGHT * duration_similarity(diff);
-        } else {
-            // Redistribute the weight if the duration is unknown.
-            score /= TITLE_WEIGHT + ARTIST_WEIGHT;
-        }
-        if duration_mismatch
-            || title_similarity < MIN_TITLE_SIMILARITY
-            || artist_similarity < MIN_ARTIST_SIMILARITY
-        {
+        let mut score = (TITLE_WEIGHT * title_similarity + ARTIST_WEIGHT * artist_similarity)
+            / (TITLE_WEIGHT + ARTIST_WEIGHT);
+        if title_similarity < MIN_TITLE_SIMILARITY || artist_similarity < MIN_ARTIST_SIMILARITY {
             score = score.min(MISMATCH_SCORE);
         }
         score
@@ -167,15 +167,6 @@ pub(crate) fn match_score_at_least(
         isrc_match,
         duration_diff_secs,
     })
-}
-
-fn duration_similarity(diff_secs: f64) -> f64 {
-    if diff_secs <= DURATION_TOLERANCE_SECS {
-        return 1.0;
-    }
-    (1.0 - (diff_secs - DURATION_TOLERANCE_SECS)
-        / (DURATION_MISMATCH_SECS - DURATION_TOLERANCE_SECS))
-        .max(0.0)
 }
 
 /// Similarity of two normalized strings.
@@ -319,6 +310,10 @@ impl MatchOutcome {
 ///
 /// Candidates with the same ISRC are preferred, ties are resolved
 /// by the duration difference and then by the order of the candidates.
+///
+/// Otherwise the best candidate by its score is accepted, if no other
+/// candidate is within the margin. Among multiple candidates within the
+/// margin, the one with a clearly closer duration is accepted.
 #[must_use]
 pub(crate) fn select_best_match<'a>(
     track: &TrackMetadata,
@@ -358,17 +353,23 @@ fn select_best_match_at_least<'a>(
     }
     // Stable sort preserves the order of candidates with equal scores.
     scored.sort_by(|(_, lhs), (_, rhs)| rhs.score.total_cmp(&lhs.score));
-    let Some(&(best_index, best_score)) = scored.first() else {
+    let Some(&(_, best_score)) = scored.first() else {
         return MatchOutcome::Unmatched;
     };
-    let second_score = scored.get(1).map(|(_, score)| score.score);
-    if best_score.score >= thresholds.accept
-        && second_score.is_none_or(|second| best_score.score - second >= thresholds.margin)
-    {
-        return MatchOutcome::Matched {
-            index: best_index,
-            score: best_score,
+    if best_score.score >= thresholds.accept {
+        // Candidates that are too similar to the best one.
+        let contenders = scored
+            .iter()
+            .take_while(|(_, score)| best_score.score - score.score < thresholds.margin)
+            .collect::<Vec<_>>();
+        let selected = if let [single] = contenders.as_slice() {
+            Some(*single)
+        } else {
+            select_closest_duration(&contenders)
         };
+        if let Some(&(index, score)) = selected {
+            return MatchOutcome::Matched { index, score };
+        }
     }
     let candidates = scored
         .into_iter()
@@ -379,6 +380,31 @@ fn select_best_match_at_least<'a>(
         MatchOutcome::Unmatched
     } else {
         MatchOutcome::Ambiguous { candidates }
+    }
+}
+
+/// Selects the candidate with a clearly closer duration than all others.
+///
+/// Requires the durations of all candidates.
+fn select_closest_duration<'a>(
+    candidates: &[&'a (usize, MatchScore)],
+) -> Option<&'a (usize, MatchScore)> {
+    let mut diffs = candidates
+        .iter()
+        .map(|candidate| {
+            candidate
+                .1
+                .duration_diff_secs
+                .map(|diff| (diff, *candidate))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // Stable sort preserves the order of candidates with equal differences.
+    diffs.sort_by(|(lhs, _), (rhs, _)| lhs.total_cmp(rhs));
+    match diffs.as_slice() {
+        [(closest, candidate), (second, _), ..] if second - closest >= DURATION_TOLERANCE_SECS => {
+            Some(candidate)
+        }
+        _ => None,
     }
 }
 
@@ -520,6 +546,81 @@ mod tests {
         let score = match_score(&lhs, &rhs);
         assert!(score.isrc_match);
         assert!((score.score - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn any_shared_isrc_matches_regardless_of_duration() {
+        let remote = TrackMetadata::new(
+            "One Night in Bangkok",
+            ["Murray Head"],
+            None,
+            Some(236.0),
+            Some("SEAYD8403110"),
+        );
+        let local = track(
+            "One Night In Bangkok (Long Version)",
+            "Murray Head",
+            Some(342.0),
+        );
+        let thresholds = MatchThresholds::default();
+        // A candidate for comparing the ISRC, regardless of the duration.
+        assert!(match_score_at_least(&remote, &local, thresholds.candidate).is_some());
+        let local = local.with_isrc(Some("DEGE91100015;FRR849913902;SEAYD8403110"));
+        assert!(matches!(
+            select_best_match(&remote, [&local], &thresholds),
+            MatchOutcome::Matched { index: 0, score } if score.isrc_match
+        ));
+    }
+
+    #[test]
+    fn duration_does_not_affect_the_score() {
+        let lhs = track("Song", "Artist", Some(332.0));
+        for duration_secs in [None, Some(331.0), Some(314.0), Some(100.0)] {
+            let score = match_score(&lhs, &track("Song", "Artist", duration_secs));
+            assert!((score.score - 1.0).abs() < 1e-9, "{score:?}");
+        }
+    }
+
+    #[test]
+    fn select_ignores_different_duration_of_unambiguous_match() {
+        let wanted = track("Rhythm Is a Dancer", "SNAP!", Some(332.0));
+        let candidates = [
+            track("Rhythm Is a Dancer (7\" Edit)", "Snap!", Some(222.0)),
+            track("Rhythm Is a Dancer", "Snap!", Some(314.0)),
+            track("Rhythm Is a Dancer (Ext. Mix)", "USA Projekt", Some(304.0)),
+        ];
+        assert!(matches!(
+            select_best_match(&wanted, &candidates, &MatchThresholds::default()),
+            MatchOutcome::Matched { index: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn select_disambiguates_by_clearly_closer_duration() {
+        let wanted = track("Song", "Artist", Some(200.0));
+        let candidates = [
+            track("Song", "Artist", Some(380.0)),
+            track("Song", "Artist", Some(230.0)),
+            track("Song", "Artist", None),
+        ];
+        // Unknown durations can't be compared.
+        assert!(matches!(
+            select_best_match(&wanted, &candidates, &MatchThresholds::default()),
+            MatchOutcome::Ambiguous { .. }
+        ));
+        assert!(matches!(
+            select_best_match(&wanted, &candidates[..2], &MatchThresholds::default()),
+            MatchOutcome::Matched { index: 1, .. }
+        ));
+        // Not clearly closer.
+        let candidates = [
+            track("Song", "Artist", Some(201.0)),
+            track("Song", "Artist", Some(202.0)),
+        ];
+        assert!(matches!(
+            select_best_match(&wanted, &candidates, &MatchThresholds::default()),
+            MatchOutcome::Ambiguous { .. }
+        ));
     }
 
     #[test]

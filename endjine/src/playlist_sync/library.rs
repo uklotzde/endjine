@@ -123,6 +123,7 @@ impl LocalLibrary {
         thresholds: &MatchThresholds,
         isrcs: &LocalIsrcs<'_>,
     ) -> MatchOutcome {
+        let has_isrc = !metadata.isrcs.is_empty();
         let mut scored = self
             .candidate_indexes(metadata)
             .into_iter()
@@ -140,7 +141,7 @@ impl LocalLibrary {
         let mut candidates = Vec::with_capacity(indexes.len());
         for &index in &indexes {
             let candidate = self.metadata[index].clone();
-            candidates.push(if metadata.isrc.is_some() {
+            candidates.push(if has_isrc {
                 let isrc = isrcs.get(&self.tracks[index]).await;
                 candidate.with_isrc(isrc.as_deref())
             } else {

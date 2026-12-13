@@ -593,17 +593,26 @@ fn spotify_report_track(track: &Track, position: Option<usize>) -> ReportTrack {
     }
 }
 
+/// Maximum number of ISRCs of a local track that are searched for.
+const MAX_ISRC_SEARCHES: usize = 3;
+
 impl RemoteSearch for SpotifyClient {
     async fn search(&self, metadata: &TrackMetadata) -> anyhow::Result<Vec<RemoteCandidate>> {
-        let mut candidates = Vec::new();
-        if let Some(isrc) = &metadata.isrc {
-            candidates = spotify_candidates(self.search_tracks(&format!("isrc:{isrc}")).await?);
-        }
-        // The ISRC of the candidates is normalized, i.e. only a valid ISRC matches.
-        if candidates.iter().any(|candidate: &RemoteCandidate| {
-            candidate.metadata.isrc.is_some() && candidate.metadata.isrc == metadata.isrc
-        }) {
-            return Ok(candidates);
+        let mut candidates = Vec::<RemoteCandidate>::new();
+        for isrc in metadata.isrcs.iter().take(MAX_ISRC_SEARCHES) {
+            let found = spotify_candidates(self.search_tracks(&format!("isrc:{isrc}")).await?);
+            // The ISRCs of the candidates are normalized, i.e. only valid ISRCs match.
+            if found
+                .iter()
+                .any(|candidate| candidate.metadata.shares_isrc(metadata))
+            {
+                return Ok(found);
+            }
+            for track in found {
+                if candidates.iter().all(|other| other.id != track.id) {
+                    candidates.push(track);
+                }
+            }
         }
         for query in search_queries(metadata) {
             let mut found = spotify_candidates(self.search_tracks(&query).await?);
