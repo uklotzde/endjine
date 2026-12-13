@@ -13,9 +13,7 @@ use lofty::{
     tag::ItemKey,
 };
 
-/// Some files contain more than the default 1024 bytes of padding
-/// after the `ID3v2` tag, which prevents detecting the file type.
-const MAX_JUNK_BYTES: usize = 64 * 1024;
+use crate::audio_file_comment::MAX_JUNK_BYTES;
 
 /// Reads the ISRC from the tags of an audio file.
 ///

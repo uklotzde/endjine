@@ -213,12 +213,12 @@ fn parse_options() -> ParseOptions {
         .parsing_mode(ParsingMode::Strict)
         // Keep all frames as is.
         .implicit_conversions(false)
-        // Some files contain more than the default 1024 bytes of padding
-        // after the ID3v2 tag, which prevents detecting the file type.
         .max_junk_bytes(MAX_JUNK_BYTES)
 }
 
-const MAX_JUNK_BYTES: usize = 64 * 1024;
+/// Some files contain more than the default 1024 bytes of padding
+/// after the `ID3v2` tag, which prevents detecting the file type.
+pub(crate) const MAX_JUNK_BYTES: usize = 64 * 1024;
 
 /// `ID3v2` language code for an unknown language.
 const UNKNOWN_LANGUAGE: [u8; 3] = *b"XXX";

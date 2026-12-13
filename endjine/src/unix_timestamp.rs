@@ -18,6 +18,16 @@ pub struct UnixTimestamp {
     pub seconds_since_epoch_origin: i64,
 }
 
+impl UnixTimestamp {
+    /// The current time.
+    #[must_use]
+    pub fn now() -> Self {
+        Self {
+            seconds_since_epoch_origin: OffsetDateTime::now_utc().unix_timestamp(),
+        }
+    }
+}
+
 // SQLx integration: Derive implementations using transparent repr
 impl sqlx::Type<Sqlite> for UnixTimestamp {
     fn type_info() -> SqliteTypeInfo {

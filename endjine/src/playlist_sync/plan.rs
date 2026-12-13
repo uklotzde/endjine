@@ -5,6 +5,8 @@
 
 use std::{collections::HashSet, hash::Hash};
 
+use itertools::Itertools as _;
+
 use super::merge::{MergeConflict, Side, merge};
 
 /// An item of a playlist on one side of a synchronization.
@@ -111,11 +113,10 @@ fn paired_items<P, K>(items: &[SideItem<P, K>]) -> Vec<P>
 where
     P: Clone + Eq + Hash,
 {
-    let mut seen = HashSet::new();
     items
         .iter()
         .filter_map(SideItem::paired)
-        .filter(|pair| seen.insert(*pair))
+        .unique()
         .cloned()
         .collect()
 }

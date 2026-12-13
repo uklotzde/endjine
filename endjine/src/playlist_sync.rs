@@ -17,6 +17,9 @@
 mod edit;
 pub use self::edit::{ListEdit, apply_list_edit, plan_list_edits};
 
+mod library;
+pub use self::library::LocalLibrary;
+
 mod local;
 pub use self::local::{LocalPlaylistItem, LocalTrack, load_local_playlist, load_local_tracks};
 
@@ -40,7 +43,7 @@ pub use self::report::{
     UnpairedTrack,
 };
 
-pub(crate) mod state;
+mod state;
 pub use self::state::{Mapping, MappingStatus, MappingStore, PairKey, SyncState};
 
 #[cfg(test)]

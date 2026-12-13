@@ -31,7 +31,26 @@ pub struct LocalTrack {
     pub length: Option<u64>,
 }
 
+/// Prefix of keys of tracks without a path that are identified by their URI.
+const URI_KEY_PREFIX: &str = "uri:";
+
+/// Prefix of keys of tracks without a path and URI.
+const TRACK_KEY_PREFIX: &str = "track:";
+
 impl LocalTrack {
+    /// Checks if a key is the path of a track, see [`LocalTrack::key()`].
+    #[must_use]
+    pub fn is_path_key(key: &str) -> bool {
+        !key.starts_with(URI_KEY_PREFIX) && !key.starts_with(TRACK_KEY_PREFIX)
+    }
+
+    /// Duration in seconds.
+    #[must_use]
+    pub fn duration_secs(&self) -> Option<f64> {
+        #[expect(clippy::cast_precision_loss, reason = "durations are small")]
+        self.length.map(|length| length as f64)
+    }
+
     /// Determines the stable key of a track.
     ///
     /// The path of the file, which unlike the database id survives
@@ -43,10 +62,10 @@ impl LocalTrack {
             return path.to_owned();
         }
         if let Some(uri) = uri.filter(|uri| !uri.is_empty()) {
-            return format!("uri:{uri}");
+            return format!("{URI_KEY_PREFIX}{uri}");
         }
         let OriginTrackRef { id, db_uuid } = track_ref;
-        format!("track:{db_uuid}:{id}")
+        format!("{TRACK_KEY_PREFIX}{db_uuid}:{id}")
     }
 
     /// Metadata for matching.
@@ -66,13 +85,11 @@ impl LocalTrack {
             }
             _ => title.to_owned(),
         };
-        #[expect(clippy::cast_precision_loss, reason = "durations are small")]
-        let duration_secs = self.length.map(|length| length as f64);
         TrackMetadata::new(
             &title,
             self.artist.as_deref(),
             self.album.as_deref(),
-            duration_secs,
+            self.duration_secs(),
             isrc,
         )
     }
@@ -80,14 +97,12 @@ impl LocalTrack {
     /// Summary for reports.
     #[must_use]
     pub fn report_track(&self, position: Option<usize>, isrc: Option<&str>) -> ReportTrack {
-        #[expect(clippy::cast_precision_loss, reason = "durations are small")]
-        let duration_secs = self.length.map(|length| length as f64);
         ReportTrack {
             key: self.key.clone(),
             artist: self.artist.clone(),
             title: self.title.clone(),
             album: self.album.clone(),
-            duration_secs,
+            duration_secs: self.duration_secs(),
             isrc: isrc.map(ToOwned::to_owned),
             position,
         }

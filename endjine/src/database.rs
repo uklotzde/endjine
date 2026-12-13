@@ -43,6 +43,20 @@ pub async fn optimize_database(pool: &SqlitePool) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// Writes a consistent copy of the database into a new file.
+///
+/// The file must not exist yet.
+pub async fn backup_database(pool: &SqlitePool, file_path: &Path) -> anyhow::Result<()> {
+    let Some(file_path) = file_path.to_str() else {
+        bail!("unsupported backup file path");
+    };
+    sqlx::query(r"VACUUM INTO ?1")
+        .bind(file_path)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Checks if a table exists in the database.
 pub(crate) async fn table_exists(
     executor: impl SqliteExecutor<'_>,

@@ -7,11 +7,7 @@
 //! for the app in the Spotify developer dashboard, e.g.
 //! `http://127.0.0.1:8888/callback`.
 
-use std::{
-    fs,
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::Path, time::Duration};
 
 use anyhow::{Context as _, anyhow, bail, ensure};
 use data_encoding::BASE64URL_NOPAD;
@@ -23,7 +19,10 @@ use tokio::{
     net::TcpListener,
 };
 
-use crate::playlist_sync::state::{read_json_file, write_file_atomically};
+use crate::{
+    UnixTimestamp,
+    json_file::{read_json_file, write_json_file},
+};
 
 const AUTHORIZE_URL: &str = "https://accounts.spotify.com/authorize";
 pub(crate) const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
@@ -69,7 +68,7 @@ impl Token {
 
     /// Saves a token into a file that is only readable by the owner.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        write_file_atomically(path, &serde_json::to_vec_pretty(self)?)?;
+        write_json_file(path, self)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -136,10 +135,10 @@ pub(crate) fn http_client() -> anyhow::Result<reqwest::Client> {
 }
 
 fn unix_time_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    UnixTimestamp::now()
+        .seconds_since_epoch_origin
+        .try_into()
         .unwrap_or_default()
-        .as_secs()
 }
 
 fn random_url_safe_string(byte_count: usize) -> anyhow::Result<String> {

@@ -34,7 +34,7 @@ mod changelog;
 pub use self::changelog::{ChangeLog, ChangeLogId};
 
 mod database;
-pub use self::database::{open_database, optimize_database};
+pub use self::database::{backup_database, open_database, optimize_database};
 
 mod db_id;
 
@@ -45,6 +45,9 @@ mod historylist;
 pub use self::historylist::{Historylist, HistorylistEntity, HistorylistEntityId, HistorylistId};
 
 mod information;
+
+#[cfg(feature = "playlist-sync")]
+mod json_file;
 pub use self::information::{
     Information, InformationId, SCHEMA_VERSION_MAJOR, SCHEMA_VERSION_MINOR, SCHEMA_VERSION_PATCH,
 };

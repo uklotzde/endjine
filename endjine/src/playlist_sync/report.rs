@@ -3,14 +3,15 @@
 
 //! Report of a synchronization for manual post-processing.
 
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use serde::Serialize;
 
 use super::{
     merge::{MergeConflict, Side},
-    state::{PairKey, write_json_file},
+    state::PairKey,
 };
+use crate::json_file::write_json_file;
 
 /// A track in the report.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -73,6 +74,9 @@ pub enum UnpairedReason {
     /// The metadata is insufficient for matching.
     InsufficientMetadata,
 
+    /// The track of a local playlist entry is missing in the library.
+    Missing,
+
     /// The item could not be synchronized, e.g. a local file or a podcast
     /// episode in the remote playlist.
     Unsupported,
@@ -92,6 +96,31 @@ pub struct UnpairedTrack {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+impl UnpairedTrack {
+    #[must_use]
+    pub const fn new(track: ReportTrack, reason: UnpairedReason) -> Self {
+        Self {
+            track,
+            reason,
+            candidates: Vec::new(),
+            message: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_message(self, message: impl Into<String>) -> Self {
+        Self {
+            message: Some(message.into()),
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub fn with_candidates(self, candidates: Vec<ReportCandidate>) -> Self {
+        Self { candidates, ..self }
+    }
 }
 
 /// A conflict that has been resolved automatically.
@@ -130,6 +159,32 @@ pub struct SideChanges {
 }
 
 impl SideChanges {
+    /// Compares the current and the target contents of a side.
+    #[must_use]
+    pub fn between(current: &[String], target: &[String]) -> Self {
+        let current_set = current.iter().collect::<HashSet<_>>();
+        let target_set = target.iter().collect::<HashSet<_>>();
+        let added = target
+            .iter()
+            .filter(|key| !current_set.contains(key))
+            .cloned()
+            .collect();
+        let removed = current
+            .iter()
+            .filter(|key| !target_set.contains(key))
+            .cloned()
+            .collect();
+        let reordered = !current
+            .iter()
+            .filter(|key| target_set.contains(key))
+            .eq(target.iter().filter(|key| current_set.contains(key)));
+        Self {
+            added,
+            removed,
+            reordered,
+        }
+    }
+
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.added.is_empty() && self.removed.is_empty() && !self.reordered

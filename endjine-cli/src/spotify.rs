@@ -3,19 +3,17 @@
 
 //! Synchronization of playlists with Spotify.
 
-use std::{
-    path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use sqlx::SqlitePool;
 
 use endjine::{
-    FilePath, LibraryPath, Playlist, Track, import_track_file_path,
+    FilePath, LibraryPath, Playlist, Track, UnixTimestamp, import_track_file_path,
     playlist_sync::{
-        InitialSync, MappingStore, MatchThresholds, Side, SyncReport, SyncState, UnpairedTrack,
+        InitialSync, LocalTrack, MappingStore, MatchThresholds, Side, SyncReport, SyncState,
+        UnpairedTrack,
     },
     spotify::{
         SpotifyClient, SpotifySyncParams,
@@ -212,15 +210,30 @@ fn config_dir() -> anyhow::Result<PathBuf> {
 }
 
 fn token_file(args: &SpotifyArgs) -> anyhow::Result<PathBuf> {
-    args.token_file
-        .clone()
-        .map_or_else(|| Ok(config_dir()?.join("token.json")), Ok)
+    match &args.token_file {
+        Some(token_file) => Ok(token_file.clone()),
+        None => Ok(config_dir()?.join("token.json")),
+    }
 }
 
 fn mapping_file(args: &SpotifyArgs) -> anyhow::Result<PathBuf> {
-    args.mapping_file
-        .clone()
-        .map_or_else(|| Ok(config_dir()?.join("mappings.json")), Ok)
+    match &args.mapping_file {
+        Some(mapping_file) => Ok(mapping_file.clone()),
+        None => Ok(config_dir()?.join("mappings.json")),
+    }
+}
+
+/// Saves the mappings if they have been modified.
+fn save_mappings(mappings: &mut MappingStore, mapping_file: &Path) -> anyhow::Result<()> {
+    if !mappings.is_modified() {
+        return Ok(());
+    }
+    mappings.save(mapping_file).context("save mappings")?;
+    log::info!(
+        "Stored mappings in \"{mapping_file}\"",
+        mapping_file = mapping_file.display()
+    );
+    Ok(())
 }
 
 /// Runs a command that doesn't need the database.
@@ -300,16 +313,12 @@ async fn sync(
         bail!("playlist \"{playlist_path}\" not found");
     };
 
-    let state_file = state_file.clone().map_or_else(
-        || {
-            Ok::<_, anyhow::Error>(
-                config_dir()?
-                    .join("playlists")
-                    .join(format!("{spotify_playlist_id}.json")),
-            )
-        },
-        Ok,
-    )?;
+    let state_file = match state_file {
+        Some(state_file) => state_file.clone(),
+        None => config_dir()?
+            .join("playlists")
+            .join(format!("{spotify_playlist_id}.json")),
+    };
     let report_file = report_file
         .clone()
         .unwrap_or_else(|| state_file.with_extension("report.json"));
@@ -351,13 +360,7 @@ async fn sync(
         sync_spotify_playlist(pool, &mut client, &mut mappings, state.as_ref(), &params).await;
 
     // Store automatic matches even if the synchronization failed.
-    if mappings.is_modified() {
-        mappings.save(&mapping_file).context("save mappings")?;
-        log::info!(
-            "Stored mappings in \"{mapping_file}\"",
-            mapping_file = mapping_file.display()
-        );
-    }
+    save_mappings(&mut mappings, &mapping_file)?;
     let outcome = result?;
 
     outcome.report.save(&report_file).context("save report")?;
@@ -380,22 +383,16 @@ async fn sync(
 
 /// Creates a consistent copy of the database next to the database file.
 async fn backup_database(pool: &SqlitePool, db_file_path: &Path) -> anyhow::Result<()> {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
     let mut backup_file_name = db_file_path
         .file_name()
         .context("missing database file name")?
         .to_os_string();
-    backup_file_name.push(format!(".backup-{timestamp}"));
+    backup_file_name.push(format!(
+        ".backup-{timestamp}",
+        timestamp = UnixTimestamp::now().seconds_since_epoch_origin
+    ));
     let backup_file_path = db_file_path.with_file_name(backup_file_name);
-    let Some(backup_file_path_str) = backup_file_path.to_str() else {
-        bail!("unsupported backup file path");
-    };
-    sqlx::query("VACUUM INTO ?1")
-        .bind(backup_file_path_str)
-        .execute(pool)
+    endjine::backup_database(pool, &backup_file_path)
         .await
         .context("back up database")?;
     log::info!(
@@ -492,7 +489,7 @@ async fn local_track_key(
     library_path: &LibraryPath,
     local: &str,
 ) -> anyhow::Result<String> {
-    if local.starts_with("uri:") || local.starts_with("track:") {
+    if !LocalTrack::is_path_key(local) {
         return Ok(local.to_owned());
     }
     let path = import_track_file_path(library_path, FilePath::import_path(local))
@@ -561,12 +558,6 @@ async fn map(
         }
         (None, None) => unreachable!("required by clap"),
     }
-    if mappings.is_modified() {
-        mappings.save(&mapping_file).context("save mappings")?;
-        log::info!(
-            "Stored mappings in \"{mapping_file}\"",
-            mapping_file = mapping_file.display()
-        );
-    }
+    save_mappings(&mut mappings, &mapping_file)?;
     Ok(())
 }

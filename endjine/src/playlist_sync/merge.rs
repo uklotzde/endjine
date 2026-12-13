@@ -8,6 +8,8 @@ use std::{
     hash::Hash,
 };
 
+use itertools::Itertools as _;
+
 /// One of the two sides of a synchronization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -195,11 +197,7 @@ fn dedup<K>(list: &[K]) -> Vec<K>
 where
     K: Clone + Eq + Hash,
 {
-    let mut seen = HashSet::with_capacity(list.len());
-    list.iter()
-        .filter(|item| seen.insert(*item))
-        .cloned()
-        .collect()
+    list.iter().unique().cloned().collect()
 }
 
 /// Determines the items that have been moved.
