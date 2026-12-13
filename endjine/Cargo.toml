@@ -48,27 +48,27 @@ file-tags = ["dep:lofty"]
 # Matching, merging, and planning of changes. Reads the ISRC from audio files.
 # Currently only needed by "spotify".
 playlist-sync = [
-    "file-tags",
-    "dep:serde_json",
-    "dep:strsim",
-    "dep:tokio",
-    "dep:unicode-normalization",
-    "tokio/rt",
+  "file-tags",
+  "dep:serde_json",
+  "dep:strsim",
+  "dep:tokio",
+  "dep:unicode-normalization",
+  "tokio/rt",
 ]
 # Synchronize playlists with Spotify playlists.
 spotify = [
-    "playlist-sync",
-    "dep:data-encoding",
-    "dep:getrandom",
-    "dep:reqwest",
-    "dep:sha2",
-    "dep:tokio",
-    "tokio/io-util",
-    "tokio/macros",
-    "tokio/net",
-    "tokio/rt",
-    "tokio/sync",
-    "tokio/time",
+  "playlist-sync",
+  "dep:data-encoding",
+  "dep:getrandom",
+  "dep:reqwest",
+  "dep:sha2",
+  "dep:tokio",
+  "tokio/io-util",
+  "tokio/macros",
+  "tokio/net",
+  "tokio/rt",
+  "tokio/sync",
+  "tokio/time",
 ]
 
 [lints]

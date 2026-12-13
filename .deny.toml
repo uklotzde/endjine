@@ -11,15 +11,15 @@ yanked = "deny"
 
 [licenses]
 allow = [
-    "Apache-2.0",
-    "MIT",
-    "MPL-2.0",
-    "Unicode-3.0",
-    # TLS stack of the "spotify" feature (rustls, aws-lc-rs, webpki).
-    "BSD-3-Clause",
-    "CDLA-Permissive-2.0",
-    "ISC",
-    "Zlib",
+  "Apache-2.0",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  # TLS stack of the "spotify" feature (rustls, aws-lc-rs, webpki).
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "Zlib",
 ]
 
 [bans]
