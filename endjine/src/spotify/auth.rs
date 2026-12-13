@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
 };
 
 use crate::{
@@ -226,62 +227,99 @@ async fn parse_token_response(response: reqwest::Response) -> anyhow::Result<Tok
     response.json().await.context("parse token response")
 }
 
+/// Maximum time to wait for the request line of a connection.
+///
+/// Browsers open speculative connections that never send a request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Waits for the redirect and returns the authorization code.
+///
+/// Connections are handled concurrently, so that idle or failing
+/// connections do not block the actual redirect.
 async fn receive_authorization_code(listener: &TcpListener, state: &str) -> anyhow::Result<String> {
+    let mut connections = JoinSet::new();
     loop {
-        let (mut stream, _) = listener.accept().await.context("accept connection")?;
-        let mut buffer = vec![0; 8192];
-        let mut len = 0;
-        // Read until the end of the request line.
-        while !buffer[..len].contains(&b'\n') && len < buffer.len() {
-            let read = stream.read(&mut buffer[len..]).await?;
-            if read == 0 {
-                break;
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = accepted.context("accept connection")?;
+                connections.spawn(handle_connection(stream, state.to_owned()));
             }
-            len += read;
+            Some(joined) = connections.join_next() => {
+                if let Ok(Some(result)) = joined {
+                    return result;
+                }
+            }
         }
-        let request = String::from_utf8_lossy(&buffer[..len]);
-        let Some(target) = request
-            .lines()
-            .next()
-            .and_then(|line| line.strip_prefix("GET "))
-            .and_then(|line| line.split(' ').next())
-        else {
-            continue;
-        };
-        let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
-            // E.g. a request from a scanner, wait for the actual redirect.
-            respond(&mut stream, "400 Bad Request", "Bad request").await;
-            continue;
-        };
-        if url.path() != REDIRECT_PATH {
-            // E.g. a request for the favicon.
-            respond(&mut stream, "404 Not Found", "Not found").await;
-            continue;
-        }
-        let param = |name: &str| {
-            url.query_pairs()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.into_owned())
-        };
-        let result = if let Some(error) = param("error") {
-            Err(anyhow!("authorization failed: {error}"))
-        } else if param("state").as_deref() != Some(state) {
-            Err(anyhow!("authorization failed: mismatching state"))
-        } else {
-            param("code").context("authorization failed: missing code")
-        };
-        let message = if result.is_ok() {
-            "Authorization succeeded. You can close this window now."
-        } else {
-            "Authorization failed. See the terminal for details."
-        };
-        respond(&mut stream, "200 OK", message).await;
-        return result;
     }
 }
 
-async fn respond(stream: &mut tokio::net::TcpStream, status: &str, message: &str) {
+/// Handles a single connection.
+///
+/// Returns `None` if the connection did not carry the redirect.
+async fn handle_connection(mut stream: TcpStream, state: String) -> Option<anyhow::Result<String>> {
+    let request = match tokio::time::timeout(REQUEST_TIMEOUT, read_request_line(&mut stream)).await
+    {
+        Ok(Ok(request)) => request,
+        Ok(Err(err)) => {
+            log::debug!("Failed to read request: {err}");
+            return None;
+        }
+        Err(_) => {
+            log::debug!("Timed out reading request");
+            return None;
+        }
+    };
+    let target = request
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("GET "))
+        .and_then(|line| line.split(' ').next())?;
+    let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+        // E.g. a request from a scanner, wait for the actual redirect.
+        respond(&mut stream, "400 Bad Request", "Bad request").await;
+        return None;
+    };
+    if url.path() != REDIRECT_PATH {
+        // E.g. a request for the favicon.
+        respond(&mut stream, "404 Not Found", "Not found").await;
+        return None;
+    }
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    };
+    let result = if let Some(error) = param("error") {
+        Err(anyhow!("authorization failed: {error}"))
+    } else if param("state").as_deref() != Some(state.as_str()) {
+        Err(anyhow!("authorization failed: mismatching state"))
+    } else {
+        param("code").context("authorization failed: missing code")
+    };
+    let message = if result.is_ok() {
+        "Authorization succeeded. You can close this window now."
+    } else {
+        "Authorization failed. See the terminal for details."
+    };
+    respond(&mut stream, "200 OK", message).await;
+    Some(result)
+}
+
+/// Reads until the end of the request line.
+async fn read_request_line(stream: &mut TcpStream) -> std::io::Result<String> {
+    let mut buffer = vec![0; 8192];
+    let mut len = 0;
+    while !buffer[..len].contains(&b'\n') && len < buffer.len() {
+        let read = stream.read(&mut buffer[len..]).await?;
+        if read == 0 {
+            break;
+        }
+        len += read;
+    }
+    Ok(String::from_utf8_lossy(&buffer[..len]).into_owned())
+}
+
+async fn respond(stream: &mut TcpStream, status: &str, message: &str) {
     let body = format!("<!DOCTYPE html><html><body><p>{message}</p></body></html>");
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}",

@@ -12,8 +12,11 @@ use std::{
 
 use anyhow::{Context as _, bail, ensure};
 use itertools::Itertools as _;
-use sqlx::SqlitePool;
-use tokio::task::block_in_place;
+use sqlx::{SqliteConnection, SqlitePool};
+use tokio::{
+    runtime::{Handle, RuntimeFlavor},
+    task::block_in_place,
+};
 
 use crate::{
     OriginTrackRef, Playlist, PlaylistId, TrackFileResolver, backup_database,
@@ -22,7 +25,7 @@ use crate::{
         MappingStore, MatchOutcome, MatchThresholds, MergeConflict, PairKey, ReportCandidate,
         ReportConflict, ReportTrack, Side, SideChanges, SideItem, SyncPlan, SyncReport, SyncState,
         TrackMetadata, UnpairedReason, UnpairedTrack, load_local_playlist, load_local_tracks,
-        plan_list_edits, plan_sync, select_best_match,
+        normalize_isrc, plan_list_edits, plan_sync, select_best_match,
     },
     read_audio_file_isrc,
 };
@@ -275,6 +278,7 @@ pub async fn sync_spotify_playlist(
             .map(|entry| (&entry.key, &entry.status)),
     );
     let retained = base.map_or_else(Vec::new, |base| {
+        remove_superseded_items(base, &mut local_items, &mut remote_items);
         protect_base_pairs(base, &mut local_items, &mut remote_items)
     });
     let mut plan = plan_sync(base, &local_items, &remote_items, initial, preferred);
@@ -311,18 +315,14 @@ pub async fn sync_spotify_playlist(
         });
     }
 
-    let local_target = (local_current_keys != local_target_keys)
-        .then_some((local_target_refs, local_target_keys.as_slice()));
-    let snapshot_id = apply_changes(
-        pool,
-        client,
-        params,
-        snapshot_id,
-        local_target,
+    let changes = PlannedChanges {
+        local_target: (local_current_keys != local_target_keys)
+            .then_some((local_target_refs, local_target_keys.as_slice())),
+        local_current_keys: &local_current_keys,
         remote_edits,
-        &remote_target_keys,
-    )
-    .await?;
+        remote_target_keys: &remote_target_keys,
+    };
+    let snapshot_id = apply_changes(pool, client, params, snapshot_id, changes).await?;
     report.applied = true;
 
     let SyncPlan { merged, .. } = plan;
@@ -736,6 +736,56 @@ fn side_items<'a, K: Clone + 'a>(
         .collect()
 }
 
+/// Removes the previous counterparts of remapped keys.
+///
+/// If a key of a pair of the base is now paired with a different key, e.g.
+/// after it has been remapped manually, its previous counterpart would be
+/// kept as an unpaired item next to the new counterpart. Such unpaired items
+/// are removed, unless their keys are paired otherwise.
+fn remove_superseded_items(
+    base: &[PairKey],
+    local: &mut Vec<SideItem<PairKey, String>>,
+    remote: &mut Vec<SideItem<PairKey, RemoteKey>>,
+) {
+    let current = local
+        .iter()
+        .filter_map(SideItem::paired)
+        .chain(remote.iter().filter_map(SideItem::paired))
+        .collect::<HashSet<_>>();
+    let paired_locals = current
+        .iter()
+        .map(|pair| pair.local.as_str())
+        .collect::<HashSet<_>>();
+    let paired_remotes = current
+        .iter()
+        .map(|pair| pair.remote.as_str())
+        .collect::<HashSet<_>>();
+    let mut superseded_locals = HashSet::new();
+    let mut superseded_remotes = HashSet::new();
+    for pair in base.iter().filter(|pair| !current.contains(pair)) {
+        if paired_locals.contains(pair.local.as_str())
+            && !paired_remotes.contains(pair.remote.as_str())
+        {
+            superseded_remotes.insert(pair.remote.clone());
+        }
+        if paired_remotes.contains(pair.remote.as_str())
+            && !paired_locals.contains(pair.local.as_str())
+        {
+            superseded_locals.insert(pair.local.clone());
+        }
+    }
+    if !superseded_locals.is_empty() {
+        local.retain(
+            |item| !matches!(item, SideItem::Unpaired(key) if superseded_locals.contains(key)),
+        );
+    }
+    if !superseded_remotes.is_empty() {
+        remote.retain(|item| {
+            !matches!(item, SideItem::Unpaired(RemoteKey::Uri(uri)) if superseded_remotes.contains(uri))
+        });
+    }
+}
+
 /// Prevents removals of pairs of the base that the user did not cause.
 ///
 /// A pair of the base might no longer be paired on a side although its item
@@ -873,6 +923,16 @@ fn fill_report(report: &mut SyncReport, entries: Entries, conflicts: Vec<MergeCo
     }
 }
 
+/// The planned changes of both playlists.
+struct PlannedChanges<'a> {
+    /// The keys of the local playlist from which the changes have been planned.
+    local_current_keys: &'a [String],
+    /// The new tracks and their keys, if the local playlist is modified.
+    local_target: Option<(Vec<OriginTrackRef>, &'a [String])>,
+    remote_edits: Vec<ListEdit<String>>,
+    remote_target_keys: &'a [RemoteKey],
+}
+
 /// Applies the changes to both playlists.
 ///
 /// The local changes are only committed after the Spotify playlist has
@@ -882,10 +942,14 @@ async fn apply_changes(
     client: &mut SpotifyClient,
     params: &SpotifySyncParams<'_>,
     mut snapshot_id: String,
-    local_target: Option<(Vec<OriginTrackRef>, &[String])>,
-    remote_edits: Vec<ListEdit<String>>,
-    remote_target_keys: &[RemoteKey],
+    changes: PlannedChanges<'_>,
 ) -> anyhow::Result<String> {
+    let PlannedChanges {
+        local_current_keys,
+        local_target,
+        remote_edits,
+        remote_target_keys,
+    } = changes;
     let SpotifySyncParams {
         local_playlist_path,
         local_playlist_id,
@@ -918,6 +982,17 @@ async fn apply_changes(
     } else {
         None
     };
+    // The changes have been planned from the contents that have been read
+    // initially. Both playlists might have been modified in the meantime.
+    let local_keys = if let Some(tx) = &mut tx {
+        load_local_playlist_keys(tx, local_playlist_id).await?
+    } else {
+        load_local_playlist_keys(&mut *pool.acquire().await?, local_playlist_id).await?
+    };
+    ensure!(
+        local_keys == local_current_keys,
+        "the local playlist has been modified concurrently, please try again"
+    );
     ensure!(
         client.playlist(spotify_playlist_id).await?.snapshot_id == snapshot_id,
         "the Spotify playlist has been modified concurrently, please try again"
@@ -950,17 +1025,25 @@ async fn apply_changes(
         tx.commit().await?;
     }
     if let Some((_, target_keys)) = local_target {
-        let keys = load_local_playlist(&mut *pool.acquire().await?, local_playlist_id)
-            .await?
-            .into_iter()
-            .map(|item| item.key())
-            .collect::<Vec<_>>();
+        let keys = load_local_playlist_keys(&mut *pool.acquire().await?, local_playlist_id).await?;
         ensure!(
             keys == target_keys,
             "the local playlist does not match the expected contents after updating it"
         );
     }
     Ok(snapshot_id)
+}
+
+async fn load_local_playlist_keys(
+    connection: &mut SqliteConnection,
+    playlist_id: PlaylistId,
+) -> anyhow::Result<Vec<String>> {
+    let keys = load_local_playlist(connection, playlist_id)
+        .await?
+        .into_iter()
+        .map(|item| item.key())
+        .collect();
+    Ok(keys)
 }
 
 /// Classifies the items of the Spotify playlist.
@@ -1080,15 +1163,23 @@ fn read_local_isrc(resolver: &TrackFileResolver, track: &LocalTrack) -> Option<S
         .resolve(path)
         .inspect_err(|err| log::debug!("Failed to resolve track path \"{path}\": {err:#}"))
         .ok()?;
-    block_in_place(|| read_audio_file_isrc(&file_path))
-        .inspect_err(|err| {
-            log::debug!(
-                "Failed to read ISRC from file \"{}\": {err:#}",
-                file_path.display()
-            );
-        })
-        .ok()
-        .flatten()
+    // Blocking within the async context is only possible on the
+    // multi-threaded runtime. Otherwise read the file directly.
+    let can_block_in_place = Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == RuntimeFlavor::MultiThread);
+    let isrc = if can_block_in_place {
+        block_in_place(|| read_audio_file_isrc(&file_path))
+    } else {
+        read_audio_file_isrc(&file_path)
+    };
+    isrc.inspect_err(|err| {
+        log::debug!(
+            "Failed to read ISRC from file \"{}\": {err:#}",
+            file_path.display()
+        );
+    })
+    .ok()
+    .flatten()
 }
 
 fn spotify_metadata(track: &Track) -> TrackMetadata {
@@ -1131,7 +1222,8 @@ async fn search_spotify(
     if !tracks.iter().any(|track| {
         track
             .isrc()
-            .is_some_and(|isrc| Some(isrc) == metadata.isrc.as_deref())
+            .and_then(normalize_isrc)
+            .is_some_and(|isrc| Some(isrc.as_str()) == metadata.isrc.as_deref())
     }) {
         for query in search_queries(metadata) {
             let mut found = client.search_tracks(&query).await?;
@@ -1158,7 +1250,16 @@ async fn search_spotify(
 fn search_queries(metadata: &TrackMetadata) -> Vec<String> {
     let clean = |text: &str| text.replace('"', "");
     let title = clean(&metadata.title);
-    let Some(artist) = metadata.artists.first().map(|artist| clean(artist)) else {
+    if title.trim().is_empty() {
+        // E.g. a track that is only matchable by its ISRC.
+        return Vec::new();
+    }
+    let Some(artist) = metadata
+        .artists
+        .first()
+        .map(|artist| clean(artist))
+        .filter(|artist| !artist.trim().is_empty())
+    else {
         return vec![title];
     };
     vec![
@@ -1398,6 +1499,44 @@ mod tests {
             Side::Local,
         );
         assert_eq!(plan.local_target, [SideItem::Paired(pair("a"))]);
+    }
+
+    #[test]
+    fn previous_counterparts_of_remapped_keys_are_removed() {
+        let base = [pair("a"), pair("b")];
+        // "a" has been remapped from "spotify:track:a" to "spotify:track:c".
+        let remapped = PairKey {
+            local: pair("a").local,
+            remote: pair("c").remote,
+        };
+        let mut local_items = vec![
+            SideItem::Paired(remapped.clone()),
+            SideItem::Paired(pair("b")),
+        ];
+        let mut remote_items = vec![SideItem::Unpaired(uri("a")), SideItem::Paired(pair("b"))];
+        remove_superseded_items(&base, &mut local_items, &mut remote_items);
+        let retained = protect_base_pairs(&base, &mut local_items, &mut remote_items);
+        assert_eq!(retained, []);
+        let plan = plan_sync(
+            Some(&base),
+            &local_items,
+            &remote_items,
+            InitialSync::Union,
+            Side::Local,
+        );
+        assert_eq!(plan.merged, [remapped.clone(), pair("b")]);
+        assert_eq!(
+            plan.remote_target,
+            [SideItem::Paired(remapped), SideItem::Paired(pair("b"))]
+        );
+    }
+
+    #[test]
+    fn search_queries_require_a_title() {
+        let isrc_only = TrackMetadata::new("", ["Artist"], None, None, Some("USRC17607839"));
+        assert_eq!(search_queries(&isrc_only), Vec::<String>::new());
+        let without_artist = TrackMetadata::new("Title", [], None, None, None);
+        assert_eq!(search_queries(&without_artist), ["title"]);
     }
 
     #[test]

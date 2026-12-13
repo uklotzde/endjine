@@ -61,7 +61,9 @@ spotify = [
     "dep:sha2",
     "dep:tokio",
     "tokio/io-util",
+    "tokio/macros",
     "tokio/net",
+    "tokio/rt",
     "tokio/time",
 ]
 

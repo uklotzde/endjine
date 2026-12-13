@@ -351,8 +351,28 @@ async fn sync(
         sync_spotify_playlist(pool, &mut client, &mut mappings, state.as_ref(), &params).await;
 
     // Store automatic matches even if the synchronization failed.
-    save_mappings(&mut mappings, &mapping_file)?;
-    let outcome = result?;
+    let mappings_saved = save_mappings(&mut mappings, &mapping_file);
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if let Err(save_err) = mappings_saved {
+                log::error!("Failed to save mappings: {save_err:#}");
+            }
+            return Err(err);
+        }
+    };
+
+    // Store the sync state first, because both playlists have already been
+    // modified. Otherwise the next synchronization would merge against an
+    // outdated base.
+    if let Some(state) = &outcome.state {
+        state.save(&state_file).context("save sync state")?;
+        log::info!(
+            "Stored sync state in \"{state_file}\"",
+            state_file = state_file.display()
+        );
+    }
+    mappings_saved?;
 
     outcome.report.save(&report_file).context("save report")?;
     log_report(&outcome.report);
@@ -360,13 +380,7 @@ async fn sync(
         "Stored report in \"{report_file}\"",
         report_file = report_file.display()
     );
-    if let Some(state) = outcome.state {
-        state.save(&state_file).context("save sync state")?;
-        log::info!(
-            "Stored sync state in \"{state_file}\"",
-            state_file = state_file.display()
-        );
-    } else {
+    if outcome.state.is_none() {
         log::info!("Dry run: nothing has been modified, use --apply to apply the changes");
     }
     Ok(())

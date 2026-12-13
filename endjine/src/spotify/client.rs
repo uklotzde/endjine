@@ -75,11 +75,12 @@ impl SpotifyClient {
         build: impl Fn(&reqwest::Client) -> RequestBuilder,
     ) -> anyhow::Result<Response> {
         let mut retries = 0;
-        let mut refreshed = false;
+        // Only refreshes after a rejected token count, a proactive refresh
+        // before the expiry must not prevent a refresh after a 401.
+        let mut refreshed_after_unauthorized = false;
         loop {
             if self.token.expires_within(TOKEN_REFRESH_MARGIN) {
                 self.refresh_token().await?;
-                refreshed = true;
             }
             let response = build(&self.http)
                 .bearer_auth(&self.token.access_token)
@@ -103,9 +104,9 @@ impl SpotifyClient {
             if status.is_success() {
                 return Ok(response);
             }
-            if status == StatusCode::UNAUTHORIZED && !refreshed {
+            if status == StatusCode::UNAUTHORIZED && !refreshed_after_unauthorized {
                 self.refresh_token().await?;
-                refreshed = true;
+                refreshed_after_unauthorized = true;
                 continue;
             }
             if retries < MAX_RETRIES

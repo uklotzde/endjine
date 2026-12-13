@@ -37,6 +37,7 @@ pub(crate) use self::merge::MergeConflict;
 pub use self::merge::Side;
 
 mod normalize;
+pub(crate) use self::normalize::normalize_isrc;
 
 mod plan;
 pub use self::plan::InitialSync;
