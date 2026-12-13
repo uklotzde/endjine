@@ -30,13 +30,22 @@ pub(crate) fn read_json_file<T: DeserializeOwned>(path: &Path) -> anyhow::Result
 ///
 /// Creates missing parent directories.
 pub(crate) fn write_json_file<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
-    write_file_atomically(path, &serde_json::to_vec_pretty(value)?)
+    write_file_atomically(path, &serde_json::to_vec_pretty(value)?, false)
+}
+
+/// Writes a JSON file that is only accessible by the owner.
+///
+/// Like [`write_json_file`], but the file is never accessible by others,
+/// not even temporarily.
+#[cfg(feature = "spotify")]
+pub(crate) fn write_private_json_file<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
+    write_file_atomically(path, &serde_json::to_vec_pretty(value)?, true)
 }
 
 /// Writes a file atomically by replacing it with a temporary file.
 ///
 /// Creates missing parent directories.
-fn write_file_atomically(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+fn write_file_atomically(path: &Path, contents: &[u8], private: bool) -> anyhow::Result<()> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -44,7 +53,7 @@ fn write_file_atomically(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("create directory \"{}\"", parent.display()))?;
     }
-    TempFile::write_beside(path, contents)
+    TempFile::write_beside(path, contents, private)
         .and_then(|temp_file| temp_file.replace(path))
         .with_context(|| format!("write file \"{}\"", path.display()))
 }

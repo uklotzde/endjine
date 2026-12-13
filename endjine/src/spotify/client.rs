@@ -66,9 +66,12 @@ impl SpotifyClient {
     /// Sends a request with retries.
     ///
     /// Retries after the access token has expired, the request has been
-    /// rate-limited, or on server errors.
+    /// rate-limited, or the connection could not be established. Only
+    /// `idempotent` requests are also retried after timeouts and server
+    /// errors, because the server might have applied them anyway.
     async fn send(
         &mut self,
+        idempotent: bool,
         build: impl Fn(&reqwest::Client) -> RequestBuilder,
     ) -> anyhow::Result<Response> {
         let mut retries = 0;
@@ -84,7 +87,10 @@ impl SpotifyClient {
                 .await;
             let response = match response {
                 Ok(response) => response,
-                Err(err) if retries < MAX_RETRIES && (err.is_timeout() || err.is_connect()) => {
+                Err(err)
+                    if retries < MAX_RETRIES
+                        && (err.is_connect() || (idempotent && err.is_timeout())) =>
+                {
                     retries += 1;
                     let delay = backoff(retries);
                     log::warn!("Request failed, retrying in {delay:?}: {err}");
@@ -103,7 +109,8 @@ impl SpotifyClient {
                 continue;
             }
             if retries < MAX_RETRIES
-                && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+                && (status == StatusCode::TOO_MANY_REQUESTS
+                    || (idempotent && status.is_server_error()))
             {
                 retries += 1;
                 let delay = retry_after(&response).unwrap_or_else(|| backoff(retries));
@@ -121,24 +128,30 @@ impl SpotifyClient {
     }
 
     async fn get<T: DeserializeOwned>(&mut self, url: &str) -> anyhow::Result<T> {
-        self.send(|http| http.get(url))
+        self.send(true, |http| http.get(url))
             .await?
             .json()
             .await
             .context("parse response")
     }
 
+    /// Sends a request with a JSON body.
+    ///
+    /// Only `idempotent` requests are retried after ambiguous failures.
     async fn send_json<B: Serialize, T: DeserializeOwned>(
         &mut self,
         method: Method,
         url: &str,
         body: &B,
+        idempotent: bool,
     ) -> anyhow::Result<T> {
-        self.send(|http| http.request(method.clone(), url).json(body))
-            .await?
-            .json()
-            .await
-            .context("parse response")
+        self.send(idempotent, |http| {
+            http.request(method.clone(), url).json(body)
+        })
+        .await?
+        .json()
+        .await
+        .context("parse response")
     }
 
     /// Fetches the metadata of a playlist.
@@ -171,7 +184,7 @@ impl SpotifyClient {
     pub(crate) async fn search_tracks(&mut self, query: &str) -> anyhow::Result<Vec<Track>> {
         let limit = MAX_SEARCH_LIMIT.to_string();
         let response: SearchResponse = self
-            .send(|http| {
+            .send(true, |http| {
                 http.get(format!("{API_BASE_URL}/search")).query(&[
                     ("q", query),
                     ("type", "track"),
@@ -204,7 +217,8 @@ impl SpotifyClient {
         debug_assert!(uris.len() <= MAX_ITEMS_PER_REQUEST);
         let url = format!("{API_BASE_URL}/playlists/{playlist_id}/items");
         let response: SnapshotResponse = self
-            .send_json(Method::POST, &url, &Body { uris, position })
+            // Retrying might insert the items twice.
+            .send_json(Method::POST, &url, &Body { uris, position }, false)
             .await
             .context("add playlist items")?;
         Ok(response.snapshot_id)
@@ -235,7 +249,8 @@ impl SpotifyClient {
             snapshot_id,
         };
         let response: SnapshotResponse = self
-            .send_json(Method::DELETE, &url, &body)
+            // Removing all occurrences again has no effect.
+            .send_json(Method::DELETE, &url, &body, true)
             .await
             .context("remove playlist items")?;
         Ok(response.snapshot_id)
@@ -267,7 +282,8 @@ impl SpotifyClient {
             snapshot_id,
         };
         let response: SnapshotResponse = self
-            .send_json(Method::PUT, &url, &body)
+            // Retrying might move the item twice.
+            .send_json(Method::PUT, &url, &body, false)
             .await
             .context("reorder playlist items")?;
         Ok(response.snapshot_id)

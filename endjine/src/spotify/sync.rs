@@ -38,12 +38,20 @@ enum RemoteKey {
     /// Only identified by its position when reading the playlist. It is
     /// never removed or inserted, i.e. only moved along with other items.
     Unavailable { position: usize },
+
+    /// A local file.
+    ///
+    /// Only identified by its position when reading the playlist, because
+    /// the Web API cannot add local files. Removing and re-inserting
+    /// duplicates would lose them. It is never removed or inserted, i.e.
+    /// only moved along with other items.
+    LocalFile { uri: String, position: usize },
 }
 
 impl RemoteKey {
     fn uri(&self) -> Option<&str> {
         match self {
-            Self::Uri(uri) => Some(uri),
+            Self::Uri(uri) | Self::LocalFile { uri, .. } => Some(uri),
             Self::Unavailable { .. } => None,
         }
     }
@@ -52,7 +60,7 @@ impl RemoteKey {
 impl fmt::Display for RemoteKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Uri(uri) => f.write_str(uri),
+            Self::Uri(uri) | Self::LocalFile { uri, .. } => f.write_str(uri),
             Self::Unavailable { position } => write!(f, "unavailable:{position}"),
         }
     }
@@ -242,23 +250,26 @@ pub async fn sync_spotify_playlist(
     pair_entries(pool, client, mappings, params, &mut entries, &mut library).await?;
 
     // Plan the synchronization.
-    let plan = plan_sync(
-        state.map(|state| state.base.as_slice()),
-        &side_items(
-            entries
-                .local
-                .iter()
-                .map(|entry| (&entry.key, &entry.status)),
-        ),
-        &side_items(
-            entries
-                .remote
-                .iter()
-                .map(|entry| (&entry.key, &entry.status)),
-        ),
-        initial,
-        preferred,
+    let base = state.map(|state| state.base.as_slice());
+    let mut local_items = side_items(
+        entries
+            .local
+            .iter()
+            .map(|entry| (&entry.key, &entry.status)),
     );
+    let mut remote_items = side_items(
+        entries
+            .remote
+            .iter()
+            .map(|entry| (&entry.key, &entry.status)),
+    );
+    let retained = base.map_or_else(Vec::new, |base| {
+        protect_base_pairs(base, &mut local_items, &mut remote_items)
+    });
+    let mut plan = plan_sync(base, &local_items, &remote_items, initial, preferred);
+    if let Some(base) = base {
+        reinsert_pairs(&mut plan.merged, base, &retained);
+    }
     let local_current_keys = entries
         .local
         .iter()
@@ -422,6 +433,7 @@ fn match_within_playlists(
         if !metadata.is_matchable() {
             continue;
         }
+        // Exclude Spotify tracks that have been mapped during this pass.
         let (keys, candidates): (Vec<_>, Vec<_>) = entries
             .remote
             .iter()
@@ -430,6 +442,7 @@ fn match_within_playlists(
                 let RemoteTrack { track, metadata } = remote.track.as_ref()?;
                 Some((&track.uri, metadata))
             })
+            .filter(|(uri, _)| mappings.find_by_remote(uri).is_none())
             .unzip();
         if let MatchOutcome::Matched { index, score } =
             select_best_match(&metadata, candidates, thresholds)
@@ -486,12 +499,23 @@ async fn search_local_tracks(
     thresholds: &MatchThresholds,
     search: bool,
 ) {
-    let search_count = entries
-        .local
-        .iter()
-        .filter(|entry| entry.status.is_open())
-        .count();
-    if search && search_count > 0 {
+    let search_count = if search {
+        entries
+            .local
+            .iter()
+            .filter(|entry| entry.status.is_open())
+            .filter(|entry| {
+                entry.track().is_some_and(|track| {
+                    track
+                        .metadata(entry.isrc(resolver).as_deref())
+                        .is_matchable()
+                })
+            })
+            .count()
+    } else {
+        0
+    };
+    if search_count > 0 {
         log::info!("Searching Spotify for {search_count} local track(s)...");
     }
     for (position, entry) in entries.local.iter_mut().enumerate() {
@@ -648,6 +672,11 @@ fn plan_remote_edits(
                         "unexpected modification of unavailable Spotify playlist item #{position}"
                     )
                 }
+                RemoteKey::LocalFile { uri, position } => {
+                    bail!(
+                        "unexpected modification of local file \"{uri}\" in Spotify playlist item #{position}"
+                    )
+                }
             })
             .collect::<anyhow::Result<Vec<_>>>()
     };
@@ -683,6 +712,96 @@ fn side_items<'a, K: Clone + 'a>(
             )
         })
         .collect()
+}
+
+/// Prevents removals of pairs of the base that the user did not cause.
+///
+/// A pair of the base might no longer be paired on a side although its item
+/// is still present, e.g. if the mapping is ignored now. Such items are
+/// considered as kept, unless their keys are paired differently by now.
+///
+/// An unavailable Spotify item without a URI might be the counterpart of a
+/// pair that is missing on the Spotify side. Such local items are neither
+/// removed nor propagated, i.e. left unpaired, until the unavailable items
+/// have been removed from the Spotify playlist. Returns these pairs, which
+/// must be retained in the new base.
+fn protect_base_pairs(
+    base: &[PairKey],
+    local: &mut [SideItem<PairKey, String>],
+    remote: &mut [SideItem<PairKey, RemoteKey>],
+) -> Vec<PairKey> {
+    let paired = local
+        .iter()
+        .filter_map(SideItem::paired)
+        .chain(remote.iter().filter_map(SideItem::paired))
+        .cloned()
+        .collect::<HashSet<_>>();
+    let is_repaired = |pair: &PairKey| {
+        paired.iter().any(|other| {
+            other != pair && (other.local == pair.local || other.remote == pair.remote)
+        })
+    };
+    for pair in base.iter().filter(|pair| !is_repaired(pair)) {
+        for item in &mut *local {
+            if matches!(item, SideItem::Unpaired(key) if *key == pair.local) {
+                *item = SideItem::Paired(pair.clone());
+            }
+        }
+        for item in &mut *remote {
+            if matches!(item, SideItem::Unpaired(RemoteKey::Uri(uri)) if *uri == pair.remote) {
+                *item = SideItem::Paired(pair.clone());
+            }
+        }
+    }
+
+    if !remote
+        .iter()
+        .any(|item| matches!(item, SideItem::Unpaired(RemoteKey::Unavailable { .. })))
+    {
+        return Vec::new();
+    }
+    let remote_uris = remote
+        .iter()
+        .filter_map(|item| match item {
+            SideItem::Paired(pair) => Some(pair.remote.as_str()),
+            SideItem::Unpaired(key) => key.uri(),
+        })
+        .collect::<HashSet<_>>();
+    let missing = base
+        .iter()
+        .filter(|pair| !remote_uris.contains(pair.remote.as_str()))
+        .collect::<HashSet<_>>();
+    let mut retained = Vec::new();
+    for item in &mut *local {
+        if let SideItem::Paired(pair) = item
+            && missing.contains(pair)
+        {
+            retained.push(pair.clone());
+            *item = SideItem::Unpaired(pair.local.clone());
+        }
+    }
+    if !retained.is_empty() {
+        log::warn!(
+            "Keeping {count} local track(s) that might be unavailable on Spotify",
+            count = retained.len()
+        );
+    }
+    retained
+}
+
+/// Re-inserts retained pairs into the merged pairs after their predecessors in the base.
+fn reinsert_pairs(merged: &mut Vec<PairKey>, base: &[PairKey], retained: &[PairKey]) {
+    for (index, pair) in base.iter().enumerate() {
+        if !retained.contains(pair) || merged.contains(pair) {
+            continue;
+        }
+        let position = base[..index]
+            .iter()
+            .rev()
+            .find_map(|predecessor| merged.iter().position(|other| other == predecessor))
+            .map_or(0, |position| position + 1);
+        merged.insert(position, pair.clone());
+    }
 }
 
 fn target_keys<K: Clone>(items: &[SideItem<PairKey, K>], paired: impl Fn(&PairKey) -> K) -> Vec<K> {
@@ -809,16 +928,24 @@ fn remote_entries(
     for (position, item) in items.iter().enumerate() {
         let (key, track, report, unsupported) = match item.playable() {
             Some(PlayableItem::Track(track)) => {
-                let report = spotify_report_track(track, Some(position));
-                let key = RemoteKey::Uri(track.uri.clone());
                 if item.is_local || track.is_local {
+                    let report = spotify_report_track(track, Some(position));
+                    let key = RemoteKey::LocalFile {
+                        uri: track.uri.clone(),
+                        position,
+                    };
                     (key, None, report, Some("local file"))
                 } else {
-                    let track = RemoteTrack {
-                        metadata: spotify_metadata(track),
-                        track: track.clone(),
-                    };
-                    (key, Some(track), report, None)
+                    // Identify a relinked track by the original track in
+                    // the playlist, but match it by the relinked metadata.
+                    let metadata = spotify_metadata(track);
+                    let mut track = track.clone();
+                    if let Some(linked_from) = track.linked_from.take() {
+                        track.uri = linked_from.uri;
+                    }
+                    let report = spotify_report_track(&track, Some(position));
+                    let key = RemoteKey::Uri(track.uri.clone());
+                    (key, Some(RemoteTrack { track, metadata }), report, None)
                 }
             }
             Some(PlayableItem::Episode(episode)) => (
@@ -1067,6 +1194,131 @@ mod tests {
     fn unavailable_items_must_not_be_removed() {
         let current = [uri("a"), RemoteKey::Unavailable { position: 1 }];
         assert!(plan_remote_edits(&current, &[uri("a")]).is_err());
+    }
+
+    #[test]
+    fn duplicate_local_files_are_only_moved() {
+        let local_file = |position| RemoteKey::LocalFile {
+            uri: "spotify:local:a:b:c:1".into(),
+            position,
+        };
+        let current = [local_file(0), uri("a"), local_file(2)];
+        let target = [uri("a"), local_file(0), local_file(2), uri("b")];
+        let edits = plan_remote_edits(&current, &target).unwrap();
+        assert!(
+            edits
+                .iter()
+                .all(|edit| !matches!(edit, ListEdit::Remove { .. }))
+        );
+        assert_eq!(
+            apply(&current, edits),
+            target
+                .iter()
+                .map(|key| key.uri().map(ToOwned::to_owned))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn relinked_tracks_are_identified_by_the_original_track() {
+        let items: Vec<PlaylistItem> = serde_json::from_str(
+            r#"[{"item": {
+                "type": "track",
+                "uri": "spotify:track:b",
+                "name": "Song",
+                "linked_from": {"uri": "spotify:track:a"}
+            }}]"#,
+        )
+        .unwrap();
+        let (keys, entries) = remote_entries(&items, &mut Vec::new());
+        assert_eq!(keys, [uri("a")]);
+        assert_eq!(
+            entries[0].track.as_ref().unwrap().track.uri,
+            "spotify:track:a"
+        );
+        assert_eq!(entries[0].report.key, "spotify:track:a");
+    }
+
+    fn pair(id: &str) -> PairKey {
+        PairKey {
+            local: format!("local/{id}"),
+            remote: format!("spotify:track:{id}"),
+        }
+    }
+
+    #[test]
+    fn unpaired_but_present_items_are_kept() {
+        let base = [pair("a"), pair("b")];
+        let local = [SideItem::Paired(pair("a")), SideItem::Paired(pair("b"))];
+        // "b" is still present on Spotify, but no longer paired.
+        let remote = [SideItem::Paired(pair("a")), SideItem::Unpaired(uri("b"))];
+        let (mut local_items, mut remote_items) = (local.to_vec(), remote.to_vec());
+        let retained = protect_base_pairs(&base, &mut local_items, &mut remote_items);
+        assert_eq!(retained, []);
+        let plan = plan_sync(
+            Some(&base),
+            &local_items,
+            &remote_items,
+            InitialSync::Union,
+            Side::Local,
+        );
+        assert_eq!(plan.merged, base);
+        assert_eq!(plan.local_target, local);
+    }
+
+    #[test]
+    fn local_items_are_kept_if_spotify_items_are_unavailable() {
+        let base = [pair("a"), pair("b"), pair("c")];
+        let mut local_items = vec![
+            SideItem::Paired(pair("a")),
+            SideItem::Paired(pair("b")),
+            SideItem::Paired(pair("c")),
+        ];
+        // "b" became unavailable without a URI.
+        let mut remote_items = vec![
+            SideItem::Paired(pair("a")),
+            SideItem::Unpaired(RemoteKey::Unavailable { position: 1 }),
+            SideItem::Paired(pair("c")),
+        ];
+        let retained = protect_base_pairs(&base, &mut local_items, &mut remote_items);
+        assert_eq!(retained, [pair("b")]);
+        let mut plan = plan_sync(
+            Some(&base),
+            &local_items,
+            &remote_items,
+            InitialSync::Union,
+            Side::Local,
+        );
+        reinsert_pairs(&mut plan.merged, &base, &retained);
+        assert_eq!(plan.merged, base);
+        assert_eq!(
+            plan.local_target,
+            [
+                SideItem::Paired(pair("a")),
+                SideItem::Unpaired(pair("b").local),
+                SideItem::Paired(pair("c")),
+            ]
+        );
+        assert_eq!(plan.remote_target, remote_items);
+    }
+
+    #[test]
+    fn removals_without_unavailable_items_are_propagated() {
+        let base = [pair("a"), pair("b")];
+        let mut local_items = vec![SideItem::Paired(pair("a")), SideItem::Paired(pair("b"))];
+        let mut remote_items = vec![SideItem::Paired(pair("a"))];
+        assert_eq!(
+            protect_base_pairs(&base, &mut local_items, &mut remote_items),
+            []
+        );
+        let plan = plan_sync(
+            Some(&base),
+            &local_items,
+            &remote_items,
+            InitialSync::Union,
+            Side::Local,
+        );
+        assert_eq!(plan.local_target, [SideItem::Paired(pair("a"))]);
     }
 
     #[test]

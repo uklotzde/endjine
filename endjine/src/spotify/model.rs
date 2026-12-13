@@ -77,6 +77,11 @@ pub(crate) struct Track {
 
     #[serde(default)]
     pub(crate) is_local: bool,
+
+    /// The original track in a playlist if Spotify has replaced it by
+    /// this track that is playable in the user's market.
+    #[serde(default)]
+    pub(crate) linked_from: Option<LinkedTrack>,
 }
 
 impl Track {
@@ -106,6 +111,12 @@ impl Track {
         #[expect(clippy::cast_precision_loss, reason = "durations are small")]
         self.duration_ms.map(|ms| ms as f64 / 1000.0)
     }
+}
+
+/// The original track of a relinked track.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct LinkedTrack {
+    pub(crate) uri: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -158,7 +169,8 @@ mod tests {
                         "artists": [{"name": "A"}, {"name": "B"}],
                         "album": {"name": "Album"},
                         "duration_ms": 201000,
-                        "external_ids": {"isrc": "USRC17607839"}
+                        "external_ids": {"isrc": "USRC17607839"},
+                        "linked_from": {"id": "def", "uri": "spotify:track:def"}
                     },
                     "track": {
                         "type": "track",
@@ -181,6 +193,13 @@ mod tests {
         assert_eq!(track.artist_names(), "A, B");
         assert_eq!(track.isrc(), Some("USRC17607839"));
         assert_eq!(track.album_name(), Some("Album"));
+        assert_eq!(
+            track
+                .linked_from
+                .as_ref()
+                .map(|linked_from| linked_from.uri.as_str()),
+            Some("spotify:track:def")
+        );
         assert!(page.items[1].playable().is_none());
         assert!(matches!(
             page.items[2].playable(),

@@ -19,6 +19,7 @@ use anyhow::{Context as _, bail};
 pub const TEMP_FILE_SUFFIX: &str = ".endjine-tmp";
 
 /// Flushes all data of a file to the storage device.
+#[cfg(feature = "file-tags")]
 pub(crate) fn sync_file(path: &Path) -> anyhow::Result<()> {
     File::open(path)
         .and_then(|file| file.sync_all())
@@ -74,12 +75,30 @@ impl TempFile {
 
     /// Creates a file with the given contents next to the given file.
     ///
-    /// The contents are flushed to the storage device.
+    /// The contents are flushed to the storage device. A `private` file is
+    /// only accessible by the owner from the start, i.e. before any contents
+    /// have been written.
     #[cfg(feature = "playlist-sync")]
-    pub(crate) fn write_beside(path: &Path, contents: &[u8]) -> anyhow::Result<Self> {
+    pub(crate) fn write_beside(
+        path: &Path,
+        contents: &[u8],
+        private: bool,
+    ) -> anyhow::Result<Self> {
+        use std::io::Write as _;
+
         let temp_file = Self::beside(path)?;
-        fs::write(temp_file.path(), contents).context("write file")?;
-        sync_file(temp_file.path())?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let mut file = options.open(temp_file.path()).context("create file")?;
+        file.write_all(contents).context("write file")?;
+        file.sync_all().context("sync file")?;
         Ok(temp_file)
     }
 

@@ -7,7 +7,7 @@
 //! for the app in the Spotify developer dashboard, e.g.
 //! `http://127.0.0.1:8888/callback`.
 
-use std::{fs, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 use anyhow::{Context as _, anyhow, bail, ensure};
 use data_encoding::BASE64URL_NOPAD;
@@ -21,7 +21,7 @@ use tokio::{
 
 use crate::{
     UnixTimestamp,
-    json_file::{read_json_file, write_json_file},
+    json_file::{read_json_file, write_private_json_file},
 };
 
 const AUTHORIZE_URL: &str = "https://accounts.spotify.com/authorize";
@@ -66,16 +66,9 @@ impl Token {
         })
     }
 
-    /// Saves a token into a file that is only readable by the owner.
+    /// Saves a token into a file that is only accessible by the owner.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        write_json_file(path, self)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-                .context("restrict permissions of token file")?;
-        }
-        Ok(())
+        write_private_json_file(path, self)
     }
 
     /// Checks if the access token expires within the given duration.
@@ -256,7 +249,11 @@ async fn receive_authorization_code(listener: &TcpListener, state: &str) -> anyh
         else {
             continue;
         };
-        let url = Url::parse(&format!("http://127.0.0.1{target}"))?;
+        let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+            // E.g. a request from a scanner, wait for the actual redirect.
+            respond(&mut stream, "400 Bad Request", "Bad request").await;
+            continue;
+        };
         if url.path() != REDIRECT_PATH {
             // E.g. a request for the favicon.
             respond(&mut stream, "404 Not Found", "Not found").await;

@@ -131,8 +131,11 @@ pub(crate) fn normalize_title(title: &str) -> NormalizedTitle {
     let mut kept_parts = Vec::new();
     for (part, is_decoration) in split_title_parts(title) {
         let lowercase = part.trim().to_lowercase();
+        // Only decorations contain featured artists, a title might start
+        // with a prefix like "With".
         if let Some(artists) = FEATURING_PREFIXES
             .iter()
+            .filter(|_| is_decoration)
             .find_map(|prefix| lowercase.strip_prefix(prefix))
         {
             for artist in split_artists(artists) {
@@ -285,6 +288,15 @@ mod tests {
         );
         assert_eq!(normalize_title("Song - XYZ Remix").title, "song xyz remix");
         assert_eq!(normalize_title("(Intro)").title, "intro");
+        // Featured artists are only extracted from decorations.
+        assert_eq!(
+            normalize_title("With or Without You"),
+            NormalizedTitle {
+                title: "with or without you".into(),
+                featured_artists: vec![],
+            }
+        );
+        assert_eq!(normalize_title("Song - With B").featured_artists, ["b"]);
         assert_eq!(
             normalize_title("A - B - Radio Edit").title,
             "a b radio edit"
