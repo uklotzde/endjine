@@ -17,12 +17,15 @@ use crate::{OriginTrackRef, TrackFileResolver};
 use super::{
     LocalLibrary, LocalPlaylistItem, LocalTrack, Mapping, MappingStatus, MappingStore,
     MatchOutcome, MatchThresholds, MergeConflict, PairKey, ReportCandidate, ReportTrack, SideItem,
-    SyncReport, TrackMetadata, UnpairedReason, UnpairedTrack, isrc::LocalIsrcs, load_local_tracks,
-    select_best_match,
+    SideKey, SyncReport, TrackMetadata, UnpairedReason, UnpairedTrack, isrc::LocalIsrcs,
+    load_local_tracks, select_best_match,
 };
 
 /// Maximum number of concurrent searches of the remote service.
 const MAX_CONCURRENT_SEARCHES: usize = 4;
+
+/// Maximum number of audio files that are read concurrently.
+const MAX_CONCURRENT_ISRC_READS: usize = 8;
 
 /// Pairing status of a playlist entry.
 pub(crate) enum Status {
@@ -136,18 +139,15 @@ impl<K: Clone> Entries<K> {
 
     /// The items of the local playlist for planning.
     pub(crate) fn local_items(&self) -> Vec<SideItem<String>> {
-        side_items(
-            self.local.iter().map(|entry| (&entry.key, &entry.status)),
-            |_| false,
-        )
+        side_items(self.local.iter().map(|entry| (&entry.key, &entry.status)))
     }
 
     /// The items of the remote playlist for planning.
-    pub(crate) fn remote_items(&self, is_unknown: impl Fn(&K) -> bool) -> Vec<SideItem<K>> {
-        side_items(
-            self.remote.iter().map(|entry| (&entry.key, &entry.status)),
-            is_unknown,
-        )
+    pub(crate) fn remote_items(&self) -> Vec<SideItem<K>>
+    where
+        K: SideKey,
+    {
+        side_items(self.remote.iter().map(|entry| (&entry.key, &entry.status)))
     }
 
     /// Resolves the keys of local tracks.
@@ -204,14 +204,13 @@ impl<K: Clone> Entries<K> {
     }
 }
 
-fn side_items<'a, K: Clone + 'a>(
+fn side_items<'a, K: SideKey + 'a>(
     entries: impl Iterator<Item = (&'a K, &'a Status)>,
-    is_unknown: impl Fn(&K) -> bool,
 ) -> Vec<SideItem<K>> {
     entries
         .map(|(key, status)| match status.pair() {
             Some(pair) => SideItem::Paired(pair.clone()),
-            None if is_unknown(key) => SideItem::Unknown(key.clone()),
+            None if key.is_unknown() => SideItem::Unknown(key.clone()),
             None => SideItem::Unpaired(key.clone()),
         })
         .collect()
@@ -227,8 +226,52 @@ pub(crate) struct RemoteCandidate {
 
 /// Searches the remote service for local tracks.
 pub(crate) trait RemoteSearch {
-    /// Searches for the candidates of a local track.
-    async fn search(&self, metadata: &TrackMetadata) -> anyhow::Result<Vec<RemoteCandidate>>;
+    /// The query for tracks with an ISRC.
+    fn isrc_query(&self, isrc: &str) -> String;
+
+    /// Text queries for a track, from the most to the least specific.
+    fn text_queries(&self, metadata: &TrackMetadata) -> Vec<String>;
+
+    /// Searches for tracks.
+    async fn search(&self, query: &str) -> anyhow::Result<Vec<RemoteCandidate>>;
+}
+
+/// Maximum number of ISRCs of a local track that are searched for.
+const MAX_ISRC_SEARCHES: usize = 3;
+
+/// Searches for the candidates of a local track.
+///
+/// Searches by ISRC first. Only if none of the results shares an ISRC,
+/// the results of the first text query with new results are added.
+async fn search_candidates<S: RemoteSearch>(
+    search: &S,
+    metadata: &TrackMetadata,
+) -> anyhow::Result<Vec<RemoteCandidate>> {
+    let mut candidates = Vec::<RemoteCandidate>::new();
+    for isrc in metadata.isrcs.iter().take(MAX_ISRC_SEARCHES) {
+        let found = search.search(&search.isrc_query(isrc)).await?;
+        // The ISRCs of the candidates are normalized, i.e. only valid ISRCs match.
+        if found
+            .iter()
+            .any(|candidate| candidate.metadata.shares_isrc(metadata))
+        {
+            return Ok(found);
+        }
+        for track in found {
+            if candidates.iter().all(|other| other.id != track.id) {
+                candidates.push(track);
+            }
+        }
+    }
+    for query in search.text_queries(metadata) {
+        let mut found = search.search(&query).await?;
+        found.retain(|track| candidates.iter().all(|other| other.id != track.id));
+        if !found.is_empty() {
+            candidates.extend(found);
+            break;
+        }
+    }
+    Ok(candidates)
 }
 
 /// Parameters for pairing.
@@ -329,8 +372,15 @@ async fn match_within_playlists<K>(
         if matches!(outcome, MatchOutcome::Unmatched) {
             continue;
         }
+        // Only a shared ISRC can affect the outcome.
         if let Some(isrc) = isrcs.get(track).await {
-            outcome = select(&metadata.clone().with_isrc(Some(&isrc)));
+            let metadata = metadata.clone().with_isrc(Some(&isrc));
+            if candidates
+                .iter()
+                .any(|candidate| candidate.metadata.shares_isrc(&metadata))
+            {
+                outcome = select(&metadata);
+            }
         }
         if let MatchOutcome::Matched { index, score } = outcome
             && mappings.insert_auto(&entry.key, &candidates[index].id, score.score)
@@ -379,6 +429,20 @@ async fn match_with_library<K>(
     }
 }
 
+/// Reads the ISRCs of all open local tracks concurrently, in order.
+async fn read_open_isrcs(entries: &[LocalEntry], isrcs: &LocalIsrcs<'_>) -> Vec<Option<String>> {
+    stream::iter(entries)
+        .map(|entry| async move {
+            match entry.track() {
+                Some(track) if entry.status.is_open() => isrcs.get(track).await,
+                _ => None,
+            }
+        })
+        .buffered(MAX_CONCURRENT_ISRC_READS)
+        .collect()
+        .await
+}
+
 /// An unpaired local track that is searched for.
 struct SearchedTrack {
     position: usize,
@@ -404,8 +468,9 @@ async fn search_local_tracks<K, S>(
         remote_name,
         ..
     } = *params;
+    let open_isrcs = read_open_isrcs(&entries.local, isrcs).await;
     let mut searched = Vec::new();
-    for (position, entry) in entries.local.iter_mut().enumerate() {
+    for ((position, entry), isrc) in entries.local.iter_mut().enumerate().zip(open_isrcs) {
         if !entry.status.is_open() {
             continue;
         }
@@ -418,7 +483,6 @@ async fn search_local_tracks<K, S>(
             entry.status = Status::Unpaired(UnpairedTrack::new(report, UnpairedReason::Missing));
             continue;
         };
-        let isrc = isrcs.get(track).await;
         let report = track.report_track(Some(position), isrc.as_deref());
         let metadata = metadata.clone().with_isrc(isrc.as_deref());
         let unpaired = if !metadata.is_matchable() {
@@ -445,7 +509,7 @@ async fn search_local_tracks<K, S>(
         count = searched.len()
     );
     let results = stream::iter(&searched)
-        .map(|track| search.search(&track.metadata))
+        .map(|track| search_candidates(search, &track.metadata))
         .buffered(MAX_CONCURRENT_SEARCHES)
         .collect::<Vec<_>>()
         .await;

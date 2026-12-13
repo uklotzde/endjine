@@ -12,12 +12,12 @@ use sqlx::SqlitePool;
 use endjine::{
     LibraryPath, Playlist, UnixTimestamp,
     playlist_sync::{
-        InitialSync, MappingStore, MatchThresholds, Side, SyncReport, SyncState, UnpairedTrack,
-        local_track_key,
+        InitialSync, MappingStore, MatchThresholds, Side, SyncParams, SyncReport, SyncState,
+        UnpairedTrack, local_track_key,
     },
     spotify::{
-        DEFAULT_REDIRECT_PORT, SpotifyClient, SpotifySyncParams, login as login_spotify,
-        parse_spotify_id, parse_spotify_track_uri, redirect_uri, sync_spotify_playlist,
+        DEFAULT_REDIRECT_PORT, SpotifyClient, login as login_spotify, parse_spotify_id,
+        parse_spotify_track_uri, redirect_uri, sync_spotify_playlist,
     },
 };
 
@@ -50,6 +50,17 @@ impl SpotifyArgs {
             SpotifyCommand::Login(login_args) => Some(login_args),
             SpotifyCommand::Sync(_) | SpotifyCommand::Map(_) => None,
         }
+    }
+
+    fn token_file(&self) -> anyhow::Result<PathBuf> {
+        config_file(self.token_file.as_ref(), "token.json")
+    }
+
+    /// Loads the mappings and returns them with their file.
+    fn load_mappings(&self) -> anyhow::Result<(MappingStore, PathBuf)> {
+        let mapping_file = config_file(self.mapping_file.as_ref(), "mappings.json")?;
+        let mappings = MappingStore::load(&mapping_file).context("load mappings")?;
+        Ok((mappings, mapping_file))
     }
 }
 
@@ -219,27 +230,13 @@ fn config_file(file: Option<&PathBuf>, default: impl AsRef<Path>) -> anyhow::Res
     }
 }
 
-/// Saves the mappings if they have been modified.
-fn save_mappings(mappings: &mut MappingStore, mapping_file: &Path) -> anyhow::Result<()> {
-    if mappings
-        .save_if_modified(mapping_file)
-        .context("save mappings")?
-    {
-        log::info!(
-            "Stored mappings in \"{mapping_file}\"",
-            mapping_file = mapping_file.display()
-        );
-    }
-    Ok(())
-}
-
 /// Authorizes access and stores the token.
 pub(crate) async fn login(args: &SpotifyArgs, login_args: &LoginArgs) -> anyhow::Result<()> {
     let LoginArgs {
         client_id,
         redirect_port,
     } = login_args;
-    let token_file = config_file(args.token_file.as_ref(), "token.json")?;
+    let token_file = args.token_file()?;
     log::info!(
         "The redirect URI \"{redirect_uri}\" must be registered for your Spotify app",
         redirect_uri = redirect_uri(*redirect_port)
@@ -265,7 +262,7 @@ pub(crate) async fn run(
     args: &SpotifyArgs,
 ) -> anyhow::Result<()> {
     match &args.command {
-        SpotifyCommand::Login(login_args) => login(args, login_args).await,
+        SpotifyCommand::Login(_) => unreachable!("handled before opening the database"),
         SpotifyCommand::Sync(sync_args) => {
             sync(pool, db_file_path, library_path, args, sync_args).await
         }
@@ -324,9 +321,8 @@ async fn sync(
         }
     };
 
-    let mapping_file = config_file(args.mapping_file.as_ref(), "mappings.json")?;
-    let mut mappings = MappingStore::load(&mapping_file).context("load mappings")?;
-    let client = SpotifyClient::new(config_file(args.token_file.as_ref(), "token.json")?)?;
+    let (mut mappings, mapping_file) = args.load_mappings()?;
+    let client = SpotifyClient::new(args.token_file()?)?;
 
     let backup_file_path = (*apply && !no_backup)
         .then(|| backup_file_path(db_file_path))
@@ -335,11 +331,10 @@ async fn sync(
         accept: *min_score,
         ..Default::default()
     };
-    let params = SpotifySyncParams {
+    let params = SyncParams {
         resolver: &resolver,
         local_playlist_path: playlist_path,
         local_playlist_id,
-        spotify_playlist_id: &spotify_playlist_id,
         initial,
         preferred: (*prefer).into(),
         thresholds,
@@ -349,8 +344,15 @@ async fn sync(
         state_file: &state_file,
         mapping_file: &mapping_file,
     };
-    let report =
-        sync_spotify_playlist(pool, &client, &mut mappings, state.as_ref(), &params).await?;
+    let report = sync_spotify_playlist(
+        pool,
+        &client,
+        &spotify_playlist_id,
+        &mut mappings,
+        state.as_ref(),
+        &params,
+    )
+    .await?;
     report.save(&report_file).context("save report")?;
     log_report(&report);
     log::info!(
@@ -478,8 +480,7 @@ async fn map(
         .as_deref()
         .map(parse_spotify_track_uri)
         .transpose()?;
-    let mapping_file = config_file(args.mapping_file.as_ref(), "mappings.json")?;
-    let mut mappings = MappingStore::load(&mapping_file).context("load mappings")?;
+    let (mut mappings, mapping_file) = args.load_mappings()?;
     match (local.as_deref(), spotify.as_deref()) {
         (Some(local), Some(spotify)) => {
             ensure!(
@@ -515,6 +516,6 @@ async fn map(
         }
         (None, None) => unreachable!("required by clap"),
     }
-    save_mappings(&mut mappings, &mapping_file)?;
+    mappings.save_if_modified(&mapping_file)?;
     Ok(())
 }

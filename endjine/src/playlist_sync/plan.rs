@@ -21,11 +21,23 @@ pub(crate) trait SideKey: Clone + Eq + Hash {
     ///
     /// `None` if the item could not be paired.
     fn pair_key(&self) -> Option<&str>;
+
+    /// The key of a paired item, see [`SideKey::pair_key()`].
+    fn from_pair_key(key: &str) -> Self;
+
+    /// Whether the item cannot be identified, see [`SideItem::Unknown`].
+    fn is_unknown(&self) -> bool {
+        false
+    }
 }
 
 impl SideKey for String {
     fn pair_key(&self) -> Option<&str> {
         Some(self)
+    }
+
+    fn from_pair_key(key: &str) -> Self {
+        key.to_owned()
     }
 }
 
@@ -56,6 +68,20 @@ impl<K> SideItem<K> {
             Self::Unpaired(_) | Self::Unknown(_) => None,
         }
     }
+}
+
+/// The keys of target items, with paired items keyed by `paired`.
+pub(crate) fn target_keys<K: Clone>(
+    items: &[SideItem<K>],
+    paired: impl Fn(&PairKey) -> K,
+) -> Vec<K> {
+    items
+        .iter()
+        .map(|item| match item {
+            SideItem::Paired(pair) => paired(pair),
+            SideItem::Unpaired(key) | SideItem::Unknown(key) => key.clone(),
+        })
+        .collect()
 }
 
 /// Which side wins for the initial synchronization without a common base.

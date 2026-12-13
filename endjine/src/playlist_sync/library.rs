@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 
+use futures_util::future;
+
 use crate::OriginTrackRef;
 
 use super::{
@@ -138,16 +140,16 @@ impl LocalLibrary {
             .into_iter()
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        let mut candidates = Vec::with_capacity(indexes.len());
-        for &index in &indexes {
+        let candidates = future::join_all(indexes.iter().map(|&index| async move {
             let candidate = self.metadata[index].clone();
-            candidates.push(if has_isrc {
+            if has_isrc {
                 let isrc = isrcs.get(&self.tracks[index]).await;
                 candidate.with_isrc(isrc.as_deref())
             } else {
                 candidate
-            });
-        }
+            }
+        }))
+        .await;
         select_best_match(metadata, &candidates, thresholds).map_index(|index| indexes[index])
     }
 }

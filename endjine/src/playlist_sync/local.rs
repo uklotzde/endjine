@@ -261,3 +261,16 @@ pub(crate) async fn load_local_playlist(
         .collect();
     Ok(items)
 }
+
+/// Loads the keys of the entries of a playlist in order.
+pub(crate) async fn load_local_playlist_keys(
+    connection: &mut SqliteConnection,
+    playlist_id: PlaylistId,
+) -> sqlx::Result<Vec<String>> {
+    let keys = load_local_playlist(connection, playlist_id)
+        .await?
+        .into_iter()
+        .map(|item| item.key())
+        .collect();
+    Ok(keys)
+}

@@ -6,7 +6,7 @@
 
 use std::{collections::HashMap, path::Path};
 
-use anyhow::bail;
+use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::json_file::{read_json_file, write_json_file};
@@ -129,22 +129,23 @@ impl MappingStore {
         Ok(())
     }
 
+    #[cfg(test)]
     #[must_use]
     pub const fn is_modified(&self) -> bool {
         self.modified
     }
 
     /// Saves the mappings if they have been modified.
-    ///
-    /// Returns `true` if the mappings have been saved.
-    pub fn save_if_modified(&mut self, path: &Path) -> anyhow::Result<bool> {
+    pub fn save_if_modified(&mut self, path: &Path) -> anyhow::Result<()> {
         if !self.modified {
-            return Ok(false);
+            return Ok(());
         }
-        self.save(path)?;
-        Ok(true)
+        self.save(path).context("save mappings")?;
+        log::info!("Stored mappings in \"{path}\"", path = path.display());
+        Ok(())
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn mappings(&self) -> &[Mapping] {
         &self.mappings
@@ -326,6 +327,21 @@ impl SyncState {
             bail!("unsupported sync state file version {}", state.version);
         }
         Ok(Some(state))
+    }
+
+    /// Ensures that the state belongs to the given playlists.
+    pub fn ensure_playlists(
+        &self,
+        local_playlist: &str,
+        remote_playlist: &str,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            self.local_playlist == local_playlist && self.remote_playlist == remote_playlist,
+            "the sync state belongs to the playlists \"{}\" and \"{}\"",
+            self.local_playlist,
+            self.remote_playlist
+        );
+        Ok(())
     }
 
     /// Saves the state atomically into a file.

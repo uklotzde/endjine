@@ -69,17 +69,17 @@ const ARTIST_SEPARATORS: &[&str] = &[
 /// Empty names and duplicates are omitted.
 #[must_use]
 pub(crate) fn split_artists(artists: &str) -> Vec<String> {
-    let mut parts = vec![artists.to_lowercase()];
+    let artists = artists.to_lowercase();
+    let mut parts = vec![artists.as_str()];
     for separator in ARTIST_SEPARATORS {
         parts = parts
-            .iter()
+            .into_iter()
             .flat_map(|part| part.split(separator))
-            .map(ToOwned::to_owned)
             .collect();
     }
     parts
-        .iter()
-        .map(|part| normalize_text(part))
+        .into_iter()
+        .map(normalize_text)
         .filter(|name| !name.is_empty())
         .unique()
         .collect()
