@@ -579,13 +579,14 @@ async fn relocate_missing_tracks(
     let missing = summary.tracks.len();
     let unreferenced = summary.unreferenced_file_count;
     let unreadable = summary.unreadable_file_count;
+    let unreadable_dirs = summary.unreadable_dir_count;
     let relocated_label = if dry_run {
         "would be relocated"
     } else {
         "relocated"
     };
     log::info!(
-        "Track: {missing} missing, {relocated} {relocated_label}, {conflicting} conflicting, {ambiguous} ambiguous, {unmatched} unmatched, {unmatchable} unmatchable; {unreferenced} unreferenced file(s), {unreadable} unreadable"
+        "Track: {missing} missing, {relocated} {relocated_label}, {conflicting} conflicting, {ambiguous} ambiguous, {unmatched} unmatched, {unmatchable} unmatchable; {unreferenced} unreferenced file(s), {unreadable} unreadable, {unreadable_dirs} unreadable director(ies) skipped"
     );
     Ok(())
 }

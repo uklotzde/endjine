@@ -98,6 +98,10 @@ pub struct RelocateMissingTracksSummary {
 
     /// Number of audio files whose tags could not be read.
     pub unreadable_file_count: usize,
+
+    /// Number of directories and directory entries that could not be read
+    /// and have been skipped.
+    pub unreadable_dir_count: usize,
 }
 
 /// Relocates missing track files.
@@ -131,6 +135,7 @@ pub async fn relocate_missing_tracks(
         files,
         metadata,
         unreadable_count,
+        unreadable_dir_count,
     } = block_in_place(|| scan_unreferenced_files(resolver, base_dir, &referenced_paths))?;
     log::info!(
         "Found {count} audio file(s) that are not referenced by the database",
@@ -194,6 +199,7 @@ pub async fn relocate_missing_tracks(
         tracks,
         unreferenced_file_count: files.len(),
         unreadable_file_count: unreadable_count,
+        unreadable_dir_count,
     };
     if !dry_run {
         update_track_paths(pool, &summary.tracks).await?;
@@ -236,6 +242,7 @@ struct FileScan {
     files: Vec<RelocationFile>,
     metadata: Vec<TrackMetadata>,
     unreadable_count: usize,
+    unreadable_dir_count: usize,
 }
 
 /// Reads the metadata of all audio files that are not referenced.
@@ -264,12 +271,14 @@ fn scan_unreferenced_files(
         base_dir.display()
     );
     let mut file_paths = Vec::new();
-    collect_audio_files(base_dir, &mut file_paths)
+    let mut unreadable_dir_count = 0;
+    collect_audio_files(base_dir, &mut file_paths, &mut unreadable_dir_count)
         .with_context(|| format!("base directory \"{}\"", base_dir.display()))?;
     let mut scan = FileScan {
         files: Vec::new(),
         metadata: Vec::new(),
         unreadable_count: 0,
+        unreadable_dir_count,
     };
     for file_path in file_paths {
         let track_path = match resolver.track_path(&file_path) {
@@ -307,9 +316,25 @@ fn scan_unreferenced_files(
 /// Collects the paths of all audio files in a directory recursively.
 ///
 /// Symbolic links to files are followed, but not to directories.
-fn collect_audio_files(dir: &Path, file_paths: &mut Vec<PathBuf>) -> io::Result<()> {
+/// Subdirectories and entries that cannot be read are skipped and counted.
+/// Only fails if the directory itself cannot be read.
+fn collect_audio_files(
+    dir: &Path,
+    file_paths: &mut Vec<PathBuf>,
+    unreadable_count: &mut usize,
+) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                log::warn!(
+                    "Failed to read entry in directory \"{}\": {err}",
+                    dir.display()
+                );
+                *unreadable_count += 1;
+                continue;
+            }
+        };
         let path = entry.path();
         let file_name = entry.file_name();
         let Some(file_name) = file_name.to_str() else {
@@ -320,9 +345,23 @@ fn collect_audio_files(dir: &Path, file_paths: &mut Vec<PathBuf>) -> io::Result<
         if file_name.starts_with('.') || file_name.ends_with(TEMP_FILE_SUFFIX) {
             continue;
         }
-        let file_type = entry.file_type()?;
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(err) => {
+                log::warn!("Failed to read type of \"{}\": {err}", path.display());
+                *unreadable_count += 1;
+                continue;
+            }
+        };
         if file_type.is_dir() {
-            collect_audio_files(&path, file_paths)?;
+            if let Err(err) = collect_audio_files(&path, file_paths, unreadable_count) {
+                // E.g. "System Volume Information" or "$RECYCLE.BIN" on Windows volumes.
+                log::warn!(
+                    "Skipping unreadable directory \"{}\": {err}",
+                    path.display()
+                );
+                *unreadable_count += 1;
+            }
             continue;
         }
         let is_file = file_type.is_file()
