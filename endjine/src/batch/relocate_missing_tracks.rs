@@ -19,8 +19,10 @@ use lofty::{
     probe::Probe,
     tag::{Accessor as _, ItemKey},
 };
+use relative_path::RelativePath;
 use sqlx::SqlitePool;
 use tokio::task::block_in_place;
+use unicode_normalization::UnicodeNormalization as _;
 
 use crate::{
     TEMP_FILE_SUFFIX, TrackFileResolver, TrackId,
@@ -129,6 +131,7 @@ pub async fn relocate_missing_tracks(
     let referenced_paths =
         sqlx::query_scalar::<_, String>(r#"SELECT "path" FROM "Track" WHERE "path" IS NOT NULL"#)
             .fetch(pool)
+            .map_ok(|path| track_path_key(&path))
             .try_collect::<HashSet<_>>()
             .await?;
     let FileScan {
@@ -245,6 +248,23 @@ struct FileScan {
     unreadable_dir_count: usize,
 }
 
+/// Key for comparing track paths.
+///
+/// Track paths in the database might not be normalized, neither as a path
+/// nor in their Unicode representation (NFC vs. NFD on macOS). Letter case
+/// is ignored, because most file systems of DJ media are case-insensitive.
+/// Erroneously considering an unreferenced file as referenced only excludes
+/// it from relocation, while the opposite would result in multiple tracks
+/// that reference the same file.
+fn track_path_key(track_path: &str) -> String {
+    RelativePath::new(track_path)
+        .normalize()
+        .as_str()
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
+}
+
 /// Reads the metadata of all audio files that are not referenced.
 ///
 /// Blocking file I/O.
@@ -288,7 +308,7 @@ fn scan_unreferenced_files(
                 continue;
             }
         };
-        if referenced_paths.contains(&track_path) {
+        if referenced_paths.contains(&track_path_key(&track_path)) {
             continue;
         }
         log::debug!("Reading tags of file \"{}\"", file_path.display());
@@ -446,9 +466,10 @@ async fn update_track_paths(pool: &SqlitePool, tracks: &[RelocatedTrack]) -> any
             .extension()
             .map(|extension| extension.to_string_lossy().to_lowercase());
         let file_bytes = i64::try_from(file.file_bytes).context("file size")?;
-        // The path must not have been modified concurrently.
+        // The path must not have been modified concurrently and
+        // the file must not be referenced by another track.
         let result = sqlx::query(
-            r#"UPDATE "Track" SET "path"=?1,"filename"=?2,"fileType"=?3,"fileBytes"=?4 WHERE "id"=?5 AND "path"=?6"#,
+            r#"UPDATE "Track" SET "path"=?1,"filename"=?2,"fileType"=?3,"fileBytes"=?4 WHERE "id"=?5 AND "path"=?6 AND NOT EXISTS (SELECT 1 FROM "Track" WHERE "path"=?1 AND "id"<>?5)"#,
         )
         .bind(&file.track_path)
         .bind(file_name)
@@ -459,12 +480,41 @@ async fn update_track_paths(pool: &SqlitePool, tracks: &[RelocatedTrack]) -> any
         .execute(&mut *tx)
         .await
         .with_context(|| format!("update path of track {id}", id = track.id))?;
+        let path = &file.track_path;
         ensure!(
             result.rows_affected() == 1,
-            "path of track {id} has been modified concurrently",
+            "path of track {id} has been modified concurrently or file \"{path}\" is already referenced",
             id = track.id
         );
     }
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::track_path_key;
+
+    #[test]
+    fn track_path_key_normalizes() {
+        // NFC vs. NFD
+        assert_eq!(
+            track_path_key("../Music/Beyonc\u{e9}/x.mp3"),
+            track_path_key("../Music/Beyonce\u{301}/x.mp3")
+        );
+        // Path normalization
+        assert_eq!(
+            track_path_key("../Music/./Artist/../Artist/x.mp3"),
+            track_path_key("../Music/Artist/x.mp3")
+        );
+        // Letter case
+        assert_eq!(
+            track_path_key("../Music/Artist/X.MP3"),
+            track_path_key("../music/artist/x.mp3")
+        );
+        assert_ne!(
+            track_path_key("../Music/Artist/x.mp3"),
+            track_path_key("../Music/Artist/y.mp3")
+        );
+    }
 }
