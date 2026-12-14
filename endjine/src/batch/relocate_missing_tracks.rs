@@ -27,6 +27,7 @@ use unicode_normalization::UnicodeNormalization as _;
 use crate::{
     TEMP_FILE_SUFFIX, TrackFileResolver, TrackId,
     audio_file_comment::MAX_JUNK_BYTES,
+    backup_database,
     batch::{MissingTrack, find_missing_track_ids, find_track_file_issues::try_load_missing_track},
     track_matching::{MatchOutcome, MatchThresholds, MetadataIndex, TrackMetadata, track_metadata},
 };
@@ -116,13 +117,17 @@ pub struct RelocateMissingTracksSummary {
 /// synchronizing playlists. Only unambiguous matches are relocated, and
 /// only if the file is neither matched by another missing track nor a
 /// candidate of an ambiguous match. The path, file name, file type, and file
-/// size of relocated tracks are updated in a single transaction.
+/// size of relocated tracks are updated in a single, exclusive transaction.
+/// Engine DJ must be closed.
 ///
-/// The database is not modified in a dry run.
+/// The database is backed up before into the given file, if any, but only
+/// if tracks are relocated. The database is neither modified nor backed up
+/// in a dry run.
 pub async fn relocate_missing_tracks(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
     base_dir: &Path,
+    backup_file_path: Option<&Path>,
     dry_run: bool,
 ) -> anyhow::Result<RelocateMissingTracksSummary> {
     let missing = find_missing_tracks(pool, resolver).await?;
@@ -164,7 +169,17 @@ pub async fn relocate_missing_tracks(
         unreadable_file_count: unreadable_count,
         unreadable_dir_count,
     };
-    if !dry_run {
+    let relocate_any = summary
+        .tracks
+        .iter()
+        .any(|track| matches!(track.outcome, RelocationOutcome::Relocated { .. }));
+    if relocate_any && !dry_run {
+        if let Some(backup_file_path) = backup_file_path {
+            // A backup cannot be created within a transaction.
+            backup_database(pool, backup_file_path)
+                .await
+                .context("back up database")?;
+        }
         update_track_paths(pool, &summary.tracks).await?;
     }
     Ok(summary)
@@ -473,7 +488,10 @@ fn read_file(file_path: &Path) -> anyhow::Result<(u64, TrackMetadata)> {
 
 /// Updates the file of all relocated tracks in a single transaction.
 async fn update_track_paths(pool: &SqlitePool, tracks: &[RelocatedTrack]) -> anyhow::Result<()> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool
+        .begin_with("BEGIN EXCLUSIVE")
+        .await
+        .context("lock the database for writing, make sure that Engine DJ is closed")?;
     for RelocatedTrack { track, outcome } in tracks {
         let RelocationOutcome::Relocated { file, .. } = outcome else {
             continue;

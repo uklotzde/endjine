@@ -123,6 +123,10 @@ struct RelocateMissingTracksArgs {
     #[arg(long)]
     base_dir: PathBuf,
 
+    /// Don't create a backup of the database before relocating tracks.
+    #[arg(long, conflicts_with = "dry_run")]
+    no_backup: bool,
+
     #[command(flatten)]
     music_dir: MusicDirArgs,
 }
@@ -328,11 +332,22 @@ async fn main() -> anyhow::Result<()> {
         Command::RelocateMissingTracks(RelocateMissingTracksArgs {
             dry_run,
             base_dir,
+            no_backup,
             music_dir,
         }) => {
             let resolver = music_dir.track_file_resolver(library_path)?;
             let base_dir = path::absolute(&base_dir).context("base directory")?;
-            relocate_missing_tracks(&pool, &resolver, &base_dir, dry_run).await?;
+            let backup_file_path = (!dry_run && !no_backup)
+                .then(|| new_backup_file_path(&db_file_path.to_path()))
+                .transpose()?;
+            relocate_missing_tracks(
+                &pool,
+                &resolver,
+                &base_dir,
+                backup_file_path.as_deref(),
+                dry_run,
+            )
+            .await?;
         }
         Command::DeleteMissingTracks(DeleteMissingTracksArgs {
             dry_run,
@@ -518,12 +533,14 @@ async fn relocate_missing_tracks(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
     base_dir: &Path,
+    backup_file_path: Option<&Path>,
     dry_run: bool,
 ) -> anyhow::Result<()> {
     log::info!("Track: Relocating missing files...");
-    let summary = batch::relocate_missing_tracks(pool, resolver, base_dir, dry_run)
-        .await
-        .context("relocate missing tracks")?;
+    let summary =
+        batch::relocate_missing_tracks(pool, resolver, base_dir, backup_file_path, dry_run)
+            .await
+            .context("relocate missing tracks")?;
     let mut relocated = 0;
     let mut conflicting = 0;
     let mut ambiguous = 0;
