@@ -51,6 +51,7 @@ pub fn find_track_file_issues<'a>(
     .filter_map({
         // Many tracks share the same parent directory.
         let mut canonical_parent_paths = HashMap::new();
+        let mut canonical_root_dir_cell = None;
         move |next_result| {
             let (db_id, db_path) = match next_result {
                 Ok(ok) => ok,
@@ -73,7 +74,13 @@ pub fn find_track_file_issues<'a>(
             };
             let file_issue = block_in_place(||
                 // Blocking file I/O operations.
-                match check_file_exists(&mut canonical_parent_paths, &mut file_path) {
+                match check_file_exists(
+                    &mut canonical_parent_paths,
+                    canonical_root_dir_cell
+                        .get_or_insert_with(|| canonical_root_dir(resolver))
+                        .as_deref(),
+                    &mut file_path,
+                ) {
                     Ok(true) => None,
                     Ok(false) => Some(TrackFileIssue::FileMissing),
                     Err(err) => Some(TrackFileIssue::FileError(err)),
@@ -95,7 +102,9 @@ pub fn find_track_file_issues<'a>(
 /// Finds all tracks whose file is missing.
 ///
 /// Tracks whose path cannot be resolved or whose file is inaccessible
-/// are not considered missing.
+/// are not considered missing. Files in a missing directory are only
+/// considered missing if the nearest existing ancestor directory is
+/// located inside of the [root directory](TrackFileResolver::root_dir).
 pub(crate) async fn find_missing_track_ids<'a>(
     executor: impl SqliteExecutor<'a> + 'a,
     resolver: &'a TrackFileResolver,
@@ -154,21 +163,67 @@ pub(crate) fn is_track_file_missing(resolver: &TrackFileResolver, db_path: &str)
     let Ok(mut file_path) = resolver.resolve(db_path) else {
         return false;
     };
+    let canonical_root_dir = canonical_root_dir(resolver);
     matches!(
-        check_file_exists(&mut HashMap::new(), &mut file_path),
+        check_file_exists(
+            &mut HashMap::new(),
+            canonical_root_dir.as_deref(),
+            &mut file_path
+        ),
         Ok(false)
     )
 }
 
 fn check_file_exists(
     canonical_parent_paths: &mut HashMap<PathBuf, PathBuf>,
+    canonical_root_dir: Option<&Path>,
     file_path: &mut PathBuf,
 ) -> io::Result<bool> {
     if let (Some(parent_path), Some(file_name)) = (file_path.parent(), file_path.file_name()) {
-        let canonical_parent_path = canonicalize_cached(canonical_parent_paths, parent_path)?;
+        let canonical_parent_path = match canonicalize_cached(canonical_parent_paths, parent_path) {
+            Ok(canonical_parent_path) => canonical_parent_path,
+            Err(err) => {
+                if err.kind() == io::ErrorKind::NotFound
+                    && canonical_root_dir
+                        .is_some_and(|root_dir| has_existing_ancestor_in(parent_path, root_dir))
+                {
+                    // The parent directory has been renamed or deleted.
+                    return Ok(false);
+                }
+                return Err(err);
+            }
+        };
         *file_path = canonical_parent_path.join(file_name);
     }
     file_path.try_exists()
+}
+
+/// Checks if the nearest existing ancestor of a missing directory
+/// is located inside of the (canonical) root directory.
+///
+/// Prevents that files on an unmounted volume are considered missing.
+fn has_existing_ancestor_in(missing_dir: &Path, canonical_root_dir: &Path) -> bool {
+    missing_dir
+        .ancestors()
+        .skip(1)
+        .find_map(|ancestor| ancestor.canonicalize().ok())
+        .is_some_and(|ancestor| ancestor.is_dir() && ancestor.starts_with(canonical_root_dir))
+}
+
+/// Canonicalizes the root directory of track files.
+///
+/// Returns `None` if it is inaccessible.
+fn canonical_root_dir(resolver: &TrackFileResolver) -> Option<PathBuf> {
+    let root_dir = resolver.root_dir();
+    root_dir
+        .canonicalize()
+        .inspect_err(|err| {
+            log::warn!(
+                "Root directory \"{}\" is inaccessible: {err}",
+                root_dir.display()
+            );
+        })
+        .ok()
 }
 
 /// Only successful results are cached.
@@ -181,4 +236,50 @@ fn canonicalize_cached<'a>(
         canonical_paths.insert(path.to_path_buf(), canonical_path);
     }
     Ok(&canonical_paths[path])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, fs, path::PathBuf};
+
+    use super::check_file_exists;
+
+    #[test]
+    fn file_in_missing_directory() {
+        let root_dir =
+            std::env::temp_dir().join(format!("endjine-test-missing-dir-{}", std::process::id()));
+        fs::create_dir_all(root_dir.join("Album")).unwrap();
+        fs::write(root_dir.join("Album/track.mp3"), b"").unwrap();
+        let canonical_root_dir = root_dir.canonicalize().unwrap();
+
+        let check = |file_path: PathBuf, root_dir: Option<&std::path::Path>| {
+            check_file_exists(&mut HashMap::new(), root_dir, &mut file_path.clone())
+        };
+
+        // Existing file.
+        assert!(check(root_dir.join("Album/track.mp3"), Some(&canonical_root_dir)).unwrap());
+        // Missing file in existing directory.
+        assert!(!check(root_dir.join("Album/other.mp3"), Some(&canonical_root_dir)).unwrap());
+        // Missing (nested) directory inside of the root directory.
+        assert!(
+            !check(
+                root_dir.join("Renamed/track.mp3"),
+                Some(&canonical_root_dir)
+            )
+            .unwrap()
+        );
+        assert!(
+            !check(
+                root_dir.join("Renamed/CD1/track.mp3"),
+                Some(&canonical_root_dir)
+            )
+            .unwrap()
+        );
+        // Missing directory outside of the root directory, e.g. an unmounted volume.
+        assert!(check(root_dir.join("Renamed/track.mp3"), None).is_err());
+        let other_root_dir = canonical_root_dir.join("Album");
+        assert!(check(root_dir.join("Renamed/track.mp3"), Some(&other_root_dir)).is_err());
+
+        fs::remove_dir_all(&root_dir).unwrap();
+    }
 }

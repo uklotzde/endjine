@@ -261,6 +261,20 @@ impl TrackFileResolver {
         &self.music_dir_prefix
     }
 
+    /// The root directory of resolved track files.
+    ///
+    /// The overridden music directory or otherwise the parent directory
+    /// of the library directory.
+    #[must_use]
+    pub fn root_dir(&self) -> PathBuf {
+        if let Some(music_dir) = &self.music_dir {
+            return music_dir.clone();
+        }
+        self.library_path
+            .resolve_track_path(RELATIVE_TRACK_PATH_PREFIX)
+            .to_path()
+    }
+
     /// Resolves the file path of a track path from the database.
     pub fn resolve(&self, track_path: &str) -> anyhow::Result<PathBuf> {
         let Some(music_dir) = &self.music_dir else {
