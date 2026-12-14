@@ -40,7 +40,8 @@ unicode-normalization = { workspace = true, optional = true }
 
 [features]
 default = ["batch"]
-batch = ["dep:tokio"]
+# Batch operations, including relocating missing track files.
+batch = ["file-tags", "dep:strsim", "dep:tokio", "dep:unicode-normalization"]
 # Read and write the comment field of audio files.
 file-tags = ["dep:lofty"]
 # Synchronize playlists with external playlists, independent of the source.

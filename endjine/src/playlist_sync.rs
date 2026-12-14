@@ -5,7 +5,7 @@
 //!
 //! Independent of the external source:
 //!
-//! - Normalization and fuzzy matching of tracks by their metadata.
+//! - Fuzzy matching of tracks by their metadata, see [`MatchThresholds`].
 //! - Pairing of the tracks of both playlists, using the local library
 //!   and searching the remote service.
 //! - Persistent [mappings](MappingStore) between local and remote tracks.
@@ -34,14 +34,11 @@ pub(crate) use self::local::{
     LocalPlaylistItem, LocalTrack, load_local_playlist, load_local_playlist_keys, load_local_tracks,
 };
 
-mod matching;
-pub use self::matching::MatchThresholds;
-pub(crate) use self::matching::{MatchOutcome, TrackMetadata, select_best_match};
+pub use crate::track_matching::MatchThresholds;
+pub(crate) use crate::track_matching::{MatchOutcome, TrackMetadata, select_best_match};
 
 mod merge;
 pub use self::merge::{MergeConflict, Side};
-
-mod normalize;
 
 mod pairing;
 pub(crate) use self::pairing::{
@@ -66,6 +63,3 @@ pub use self::sync::SyncParams;
 pub(crate) use self::sync::{RemoteItem, RemotePlaylist, RemotePlaylistInfo, sync_playlist};
 #[cfg(test)]
 pub(crate) use self::sync::{plan_remote_edits, remote_entries};
-
-#[cfg(test)]
-mod test_rng;

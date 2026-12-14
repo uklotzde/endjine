@@ -294,7 +294,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::playlist_sync::test_rng::TestRng;
+    use crate::test_rng::TestRng;
 
     fn merge_str(base: &str, local: &str, remote: &str, preferred: Side) -> String {
         let chars = |s: &str| s.chars().collect::<Vec<_>>();

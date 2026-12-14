@@ -229,7 +229,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::playlist_sync::test_rng::TestRng;
+    use crate::test_rng::TestRng;
 
     fn check(current: &[usize], target: &[usize], max_batch_size: usize) -> Vec<ListEdit<usize>> {
         let edits = plan_list_edits(current, target, max_batch_size);

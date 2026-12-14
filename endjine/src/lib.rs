@@ -75,7 +75,7 @@ pub use self::playlist::{
     allow(
         dead_code,
         unused_imports,
-        reason = "only used for synchronizing with Spotify"
+        reason = "only partially used without synchronizing with Spotify"
     )
 )]
 pub mod playlist_sync;
@@ -96,11 +96,25 @@ mod temp_file;
 #[cfg(feature = "file-tags")]
 pub use self::temp_file::TEMP_FILE_SUFFIX;
 
+#[cfg(all(test, any(feature = "batch", feature = "playlist-sync")))]
+mod test_rng;
+
 mod track;
 pub use self::track::{
     OriginTrackRef, RELATIVE_MUSIC_DIR_PATH, Track, TrackFileResolver, TrackId, TrackRef,
     import_track_file_path,
 };
+
+#[cfg(any(feature = "batch", feature = "playlist-sync"))]
+#[cfg_attr(
+    not(all(feature = "batch", feature = "playlist-sync")),
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "partially used by relocating tracks or synchronizing playlists"
+    )
+)]
+mod track_matching;
 
 mod unix_timestamp;
 pub use self::unix_timestamp::UnixTimestamp;

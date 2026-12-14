@@ -282,6 +282,41 @@ impl TrackFileResolver {
             })?;
         Ok(path_in_music_dir.to_path(music_dir))
     }
+
+    /// Determines the track path in the database of a file path.
+    ///
+    /// Inverse of [`TrackFileResolver::resolve()`]. The file path must be
+    /// absolute. Files outside of the overridden music directory fail,
+    /// otherwise files outside of the parent directory of the library.
+    pub fn track_path(&self, file_path: &Path) -> anyhow::Result<RelativePathBuf> {
+        ensure!(
+            file_path.is_absolute(),
+            "file path \"{}\" is not absolute",
+            file_path.display()
+        );
+        let Some(music_dir) = &self.music_dir else {
+            return import_track_file_path(&self.library_path, FilePath::import_path(file_path))
+                .map(Cow::into_owned);
+        };
+        let path_in_music_dir = file_path
+            .strip_prefix(music_dir)
+            .ok()
+            .and_then(|path| RelativePath::from_path(path).ok())
+            .map(RelativePath::normalize)
+            .filter(|path| {
+                path.components()
+                    .next()
+                    .is_some_and(|first| first != relative_path::Component::ParentDir)
+            })
+            .with_context(|| {
+                format!(
+                    "file path \"{}\" is outside of the music directory \"{}\"",
+                    file_path.display(),
+                    music_dir.display()
+                )
+            })?;
+        Ok(self.music_dir_prefix.join_normalized(path_in_music_dir))
+    }
 }
 
 pub fn import_track_file_path<'p>(
@@ -389,6 +424,49 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn track_path_of_file_path() {
+        #[cfg(target_os = "windows")]
+        let root_path = Path::new("C:\\");
+        #[cfg(not(target_os = "windows"))]
+        let root_path = Path::new("/");
+
+        let resolver = TrackFileResolver::new(library_path(root_path));
+        let file_path = root_path.join("DJ").join("Music").join("a").join("b.mp3");
+        assert_eq!(resolver.track_path(&file_path).unwrap(), "../Music/a/b.mp3");
+        assert_eq!(
+            resolver
+                .resolve(resolver.track_path(&file_path).unwrap().as_str())
+                .unwrap(),
+            file_path
+        );
+        assert!(resolver.track_path(&root_path.join("b.mp3")).is_err());
+        assert!(resolver.track_path(Path::new("b.mp3")).is_err());
+
+        let music_dir = root_path.join("Other");
+        let resolver = TrackFileResolver::new(library_path(root_path))
+            .with_music_dir(music_dir.clone())
+            .with_music_dir_prefix("../Music/Tracks")
+            .unwrap();
+        let file_path = music_dir.join("a").join("b.mp3");
+        assert_eq!(
+            resolver.track_path(&file_path).unwrap(),
+            "../Music/Tracks/a/b.mp3"
+        );
+        assert_eq!(
+            resolver
+                .resolve(resolver.track_path(&file_path).unwrap().as_str())
+                .unwrap(),
+            file_path
+        );
+        assert!(resolver.track_path(&music_dir).is_err());
+        assert!(
+            resolver
+                .track_path(&root_path.join("DJ").join("Music").join("b.mp3"))
+                .is_err()
+        );
     }
 
     #[test]

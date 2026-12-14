@@ -15,7 +15,9 @@ use crate::{
     import_track_file_path,
 };
 
-use super::{matching::TrackMetadata, normalize::normalize_text, report::ReportTrack};
+use crate::track_matching::{TrackMetadata, full_title, track_metadata};
+
+use super::report::ReportTrack;
 
 /// A track of the local library.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,29 +83,20 @@ impl LocalTrack {
     /// because remote services usually include it in the title.
     #[must_use]
     pub(crate) fn metadata(&self, isrc: Option<&str>) -> TrackMetadata {
-        TrackMetadata::new(
-            &self.full_title(),
+        track_metadata(
+            self.title.as_deref(),
             self.artist.as_deref(),
             self.album.as_deref(),
+            self.remixer.as_deref(),
             self.duration_secs(),
-            isrc,
         )
+        .with_isrc(isrc)
     }
 
     /// The title including the remixer, if not already mentioned.
     #[must_use]
     pub(crate) fn full_title(&self) -> String {
-        let title = self.title.as_deref().unwrap_or_default();
-        match self
-            .remixer
-            .as_deref()
-            .filter(|remixer| !remixer.is_empty())
-        {
-            Some(remixer) if !normalize_text(title).contains(&normalize_text(remixer)) => {
-                format!("{title} ({remixer} Remix)")
-            }
-            _ => title.to_owned(),
-        }
+        full_title(self.title.as_deref(), self.remixer.as_deref())
     }
 
     /// Summary for reports.

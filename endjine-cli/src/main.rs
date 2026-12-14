@@ -42,6 +42,12 @@ enum Command {
     Analyze,
     /// Find missing or inaccessible track files (read-only).
     FindMissingTracks(MusicDirArgs),
+    /// Relocate missing track files.
+    ///
+    /// Missing tracks are matched by their metadata against audio files
+    /// that are not referenced by the database yet. Only unambiguous matches
+    /// are relocated, and only if no other missing track matches the same file.
+    RelocateMissingTracks(RelocateMissingTracksArgs),
     /// Import playlist from M3U file.
     ImportPlaylist(ImportPlaylistArgs),
     /// Delete all empty playlists.
@@ -91,6 +97,24 @@ struct SyncCuesAndLoopsArgs {
     /// Report what would be changed without modifying anything.
     #[arg(long)]
     dry_run: bool,
+
+    #[command(flatten)]
+    music_dir: MusicDirArgs,
+}
+
+#[derive(Debug, Parser)]
+struct RelocateMissingTracksArgs {
+    /// Report what would be relocated without modifying anything.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Base directory of the relocated files.
+    ///
+    /// Required. Missing tracks are only relocated to audio files in this
+    /// directory and its subdirectories. Must be inside the music directory
+    /// if --music-dir is given.
+    #[arg(long)]
+    base_dir: PathBuf,
 
     #[command(flatten)]
     music_dir: MusicDirArgs,
@@ -280,6 +304,15 @@ async fn main() -> anyhow::Result<()> {
             let resolver = music_dir.track_file_resolver(library_path)?;
             find_track_file_issues(&pool, &resolver).await;
         }
+        Command::RelocateMissingTracks(RelocateMissingTracksArgs {
+            dry_run,
+            base_dir,
+            music_dir,
+        }) => {
+            let resolver = music_dir.track_file_resolver(library_path)?;
+            let base_dir = path::absolute(&base_dir).context("base directory")?;
+            relocate_missing_tracks(&pool, &resolver, &base_dir, dry_run).await?;
+        }
         Command::DeleteEmptyPlaylists => {
             playlist_delete_empty(&pool).await;
         }
@@ -447,6 +480,91 @@ async fn find_track_file_issues(pool: &SqlitePool, resolver: &TrackFileResolver)
             std::future::ready(())
         })
         .await;
+}
+
+async fn relocate_missing_tracks(
+    pool: &SqlitePool,
+    resolver: &TrackFileResolver,
+    base_dir: &Path,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    log::info!("Track: Relocating missing files...");
+    let summary = batch::relocate_missing_tracks(
+        pool,
+        resolver,
+        base_dir,
+        &batch::RELOCATION_MATCH_THRESHOLDS,
+        dry_run,
+    )
+    .await
+    .context("relocate missing tracks")?;
+    let mut counts = [0usize; 5];
+    for batch::RelocatedTrack { track, outcome } in &summary.tracks {
+        let batch::MissingTrack {
+            id,
+            path,
+            artist,
+            title,
+        } = track;
+        let artist = artist.as_deref().unwrap_or_default();
+        let title = title.as_deref().unwrap_or_default();
+        match outcome {
+            batch::RelocationOutcome::Relocated { file, score } => {
+                counts[0] += 1;
+                log::info!(
+                    "Track: Relocating track {id} \"{artist} - {title}\" from \"{path}\" to \"{new_path}\" (score {score:.2})",
+                    new_path = file.track_path
+                );
+            }
+            batch::RelocationOutcome::Conflict {
+                file,
+                score,
+                other_track_ids,
+            } => {
+                counts[1] += 1;
+                log::warn!(
+                    "Track: Not relocating track {id} \"{artist} - {title}\" with path \"{path}\": \"{new_path}\" (score {score:.2}) also matches track(s) {other_track_ids:?}",
+                    new_path = file.track_path
+                );
+            }
+            batch::RelocationOutcome::Ambiguous { candidates } => {
+                counts[2] += 1;
+                log::warn!(
+                    "Track: Not relocating track {id} \"{artist} - {title}\" with path \"{path}\": Ambiguous candidates {candidates}",
+                    candidates = candidates
+                        .iter()
+                        .map(|(file, score)| format!("\"{}\" ({score:.2})", file.track_path))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            batch::RelocationOutcome::Unmatched => {
+                counts[3] += 1;
+                log::info!(
+                    "Track: No file found for track {id} \"{artist} - {title}\" with path \"{path}\""
+                );
+            }
+            batch::RelocationOutcome::Unmatchable => {
+                counts[4] += 1;
+                log::info!(
+                    "Track: Insufficient metadata of track {id} with path \"{path}\" for relocation"
+                );
+            }
+        }
+    }
+    let [relocated, conflicting, ambiguous, unmatched, unmatchable] = counts;
+    let missing = summary.tracks.len();
+    let unreferenced = summary.unreferenced_file_count;
+    let unreadable = summary.unreadable_file_count;
+    let relocated_label = if dry_run {
+        "would be relocated"
+    } else {
+        "relocated"
+    };
+    log::info!(
+        "Track: {missing} missing, {relocated} {relocated_label}, {conflicting} conflicting, {ambiguous} ambiguous, {unmatched} unmatched, {unmatchable} unmatchable; {unreferenced} unreferenced file(s), {unreadable} unreadable"
+    );
+    Ok(())
 }
 
 async fn performance_data_delete_orphaned(pool: &SqlitePool) {

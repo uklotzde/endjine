@@ -193,15 +193,25 @@ fn text_similarity(lhs: &str, rhs: &str) -> f64 {
 }
 
 /// Dice coefficient of the words of two strings.
+///
+/// Repeated words are counted as often as they occur in both strings.
 fn word_overlap(lhs: &str, rhs: &str) -> f64 {
     let lhs_words = lhs.split(' ').collect::<Vec<_>>();
-    let rhs_words = rhs.split(' ').collect::<Vec<_>>();
+    let mut unmatched_rhs_words = rhs.split(' ').collect::<Vec<_>>();
+    let rhs_word_count = unmatched_rhs_words.len();
     let common = lhs_words
         .iter()
-        .filter(|word| rhs_words.contains(word))
+        .filter(|word| {
+            if let Some(index) = unmatched_rhs_words.iter().position(|other| other == *word) {
+                unmatched_rhs_words.swap_remove(index);
+                true
+            } else {
+                false
+            }
+        })
         .count();
     #[expect(clippy::cast_precision_loss, reason = "small numbers")]
-    let overlap = (2 * common) as f64 / (lhs_words.len() + rhs_words.len()) as f64;
+    let overlap = (2 * common) as f64 / (lhs_words.len() + rhs_word_count) as f64;
     overlap
 }
 
@@ -434,10 +444,24 @@ fn compare_duration_diff(lhs: Option<f64>, rhs: Option<f64>) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::playlist_sync::test_rng::TestRng;
+    use crate::test_rng::TestRng;
 
     fn track(title: &str, artist: &str, duration_secs: Option<f64>) -> TrackMetadata {
         TrackMetadata::new(title, [artist], None, duration_secs, None)
+    }
+
+    #[test]
+    fn word_overlap_counts_repeated_words_once_per_occurrence() {
+        // "the" occurs twice on the left, but only once on the right.
+        let overlap = word_overlap("the house of the rising sun", "house of the rising sun");
+        assert!((overlap - 10.0 / 11.0).abs() < 1e-9, "{overlap}");
+        assert!((word_overlap("a a", "a a") - 1.0).abs() < 1e-9);
+        assert!((word_overlap("a a", "a b") - 0.5).abs() < 1e-9);
+        let score = match_score(
+            &track("The House of the Rising Sun", "The Animals", None),
+            &track("House of the Rising Sun", "The Animals", None),
+        );
+        assert!(score.score <= 1.0, "{score:?}");
     }
 
     #[test]
