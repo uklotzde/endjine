@@ -63,7 +63,8 @@ pub enum RelocationOutcome {
     /// The track has been relocated to the file, unless in a dry run.
     Relocated { file: RelocationFile, score: f64 },
 
-    /// The file also matches other missing tracks.
+    /// The file also matches other missing tracks, either unambiguously
+    /// or as one of multiple candidates.
     ///
     /// None of them is relocated.
     Conflict {
@@ -112,8 +113,9 @@ pub struct RelocateMissingTracksSummary {
 /// base directory and its subdirectories that are not referenced by any
 /// track. Files that are already referenced are never used, even if they
 /// match better. The thresholds for matching are stricter than for
-/// synchronizing playlists. Only unambiguous matches are relocated, and only if no other missing
-/// track matches the same file. The path, file name, file type, and file
+/// synchronizing playlists. Only unambiguous matches are relocated, and
+/// only if the file is neither matched by another missing track nor a
+/// candidate of an ambiguous match. The path, file name, file type, and file
 /// size of relocated tracks are updated in a single transaction.
 ///
 /// The database is not modified in a dry run.
@@ -155,14 +157,43 @@ pub async fn relocate_missing_tracks(
             (track, outcome)
         })
         .collect::<Vec<_>>();
-    // Files that are matched by multiple tracks.
+    let tracks = relocation_outcomes(matched, &files);
+    let summary = RelocateMissingTracksSummary {
+        tracks,
+        unreferenced_file_count: files.len(),
+        unreadable_file_count: unreadable_count,
+        unreadable_dir_count,
+    };
+    if !dry_run {
+        update_track_paths(pool, &summary.tracks).await?;
+    }
+    Ok(summary)
+}
+
+/// Determines the relocation outcomes from the match outcomes.
+///
+/// `None` if the metadata of the track is insufficient for matching.
+fn relocation_outcomes(
+    matched: Vec<(MissingTrack, Option<MatchOutcome>)>,
+    files: &[RelocationFile],
+) -> Vec<RelocatedTrack> {
+    // Files that are matched by multiple tracks, including the
+    // candidates of ambiguous matches.
     let mut tracks_by_file = HashMap::<usize, Vec<TrackId>>::new();
     for (track, outcome) in &matched {
-        if let Some(MatchOutcome::Matched { index, .. }) = outcome {
-            tracks_by_file.entry(*index).or_default().push(track.id);
+        match outcome {
+            Some(MatchOutcome::Matched { index, .. }) => {
+                tracks_by_file.entry(*index).or_default().push(track.id);
+            }
+            Some(MatchOutcome::Ambiguous { candidates }) => {
+                for (index, _) in candidates {
+                    tracks_by_file.entry(*index).or_default().push(track.id);
+                }
+            }
+            Some(MatchOutcome::Unmatched) | None => (),
         }
     }
-    let tracks = matched
+    matched
         .into_iter()
         .map(|(track, outcome)| {
             let outcome = match outcome {
@@ -197,17 +228,7 @@ pub async fn relocate_missing_tracks(
             };
             RelocatedTrack { track, outcome }
         })
-        .collect::<Vec<_>>();
-    let summary = RelocateMissingTracksSummary {
-        tracks,
-        unreferenced_file_count: files.len(),
-        unreadable_file_count: unreadable_count,
-        unreadable_dir_count,
-    };
-    if !dry_run {
-        update_track_paths(pool, &summary.tracks).await?;
-    }
-    Ok(summary)
+        .collect()
 }
 
 /// Loads the missing tracks with their metadata for matching.
@@ -493,7 +514,81 @@ async fn update_track_paths(pool: &SqlitePool, tracks: &[RelocatedTrack]) -> any
 
 #[cfg(test)]
 mod tests {
-    use super::track_path_key;
+    use std::path::PathBuf;
+
+    use super::{
+        MissingTrack, RelocationFile, RelocationOutcome, relocation_outcomes, track_path_key,
+    };
+    use crate::{
+        TrackId,
+        track_matching::{MatchOutcome, MatchScore},
+    };
+
+    fn missing_track(id: i64) -> MissingTrack {
+        MissingTrack {
+            id: TrackId::new(id),
+            path: format!("../Music/missing{id}.mp3"),
+            artist: None,
+            title: None,
+        }
+    }
+
+    fn file(name: &str) -> RelocationFile {
+        RelocationFile {
+            file_path: PathBuf::from(format!("/Music/{name}")),
+            track_path: format!("../Music/{name}"),
+            file_bytes: 0,
+        }
+    }
+
+    fn score(score: f64) -> MatchScore {
+        MatchScore {
+            score,
+            isrc_match: false,
+            duration_diff_secs: None,
+        }
+    }
+
+    #[test]
+    fn ambiguous_candidate_conflicts_with_match() {
+        let files = [file("x.mp3"), file("y.mp3"), file("z.mp3")];
+        let matched = vec![
+            (
+                missing_track(1),
+                Some(MatchOutcome::Matched {
+                    index: 0,
+                    score: score(0.97),
+                }),
+            ),
+            (
+                missing_track(2),
+                Some(MatchOutcome::Ambiguous {
+                    candidates: vec![(0, score(0.96)), (1, score(0.95))],
+                }),
+            ),
+            (
+                missing_track(3),
+                Some(MatchOutcome::Matched {
+                    index: 2,
+                    score: score(0.99),
+                }),
+            ),
+        ];
+        let outcomes = relocation_outcomes(matched, &files);
+        assert!(matches!(
+            &outcomes[0].outcome,
+            RelocationOutcome::Conflict { other_track_ids, .. }
+                if *other_track_ids == [TrackId::new(2)]
+        ));
+        assert!(matches!(
+            outcomes[1].outcome,
+            RelocationOutcome::Ambiguous { .. }
+        ));
+        assert!(matches!(
+            outcomes[2].outcome,
+            RelocationOutcome::Relocated { .. }
+        ));
+    }
 
     #[test]
     fn track_path_key_normalizes() {

@@ -9,6 +9,8 @@ mod index;
 pub(crate) use self::index::MetadataIndex;
 
 mod matching;
+#[cfg(test)]
+pub(crate) use self::matching::MatchScore;
 pub use self::matching::MatchThresholds;
 pub(crate) use self::matching::{
     MatchOutcome, TrackMetadata, match_score_at_least, select_best_match,
