@@ -62,7 +62,16 @@ pub struct RelocationFile {
 #[derive(Debug, Clone)]
 pub enum RelocationOutcome {
     /// The track has been relocated to the file, unless in a dry run.
-    Relocated { file: RelocationFile, score: f64 },
+    Relocated {
+        file: RelocationFile,
+        score: f64,
+
+        /// The file content has probably changed and the track has been
+        /// marked for reanalysis and metadata import by Engine DJ.
+        ///
+        /// Determined by comparing the file size with the stored size.
+        reanalyze: bool,
+    },
 
     /// The file also matches other missing tracks, either unambiguously
     /// or as one of multiple candidates.
@@ -120,6 +129,13 @@ pub struct RelocateMissingTracksSummary {
 /// size of relocated tracks are updated in a single, exclusive transaction.
 /// Engine DJ must be closed.
 ///
+/// Relocated tracks whose file size differs from the stored size, or have no
+/// stored size, are marked as not analyzed and their metadata as not imported
+/// to be reanalyzed and reimported by Engine DJ. Tracks with an identical file
+/// size keep their analysis results and metadata, because reanalysis would
+/// discard manual adjustments like a corrected beat grid and reimport would
+/// overwrite metadata edited in Engine DJ.
+///
 /// The database is backed up before into the given file, if any, but only
 /// if tracks are relocated. The database is neither modified nor backed up
 /// in a dry run.
@@ -155,11 +171,11 @@ pub async fn relocate_missing_tracks(
     // `None` if the metadata is insufficient for matching.
     let matched = missing
         .into_iter()
-        .map(|(track, metadata)| {
+        .map(|(track, file_bytes, metadata)| {
             let outcome = metadata
                 .is_matchable()
                 .then(|| index.find(&metadata, &RELOCATION_MATCH_THRESHOLDS));
-            (track, outcome)
+            (track, file_bytes, outcome)
         })
         .collect::<Vec<_>>();
     let tracks = relocation_outcomes(matched, &files);
@@ -189,13 +205,13 @@ pub async fn relocate_missing_tracks(
 ///
 /// `None` if the metadata of the track is insufficient for matching.
 fn relocation_outcomes(
-    matched: Vec<(MissingTrack, Option<MatchOutcome>)>,
+    matched: Vec<(MissingTrack, Option<u64>, Option<MatchOutcome>)>,
     files: &[RelocationFile],
 ) -> Vec<RelocatedTrack> {
     // Files that are matched by multiple tracks, including the
     // candidates of ambiguous matches.
     let mut tracks_by_file = HashMap::<usize, Vec<TrackId>>::new();
-    for (track, outcome) in &matched {
+    for (track, _, outcome) in &matched {
         match outcome {
             Some(MatchOutcome::Matched { index, .. }) => {
                 tracks_by_file.entry(*index).or_default().push(track.id);
@@ -210,7 +226,7 @@ fn relocation_outcomes(
     }
     matched
         .into_iter()
-        .map(|(track, outcome)| {
+        .map(|(track, file_bytes, outcome)| {
             let outcome = match outcome {
                 Some(MatchOutcome::Matched { index, score }) => {
                     let other_track_ids = tracks_by_file[&index]
@@ -220,9 +236,11 @@ fn relocation_outcomes(
                         .collect::<Vec<_>>();
                     let file = files[index].clone();
                     if other_track_ids.is_empty() {
+                        let reanalyze = file_bytes != Some(file.file_bytes);
                         RelocationOutcome::Relocated {
                             file,
                             score: score.score,
+                            reanalyze,
                         }
                     } else {
                         RelocationOutcome::Conflict {
@@ -246,11 +264,11 @@ fn relocation_outcomes(
         .collect()
 }
 
-/// Loads the missing tracks with their metadata for matching.
+/// Loads the missing tracks with their stored file size and their metadata for matching.
 async fn find_missing_tracks(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
-) -> anyhow::Result<Vec<(MissingTrack, TrackMetadata)>> {
+) -> anyhow::Result<Vec<(MissingTrack, Option<u64>, TrackMetadata)>> {
     let missing_ids = find_missing_track_ids(pool, resolver).await?;
     let mut missing = Vec::with_capacity(missing_ids.len());
     for id in missing_ids {
@@ -272,7 +290,7 @@ async fn find_missing_tracks(
             track.remixer.as_deref(),
             track.length.map(|length| length as f64),
         );
-        missing.push((missing_track, metadata));
+        missing.push((missing_track, track.file_bytes, metadata));
     }
     Ok(missing)
 }
@@ -493,7 +511,10 @@ async fn update_track_paths(pool: &SqlitePool, tracks: &[RelocatedTrack]) -> any
         .await
         .context("lock the database for writing, make sure that Engine DJ is closed")?;
     for RelocatedTrack { track, outcome } in tracks {
-        let RelocationOutcome::Relocated { file, .. } = outcome else {
+        let RelocationOutcome::Relocated {
+            file, reanalyze, ..
+        } = outcome
+        else {
             continue;
         };
         let file_name = file
@@ -507,8 +528,10 @@ async fn update_track_paths(pool: &SqlitePool, tracks: &[RelocatedTrack]) -> any
         let file_bytes = i64::try_from(file.file_bytes).context("file size")?;
         // The path must not have been modified concurrently and
         // the file must not be referenced by another track.
+        // Engine DJ analyzes tracks that are marked as not analyzed
+        // and imports the metadata of tracks that are marked as not imported.
         let result = sqlx::query(
-            r#"UPDATE "Track" SET "path"=?1,"filename"=?2,"fileType"=?3,"fileBytes"=?4 WHERE "id"=?5 AND "path"=?6 AND NOT EXISTS (SELECT 1 FROM "Track" WHERE "path"=?1 AND "id"<>?5)"#,
+            r#"UPDATE "Track" SET "path"=?1,"filename"=?2,"fileType"=?3,"fileBytes"=?4,"isAnalyzed"=CASE WHEN ?7 THEN 0 ELSE "isAnalyzed" END,"isMetadataImported"=CASE WHEN ?7 THEN 0 ELSE "isMetadataImported" END WHERE "id"=?5 AND "path"=?6 AND NOT EXISTS (SELECT 1 FROM "Track" WHERE "path"=?1 AND "id"<>?5)"#,
         )
         .bind(&file.track_path)
         .bind(file_name)
@@ -516,6 +539,7 @@ async fn update_track_paths(pool: &SqlitePool, tracks: &[RelocatedTrack]) -> any
         .bind(file_bytes)
         .bind(track.id)
         .bind(&track.path)
+        .bind(reanalyze)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("update path of track {id}", id = track.id))?;
@@ -555,7 +579,7 @@ mod tests {
         RelocationFile {
             file_path: PathBuf::from(format!("/Music/{name}")),
             track_path: format!("../Music/{name}"),
-            file_bytes: 0,
+            file_bytes: 1000,
         }
     }
 
@@ -573,6 +597,7 @@ mod tests {
         let matched = vec![
             (
                 missing_track(1),
+                None,
                 Some(MatchOutcome::Matched {
                     index: 0,
                     score: score(0.97),
@@ -580,12 +605,14 @@ mod tests {
             ),
             (
                 missing_track(2),
+                None,
                 Some(MatchOutcome::Ambiguous {
                     candidates: vec![(0, score(0.96)), (1, score(0.95))],
                 }),
             ),
             (
                 missing_track(3),
+                Some(1000),
                 Some(MatchOutcome::Matched {
                     index: 2,
                     score: score(0.99),
@@ -604,8 +631,36 @@ mod tests {
         ));
         assert!(matches!(
             outcomes[2].outcome,
-            RelocationOutcome::Relocated { .. }
+            RelocationOutcome::Relocated {
+                reanalyze: false,
+                ..
+            }
         ));
+    }
+
+    #[test]
+    fn reanalyze_if_file_size_differs_or_is_unknown() {
+        let files = [file("x.mp3")];
+        let matched = |file_bytes| {
+            vec![(
+                missing_track(1),
+                file_bytes,
+                Some(MatchOutcome::Matched {
+                    index: 0,
+                    score: score(0.99),
+                }),
+            )]
+        };
+        for (file_bytes, expected) in [(Some(1000), false), (Some(999), true), (None, true)] {
+            let outcomes = relocation_outcomes(matched(file_bytes), &files);
+            assert!(
+                matches!(
+                    outcomes[0].outcome,
+                    RelocationOutcome::Relocated { reanalyze, .. } if reanalyze == expected
+                ),
+                "{file_bytes:?}"
+            );
+        }
     }
 
     #[test]

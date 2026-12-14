@@ -47,6 +47,8 @@ enum Command {
     /// Missing tracks are matched by their metadata against audio files
     /// that are not referenced by the database yet. Only unambiguous matches
     /// are relocated, and only if no other missing track matches the same file.
+    /// Relocated tracks whose file size has changed are marked for reanalysis
+    /// and metadata import by Engine DJ.
     RelocateMissingTracks(RelocateMissingTracksArgs),
     /// Delete tracks whose files are missing.
     ///
@@ -542,6 +544,7 @@ async fn relocate_missing_tracks(
             .await
             .context("relocate missing tracks")?;
     let mut relocated = 0;
+    let mut reanalyze_count = 0;
     let mut conflicting = 0;
     let mut ambiguous = 0;
     let mut unmatched = 0;
@@ -550,10 +553,20 @@ async fn relocate_missing_tracks(
         let batch::MissingTrack { id, path, .. } = track;
         let artist_title = artist_title(track);
         match outcome {
-            batch::RelocationOutcome::Relocated { file, score } => {
+            batch::RelocationOutcome::Relocated {
+                file,
+                score,
+                reanalyze,
+            } => {
                 relocated += 1;
+                let reanalyze_label = if *reanalyze {
+                    reanalyze_count += 1;
+                    ", file size changed, reanalyze and reimport metadata"
+                } else {
+                    ""
+                };
                 log::info!(
-                    "Track: Relocating track {id} \"{artist_title}\" from \"{path}\" to \"{new_path}\" (score {score:.2})",
+                    "Track: Relocating track {id} \"{artist_title}\" from \"{path}\" to \"{new_path}\" (score {score:.2}{reanalyze_label})",
                     new_path = file.track_path
                 );
             }
@@ -603,7 +616,7 @@ async fn relocate_missing_tracks(
         "relocated"
     };
     log::info!(
-        "Track: {missing} missing, {relocated} {relocated_label}, {conflicting} conflicting, {ambiguous} ambiguous, {unmatched} unmatched, {unmatchable} unmatchable; {unreferenced} unreferenced file(s), {unreadable} unreadable, {unreadable_dirs} unreadable director(ies) skipped"
+        "Track: {missing} missing, {relocated} {relocated_label} ({reanalyze_count} to be reanalyzed and reimported), {conflicting} conflicting, {ambiguous} ambiguous, {unmatched} unmatched, {unmatchable} unmatchable; {unreferenced} unreferenced file(s), {unreadable} unreadable, {unreadable_dirs} unreadable director(ies) skipped"
     );
     Ok(())
 }
