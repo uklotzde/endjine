@@ -224,13 +224,43 @@ pub(crate) struct RemoteCandidate {
     pub report: ReportTrack,
 }
 
+/// The original tags of a local track for text queries.
+///
+/// Normalized metadata is only suitable for matching, e.g. because
+/// it lacks punctuation and might split artist names like "AC/DC".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SearchTerms {
+    pub title: String,
+    pub artist: Option<String>,
+}
+
+impl SearchTerms {
+    #[must_use]
+    pub(crate) fn new(track: &LocalTrack) -> Self {
+        Self {
+            title: track.full_title().trim().to_owned(),
+            artist: track
+                .artist
+                .as_deref()
+                .map(str::trim)
+                .filter(|artist| !artist.is_empty())
+                .map(ToOwned::to_owned),
+        }
+    }
+}
+
 /// Searches the remote service for local tracks.
 pub(crate) trait RemoteSearch {
+    /// Name of the remote service for messages.
+    const SERVICE: &'static str;
+
     /// The query for tracks with an ISRC.
     fn isrc_query(&self, isrc: &str) -> String;
 
     /// Text queries for a track, from the most to the least specific.
-    fn text_queries(&self, metadata: &TrackMetadata) -> Vec<String>;
+    ///
+    /// `metadata` is the normalized form of `terms`.
+    fn text_queries(&self, terms: &SearchTerms, metadata: &TrackMetadata) -> Vec<String>;
 
     /// Searches for tracks.
     async fn search(&self, query: &str) -> anyhow::Result<Vec<RemoteCandidate>>;
@@ -245,6 +275,7 @@ const MAX_ISRC_SEARCHES: usize = 3;
 /// the results of the first text query with new results are added.
 async fn search_candidates<S: RemoteSearch>(
     search: &S,
+    terms: &SearchTerms,
     metadata: &TrackMetadata,
 ) -> anyhow::Result<Vec<RemoteCandidate>> {
     let mut candidates = Vec::<RemoteCandidate>::new();
@@ -263,7 +294,7 @@ async fn search_candidates<S: RemoteSearch>(
             }
         }
     }
-    for query in search.text_queries(metadata) {
+    for query in search.text_queries(terms, metadata) {
         let mut found = search.search(&query).await?;
         found.retain(|track| candidates.iter().all(|other| other.id != track.id));
         if !found.is_empty() {
@@ -285,9 +316,6 @@ pub(crate) struct PairingParams<'a, S> {
 
     /// Searches the remote service for unpaired local tracks, if enabled.
     pub search: Option<&'a S>,
-
-    /// Name of the remote service for messages.
-    pub remote_name: &'a str,
 }
 
 /// Pairs the entries of both playlists.
@@ -447,6 +475,7 @@ async fn read_open_isrcs(entries: &[LocalEntry], isrcs: &LocalIsrcs<'_>) -> Vec<
 struct SearchedTrack {
     position: usize,
     report: ReportTrack,
+    terms: SearchTerms,
     metadata: TrackMetadata,
 }
 
@@ -463,11 +492,9 @@ async fn search_local_tracks<K, S>(
     S: RemoteSearch,
 {
     let PairingParams {
-        thresholds,
-        search,
-        remote_name,
-        ..
+        thresholds, search, ..
     } = *params;
+    let remote_name = S::SERVICE;
     let open_isrcs = read_open_isrcs(&entries.local, isrcs).await;
     let mut searched = Vec::new();
     for ((position, entry), isrc) in entries.local.iter_mut().enumerate().zip(open_isrcs) {
@@ -495,6 +522,7 @@ async fn search_local_tracks<K, S>(
             searched.push(SearchedTrack {
                 position,
                 report,
+                terms: SearchTerms::new(track),
                 metadata,
             });
             continue;
@@ -509,7 +537,7 @@ async fn search_local_tracks<K, S>(
         count = searched.len()
     );
     let results = stream::iter(&searched)
-        .map(|track| search_candidates(search, &track.metadata))
+        .map(|track| search_candidates(search, &track.terms, &track.metadata))
         .buffered(MAX_CONCURRENT_SEARCHES)
         .collect::<Vec<_>>()
         .await;
@@ -517,6 +545,7 @@ async fn search_local_tracks<K, S>(
         let SearchedTrack {
             position,
             report,
+            terms: _,
             metadata,
         } = track;
         let entry = &mut entries.local[position];
@@ -555,7 +584,7 @@ async fn search_local_tracks<K, S>(
 }
 
 /// Unpairs remote tracks whose mapped local track is missing in the library.
-async fn ensure_local_availability<K, S>(
+async fn ensure_local_availability<K, S: RemoteSearch>(
     params: &PairingParams<'_, S>,
     entries: &mut Entries<K>,
     library: &mut Option<LocalLibrary>,
@@ -585,14 +614,14 @@ async fn ensure_local_availability<K, S>(
 }
 
 /// Loads the local library once.
-async fn load_library<'a, S>(
+async fn load_library<'a, S: RemoteSearch>(
     params: &PairingParams<'_, S>,
     library: &'a mut Option<LocalLibrary>,
 ) -> anyhow::Result<&'a LocalLibrary> {
     if library.is_none() {
         log::info!(
             "Loading local library for matching {remote_name} tracks...",
-            remote_name = params.remote_name
+            remote_name = S::SERVICE
         );
         let tracks = load_local_tracks(params.pool)
             .await

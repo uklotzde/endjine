@@ -69,7 +69,8 @@ Limitations:
   keeping the first occurrence, and listed in the report.
 - Tracks are matched by their title and artists, and by their ISRC if the tags of the local audio
   file contain one (also multiple or iTunes-style ISRCs). The duration is only used for choosing
-  among equally similar tracks.
+  among equally similar tracks, and a match without a shared ISRC whose duration differs by 45 s
+  or more is not accepted automatically but reported as ambiguous.
 
 ## Naming
 

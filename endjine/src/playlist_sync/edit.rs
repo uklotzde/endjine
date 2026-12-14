@@ -98,8 +98,8 @@ pub(crate) fn move_range<T>(list: &mut Vec<T>, from: usize, length: usize, inser
 ///
 /// The target must contain unique items. Duplicates in the current list
 /// are removed and re-inserted once, because only all occurrences of an item
-/// could be removed. Each insert operation contains at most `max_batch_size`
-/// items.
+/// could be removed. Each remove and insert operation contains at most
+/// `max_batch_size` items.
 ///
 /// The operations are ordered: removals first, then moves, then inserts.
 #[must_use]
@@ -134,9 +134,13 @@ where
         .filter(|item| !removed_set.contains(item))
         .cloned()
         .collect::<Vec<_>>();
-    if !removed.is_empty() {
-        edits.push(ListEdit::Remove { items: removed });
-    }
+    edits.extend(
+        removed
+            .chunks(max_batch_size)
+            .map(|items| ListEdit::Remove {
+                items: items.to_vec(),
+            }),
+    );
 
     // Moves of the remaining items into the target order.
     let target_index = target
@@ -231,7 +235,7 @@ mod tests {
         let edits = plan_list_edits(current, target, max_batch_size);
         let mut list = current.to_vec();
         for edit in &edits {
-            if let ListEdit::Insert { items, .. } = edit {
+            if let ListEdit::Remove { items } | ListEdit::Insert { items, .. } = edit {
                 assert!(items.len() <= max_batch_size);
             }
             apply_list_edit(&mut list, edit);

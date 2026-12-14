@@ -203,6 +203,9 @@ struct MapArgs {
     local: Option<String>,
 
     /// The Spotify track: URL, URI, or id.
+    ///
+    /// For relinked tracks use the original track as listed in the
+    /// sync report, not the track that is playable in your market.
     #[arg(long)]
     spotify: Option<String>,
 
@@ -366,6 +369,10 @@ async fn sync(
 }
 
 /// A new timestamped file next to the database file.
+///
+/// The timestamp only has a resolution of seconds. A numeric suffix is
+/// appended if a backup file with that timestamp already exists, because
+/// the backup would fail otherwise.
 fn backup_file_path(db_file_path: &Path) -> anyhow::Result<PathBuf> {
     let mut backup_file_name = db_file_path
         .file_name()
@@ -375,7 +382,15 @@ fn backup_file_path(db_file_path: &Path) -> anyhow::Result<PathBuf> {
         ".backup-{timestamp}",
         timestamp = UnixTimestamp::now().seconds_since_epoch_origin
     ));
-    Ok(db_file_path.with_file_name(backup_file_name))
+    let mut backup_file_path = db_file_path.with_file_name(&backup_file_name);
+    let mut suffix = 0_u32;
+    while backup_file_path.try_exists().context("check backup file")? {
+        suffix += 1;
+        let mut unique_file_name = backup_file_name.clone();
+        unique_file_name.push(format!("-{suffix}"));
+        backup_file_path = db_file_path.with_file_name(unique_file_name);
+    }
+    Ok(backup_file_path)
 }
 
 fn log_unpaired(side: &str, unpaired: &[UnpairedTrack]) {

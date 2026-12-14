@@ -5,13 +5,13 @@
 
 use std::fmt;
 
-use anyhow::{bail, ensure};
+use anyhow::ensure;
 use sqlx::SqlitePool;
 
 use crate::playlist_sync::{
     ListEdit, MappingStore, RemoteCandidate, RemoteItem, RemotePlaylist, RemotePlaylistInfo,
-    RemoteSearch, RemoteTrack, ReportTrack, SideKey, SyncParams, SyncReport, SyncState,
-    TrackMetadata, sync_playlist,
+    RemoteSearch, RemoteTrack, ReportTrack, SearchTerms, SideKey, SyncParams, SyncReport,
+    SyncState, TrackMetadata, sync_playlist,
 };
 
 use super::{
@@ -78,13 +78,8 @@ impl fmt::Display for RemoteKey {
 
 /// Synchronizes a local playlist with a Spotify playlist.
 ///
-/// See [`SyncParams`] for the parameters. `state` is the state of the
-/// previous synchronization, if any. The new state is saved after the
-/// changes have been applied, before anything else could fail. Otherwise
-/// the next synchronization would merge against an outdated base.
-///
-/// New automatic matches are added to `mappings`, which are saved
-/// in any case, i.e. also after a dry run or a failure.
+/// See [`SyncParams`] for the parameters and [`sync_playlist`] for the
+/// handling of `state` and `mappings`.
 pub async fn sync_spotify_playlist(
     pool: &SqlitePool,
     client: &SpotifyClient,
@@ -109,8 +104,6 @@ struct SpotifyPlaylist<'a> {
 impl RemotePlaylist for SpotifyPlaylist<'_> {
     type Key = RemoteKey;
 
-    const SERVICE: &'static str = "Spotify";
-
     const MAX_ITEMS_PER_EDIT: usize = MAX_ITEMS_PER_REQUEST;
 
     fn id(&self) -> &str {
@@ -130,31 +123,13 @@ impl RemotePlaylist for SpotifyPlaylist<'_> {
         Ok(remote_items(items))
     }
 
-    /// Items are removed and inserted by their URI. Unavailable items
-    /// and local files must never be removed or inserted.
-    fn edit_item(key: RemoteKey) -> anyhow::Result<String> {
-        match key {
-            RemoteKey::Uri(uri) => Ok(uri),
-            RemoteKey::Unavailable { position } => {
-                bail!("unexpected modification of unavailable Spotify playlist item #{position}")
-            }
-            RemoteKey::LocalFile { uri, position } => {
-                bail!(
-                    "unexpected modification of local file \"{uri}\" in Spotify playlist item #{position}"
-                )
-            }
-        }
-    }
-
     async fn apply_edit(&self, edit: ListEdit<String>, version: &str) -> anyhow::Result<String> {
         let Self { client, id } = *self;
         let mut snapshot_id = version.to_owned();
         match edit {
             ListEdit::Remove { items } => {
-                for chunk in items.chunks(MAX_ITEMS_PER_REQUEST) {
-                    log::debug!("Removing {} item(s)", chunk.len());
-                    snapshot_id = client.remove_items(id, chunk, &snapshot_id).await?;
-                }
+                log::debug!("Removing {} item(s)", items.len());
+                snapshot_id = client.remove_items(id, &items, &snapshot_id).await?;
             }
             ListEdit::Move {
                 from,
@@ -194,22 +169,31 @@ impl RemotePlaylist for SpotifyPlaylist<'_> {
 }
 
 impl RemoteSearch for SpotifyPlaylist<'_> {
+    const SERVICE: &'static str = "Spotify";
+
     fn isrc_query(&self, isrc: &str) -> String {
         format!("isrc:{isrc}")
     }
 
-    fn text_queries(&self, metadata: &TrackMetadata) -> Vec<String> {
-        search_queries(metadata)
+    fn text_queries(&self, terms: &SearchTerms, metadata: &TrackMetadata) -> Vec<String> {
+        search_queries(terms, metadata)
     }
 
     async fn search(&self, query: &str) -> anyhow::Result<Vec<RemoteCandidate>> {
         let tracks = self.client.search_tracks(query).await?;
         let candidates = tracks
             .into_iter()
-            .map(|track| RemoteCandidate {
-                metadata: spotify_metadata(&track),
-                report: spotify_report_track(&track, None),
-                id: track.uri,
+            .map(|mut track| {
+                // Identify a relinked track by the original track like
+                // in the playlist, see `remote_key()`.
+                if let Some(linked_from) = track.linked_from.take() {
+                    track.uri = linked_from.uri;
+                }
+                RemoteCandidate {
+                    metadata: spotify_metadata(&track),
+                    report: spotify_report_track(&track, None),
+                    id: track.uri,
+                }
             })
             .collect();
         Ok(candidates)
@@ -246,46 +230,38 @@ fn remote_items(items: Vec<PlaylistItem>) -> Vec<RemoteItem<RemoteKey>> {
         .enumerate()
         .map(|(position, item)| {
             let key = remote_key(position, &item);
-            let (track, report, unsupported) = match (item.into_playable(), &key) {
+            let (track, report) = match (item.into_playable(), &key) {
                 (Some(PlayableItem::Track(mut track)), RemoteKey::Uri(uri)) => {
                     // Match a relinked track by the relinked metadata.
                     let metadata = spotify_metadata(&track);
                     track.uri.clone_from(uri);
                     let report = spotify_report_track(&track, Some(position));
                     let id = track.uri;
-                    (Some(RemoteTrack { id, metadata }), report, None)
+                    (Ok(RemoteTrack { id, metadata }), report)
                 }
                 (Some(PlayableItem::Track(track)), _) => (
-                    None,
+                    Err("local file"),
                     spotify_report_track(&track, Some(position)),
-                    Some("local file"),
                 ),
                 (Some(PlayableItem::Episode(episode)), _) => (
-                    None,
+                    Err("podcast episode"),
                     ReportTrack {
                         key: episode.uri,
                         title: Some(episode.name),
                         position: Some(position),
                         ..Default::default()
                     },
-                    Some("podcast episode"),
                 ),
                 (Some(PlayableItem::Unknown) | None, _) => (
-                    None,
+                    Err("unavailable"),
                     ReportTrack {
                         key: key.to_string(),
                         position: Some(position),
                         ..Default::default()
                     },
-                    Some("unavailable"),
                 ),
             };
-            RemoteItem {
-                key,
-                track,
-                report,
-                unsupported,
-            }
+            RemoteItem { key, track, report }
         })
         .collect()
 }
@@ -313,25 +289,44 @@ fn spotify_report_track(track: &Track, position: Option<usize>) -> ReportTrack {
 }
 
 /// Search queries from the most to the least specific.
-fn search_queries(metadata: &TrackMetadata) -> Vec<String> {
-    let clean = |text: &str| text.replace('"', "");
-    let title = clean(&metadata.title);
-    if title.trim().is_empty() {
+///
+/// The queries use the original tags, which match the metadata on
+/// Spotify more closely. A query with the normalized title is the
+/// last resort, e.g. if decorations of the title don't match.
+fn search_queries(terms: &SearchTerms, metadata: &TrackMetadata) -> Vec<String> {
+    let clean = |text: &str| text.replace('"', "").trim().to_owned();
+    let title = clean(&terms.title);
+    if title.is_empty() {
         // E.g. a track that is only matchable by its ISRC.
         return Vec::new();
     }
-    let Some(artist) = metadata
-        .artists
-        .first()
-        .map(|artist| clean(artist))
-        .filter(|artist| !artist.trim().is_empty())
-    else {
-        return vec![title];
-    };
-    vec![
-        format!("track:\"{title}\" artist:\"{artist}\""),
-        format!("{title} {artist}"),
-    ]
+    let artist = terms
+        .artist
+        .as_deref()
+        .map(clean)
+        .filter(|artist| !artist.is_empty());
+    let normalized_title = clean(&metadata.title);
+    let mut queries = Vec::with_capacity(3);
+    if let Some(artist) = &artist {
+        queries.push(format!("track:\"{title}\" artist:\"{artist}\""));
+    }
+    for title in [title, normalized_title] {
+        if title.is_empty() {
+            continue;
+        }
+        let query = match &artist {
+            Some(artist) => format!("{title} {artist}"),
+            None => title,
+        };
+        // Case is irrelevant for searching.
+        if queries
+            .iter()
+            .all(|other| !other.eq_ignore_ascii_case(&query))
+        {
+            queries.push(query);
+        }
+    }
+    queries
 }
 
 #[cfg(test)]
@@ -469,21 +464,49 @@ mod tests {
         assert_eq!(plan.merged, base);
         assert_eq!(plan.local_target, local_items);
         assert_eq!(plan.remote_target, remote_items);
-        let remote_target_keys = target_keys(&plan.remote_target, |pair| {
-            RemoteKey::from_pair_key(&pair.remote)
-        });
+        let remote_target_keys = target_keys(&plan.remote_target, Side::Remote);
         assert_eq!(
             remote_target_keys,
             [uri("a"), RemoteKey::Unavailable { position: 1 }, uri("c")]
         );
     }
 
+    fn search_terms(title: &str, artist: Option<&str>) -> (SearchTerms, TrackMetadata) {
+        let terms = SearchTerms {
+            title: title.to_owned(),
+            artist: artist.map(ToOwned::to_owned),
+        };
+        let metadata = TrackMetadata::new(title, artist, None, None, None);
+        (terms, metadata)
+    }
+
     #[test]
     fn search_queries_require_a_title() {
-        let isrc_only = TrackMetadata::new("", ["Artist"], None, None, Some("USRC17607839"));
-        assert_eq!(search_queries(&isrc_only), Vec::<String>::new());
-        let without_artist = TrackMetadata::new("Title", [], None, None, None);
-        assert_eq!(search_queries(&without_artist), ["title"]);
+        let (terms, metadata) = search_terms("", Some("Artist"));
+        assert_eq!(search_queries(&terms, &metadata), Vec::<String>::new());
+        let (terms, metadata) = search_terms("Title", None);
+        assert_eq!(search_queries(&terms, &metadata), ["Title"]);
+    }
+
+    #[test]
+    fn search_queries_use_the_original_tags() {
+        let (terms, metadata) = search_terms("Highway to Hell", Some("AC/DC"));
+        assert_eq!(
+            search_queries(&terms, &metadata),
+            [
+                "track:\"Highway to Hell\" artist:\"AC/DC\"",
+                "Highway to Hell AC/DC",
+            ]
+        );
+        let (terms, metadata) = search_terms("Don't \"Stop\" (Original Mix)", Some("A & B"));
+        assert_eq!(
+            search_queries(&terms, &metadata),
+            [
+                "track:\"Don't Stop (Original Mix)\" artist:\"A & B\"",
+                "Don't Stop (Original Mix) A & B",
+                "dont stop A & B",
+            ]
+        );
     }
 
     #[test]

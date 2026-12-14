@@ -115,7 +115,12 @@ impl TempFile {
         }
         // Persist the rename.
         #[cfg(unix)]
-        if let Some(dir_path) = path.parent() {
+        {
+            // A bare file name has an empty parent, i.e. the current directory.
+            let dir_path = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             File::open(dir_path)
                 .and_then(|dir| dir.sync_all())
                 .context("sync directory")?;

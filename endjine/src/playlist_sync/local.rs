@@ -81,8 +81,20 @@ impl LocalTrack {
     /// because remote services usually include it in the title.
     #[must_use]
     pub(crate) fn metadata(&self, isrc: Option<&str>) -> TrackMetadata {
+        TrackMetadata::new(
+            &self.full_title(),
+            self.artist.as_deref(),
+            self.album.as_deref(),
+            self.duration_secs(),
+            isrc,
+        )
+    }
+
+    /// The title including the remixer, if not already mentioned.
+    #[must_use]
+    pub(crate) fn full_title(&self) -> String {
         let title = self.title.as_deref().unwrap_or_default();
-        let title = match self
+        match self
             .remixer
             .as_deref()
             .filter(|remixer| !remixer.is_empty())
@@ -91,14 +103,7 @@ impl LocalTrack {
                 format!("{title} ({remixer} Remix)")
             }
             _ => title.to_owned(),
-        };
-        TrackMetadata::new(
-            &title,
-            self.artist.as_deref(),
-            self.album.as_deref(),
-            self.duration_secs(),
-            isrc,
-        )
+        }
     }
 
     /// Summary for reports.

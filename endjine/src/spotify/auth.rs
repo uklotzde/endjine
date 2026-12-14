@@ -289,10 +289,20 @@ async fn handle_connection(mut stream: TcpStream, state: String) -> Option<anyho
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.into_owned())
     };
+    if param("state").as_deref() != Some(state.as_str()) {
+        // E.g. a reloaded redirect of a previous login attempt,
+        // wait for the redirect of this attempt.
+        log::warn!("Ignoring authorization response with mismatching state");
+        respond(
+            &mut stream,
+            "400 Bad Request",
+            "Outdated authorization response. Please use the current login link.",
+        )
+        .await;
+        return None;
+    }
     let result = if let Some(error) = param("error") {
         Err(anyhow!("authorization failed: {error}"))
-    } else if param("state").as_deref() != Some(state.as_str()) {
-        Err(anyhow!("authorization failed: mismatching state"))
     } else {
         param("code").context("authorization failed: missing code")
     };

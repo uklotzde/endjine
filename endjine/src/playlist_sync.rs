@@ -46,7 +46,7 @@ mod normalize;
 mod pairing;
 pub(crate) use self::pairing::{
     Entries, LocalEntry, PairingParams, RemoteCandidate, RemoteEntry, RemoteSearch, RemoteTrack,
-    Status, pair_entries,
+    SearchTerms, Status, pair_entries,
 };
 
 mod plan;

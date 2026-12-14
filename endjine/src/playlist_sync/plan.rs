@@ -70,15 +70,12 @@ impl<K> SideItem<K> {
     }
 }
 
-/// The keys of target items, with paired items keyed by `paired`.
-pub(crate) fn target_keys<K: Clone>(
-    items: &[SideItem<K>],
-    paired: impl Fn(&PairKey) -> K,
-) -> Vec<K> {
+/// The keys of the target items of one side.
+pub(crate) fn target_keys<K: SideKey>(items: &[SideItem<K>], side: Side) -> Vec<K> {
     items
         .iter()
         .map(|item| match item {
-            SideItem::Paired(pair) => paired(pair),
+            SideItem::Paired(pair) => K::from_pair_key(pair.key(side)),
             SideItem::Unpaired(key) | SideItem::Unknown(key) => key.clone(),
         })
         .collect()
@@ -299,29 +296,76 @@ fn pair_unpaired<K: SideKey>(items: &mut [SideItem<K>], pairs: &HashMap<&str, &P
     }
 }
 
-/// Pairs of the base that are missing on a side with unknown items.
+/// Pairs of the base that are missing on a side and might be hidden by
+/// unknown items.
+///
+/// An unknown item might only hide a missing pair that was located between
+/// the same neighbors in the base, i.e. between the nearest preceding and
+/// following items that are present on that side and in the base. Which of
+/// multiple missing pairs in such a gap is hidden is unknown, so all of
+/// them are protected. Missing pairs elsewhere have been removed.
 fn unknown_pairs<K: SideKey>(
     base: &[PairKey],
     items: &[SideItem<K>],
     side: Side,
 ) -> HashSet<PairKey> {
+    fn item_key<K: SideKey>(item: &SideItem<K>, side: Side) -> Option<&str> {
+        match item {
+            SideItem::Paired(pair) => Some(pair.key(side)),
+            SideItem::Unpaired(key) | SideItem::Unknown(key) => key.pair_key(),
+        }
+    }
+
     if !items
         .iter()
         .any(|item| matches!(item, SideItem::Unknown(_)))
     {
         return HashSet::new();
     }
+    let mut base_positions = HashMap::<&str, usize>::new();
+    for (position, pair) in base.iter().enumerate() {
+        // The first position of a key wins.
+        base_positions.entry(pair.key(side)).or_insert(position);
+    }
     let present = items
         .iter()
-        .filter_map(|item| match item {
-            SideItem::Paired(pair) => Some(pair.key(side)),
-            SideItem::Unpaired(key) | SideItem::Unknown(key) => key.pair_key(),
-        })
+        .filter_map(|item| item_key(item, side))
         .collect::<HashSet<_>>();
-    base.iter()
-        .filter(|pair| !present.contains(pair.key(side)))
-        .cloned()
-        .collect()
+    // Positions in the base of the items that are present in the base.
+    let positions = items
+        .iter()
+        .map(|item| {
+            item_key(item, side)
+                .filter(|_| !matches!(item, SideItem::Unknown(_)))
+                .and_then(|key| base_positions.get(key).copied())
+        })
+        .collect::<Vec<_>>();
+    let mut unknown = HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        if !matches!(item, SideItem::Unknown(_)) {
+            continue;
+        }
+        let previous = positions[..index]
+            .iter()
+            .rev()
+            .find_map(|position| *position);
+        let next = positions[index + 1..].iter().find_map(|position| *position);
+        let gap = match (previous, next) {
+            // The neighbors might have been reordered.
+            (Some(previous), Some(next)) => previous.min(next) + 1..previous.max(next),
+            (Some(previous), None) => previous + 1..base.len(),
+            (None, Some(next)) => 0..next,
+            (None, None) => 0..base.len(),
+        };
+        unknown.extend(
+            base.get(gap)
+                .unwrap_or_default()
+                .iter()
+                .filter(|pair| !present.contains(pair.key(side)))
+                .cloned(),
+        );
+    }
+    unknown
 }
 
 /// Composes the target of a side from the merged pairs and its other items.
@@ -515,6 +559,36 @@ mod tests {
         assert_eq!(
             sync(Some("ABC"), "AC", "A1C", InitialSync::Union),
             ("AC".into(), "A1C".into())
+        );
+    }
+
+    #[test]
+    fn only_pairs_next_to_unknown_items_are_kept() {
+        // "C" became unavailable remotely, "E" and "F" have been removed.
+        let plan = plan_sync(
+            Some(&base("ABCDEF")),
+            items("ABCDEF"),
+            items("AB1D"),
+            InitialSync::Union,
+            Side::Local,
+        );
+        assert_eq!(plan.merged, base("ABCD"));
+        assert_eq!(render(&plan.local_target), "ABCD");
+        assert_eq!(plan.remote_target, items("AB1D"));
+        // Unknown items at the start and the end.
+        assert_eq!(
+            sync(Some("ABCDE"), "ABCDE", "1C2", InitialSync::Union),
+            ("ABCDE".into(), "1C2".into())
+        );
+        // Reordered neighbors.
+        assert_eq!(
+            sync(Some("ABCDE"), "ABCDE", "D1A", InitialSync::Union),
+            ("DABC".into(), "D1A".into())
+        );
+        // A new unknown item between adjacent pairs hides nothing.
+        assert_eq!(
+            sync(Some("ABC"), "ABC", "A1B", InitialSync::Union),
+            ("AB".into(), "A1B".into())
         );
     }
 

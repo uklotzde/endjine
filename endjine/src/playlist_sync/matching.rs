@@ -92,6 +92,14 @@ impl TrackMetadata {
 /// Accounts for rounding and different encodings.
 const DURATION_TOLERANCE_SECS: f64 = 3.0;
 
+/// Minimum duration difference in seconds that prevents accepting
+/// a match without a shared ISRC.
+///
+/// Different edits of a track, e.g. an album and a single version,
+/// might have the same normalized title. Their durations usually
+/// differ much more than reported durations of the same version.
+const DURATION_MISMATCH_SECS: f64 = 45.0;
+
 const TITLE_WEIGHT: f64 = 0.45;
 const ARTIST_WEIGHT: f64 = 0.35;
 
@@ -313,7 +321,8 @@ impl MatchOutcome {
 ///
 /// Otherwise the best candidate by its score is accepted, if no other
 /// candidate is within the margin. Among multiple candidates within the
-/// margin, the one with a clearly closer duration is accepted.
+/// margin, the one with a clearly closer duration is accepted. A match
+/// whose duration differs by too much is only reported as ambiguous.
 #[must_use]
 pub(crate) fn select_best_match<'a>(
     track: &TrackMetadata,
@@ -367,7 +376,11 @@ fn select_best_match_at_least<'a>(
         } else {
             select_closest_duration(&contenders)
         };
-        if let Some(&(index, score)) = selected {
+        if let Some(&(index, score)) = selected.filter(|(_, score)| {
+            score
+                .duration_diff_secs
+                .is_none_or(|diff| diff < DURATION_MISMATCH_SECS)
+        }) {
             return MatchOutcome::Matched { index, score };
         }
     }
@@ -592,6 +605,23 @@ mod tests {
         assert!(matches!(
             select_best_match(&wanted, &candidates, &MatchThresholds::default()),
             MatchOutcome::Matched { index: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn select_rejects_unambiguous_match_with_very_different_duration() {
+        let wanted = track("Song (Album Version)", "Artist", Some(430.0));
+        let candidates = [track("Song - Single Version", "Artist", Some(200.0))];
+        let outcome = select_best_match(&wanted, &candidates, &MatchThresholds::default());
+        assert!(
+            matches!(&outcome, MatchOutcome::Ambiguous { candidates } if candidates.len() == 1),
+            "{outcome:?}"
+        );
+        // Unknown durations can't be compared.
+        let candidates = [track("Song - Single Version", "Artist", None)];
+        assert!(matches!(
+            select_best_match(&wanted, &candidates, &MatchThresholds::default()),
+            MatchOutcome::Matched { index: 0, .. }
         ));
     }
 

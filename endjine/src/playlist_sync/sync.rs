@@ -6,7 +6,6 @@
 use std::{collections::HashSet, fmt, path::Path};
 
 use anyhow::{Context as _, ensure};
-use itertools::Itertools as _;
 use sqlx::SqlitePool;
 
 use crate::{OriginTrackRef, Playlist, PlaylistId, TrackFileResolver, backup_database};
@@ -30,23 +29,17 @@ pub(crate) struct RemotePlaylistInfo {
 pub(crate) struct RemoteItem<K> {
     pub key: K,
 
-    /// The track, if it can be paired.
-    pub track: Option<RemoteTrack>,
+    /// The track, or why the item cannot be paired if it is not a track.
+    pub track: Result<RemoteTrack, &'static str>,
 
     pub report: ReportTrack,
-
-    /// Why the item cannot be paired, if it is not a track.
-    pub unsupported: Option<&'static str>,
 }
 
 /// A remote playlist that is synchronized with a local playlist.
 pub(crate) trait RemotePlaylist: RemoteSearch {
     type Key: SideKey + fmt::Display;
 
-    /// Name of the remote service for messages.
-    const SERVICE: &'static str;
-
-    /// Maximum number of items that are inserted by a single edit.
+    /// Maximum number of items that are removed or inserted by a single edit.
     const MAX_ITEMS_PER_EDIT: usize;
 
     /// Identifies the playlist.
@@ -57,11 +50,6 @@ pub(crate) trait RemotePlaylist: RemoteSearch {
 
     /// Reads all items in order.
     async fn read_items(&self) -> anyhow::Result<Vec<RemoteItem<Self::Key>>>;
-
-    /// The item that is removed or inserted for a key.
-    ///
-    /// Fails for items that must only be moved.
-    fn edit_item(key: Self::Key) -> anyhow::Result<String>;
 
     /// Applies an edit to the playlist with the given version.
     ///
@@ -176,7 +164,6 @@ async fn sync<R: RemotePlaylist>(
         resolver,
         thresholds,
         search: search.then_some(remote),
-        remote_name: R::SERVICE,
     };
     let library = pair_entries(&pairing_params, mappings, &mut entries).await?;
 
@@ -194,22 +181,18 @@ async fn sync<R: RemotePlaylist>(
         .iter()
         .map(|entry| entry.key.clone())
         .collect::<Vec<_>>();
-    let local_target_keys = target_keys(&plan.local_target, |pair| pair.local.clone());
-    let remote_target_keys = target_keys(&plan.remote_target, |pair| {
-        R::Key::from_pair_key(&pair.remote)
-    });
+    let remote_unique_keys = entries
+        .remote
+        .iter()
+        .map(|entry| entry.key.clone())
+        .collect::<Vec<_>>();
+    let local_target_keys = target_keys(&plan.local_target, Side::Local);
+    let remote_target_keys = target_keys(&plan.remote_target, Side::Remote);
     let local_target_refs = entries.local_track_refs(&local_target_keys, library.as_ref())?;
     let remote_edits = plan_remote_edits::<R>(&remote_current_keys, &remote_target_keys)?;
 
     report.local_changes = SideChanges::between(&local_current_keys, &local_target_keys);
-    report.remote_changes = SideChanges::between(
-        &remote_current_keys
-            .iter()
-            .unique()
-            .cloned()
-            .collect::<Vec<_>>(),
-        &remote_target_keys,
-    );
+    report.remote_changes = SideChanges::between(&remote_unique_keys, &remote_target_keys);
     entries.fill_report(&mut report, plan.conflicts);
 
     if !apply {
@@ -302,23 +285,22 @@ pub(crate) fn remote_entries<K: SideKey>(
     let mut entries = Vec::with_capacity(items.len());
     let mut seen = HashSet::with_capacity(items.len());
     for item in items {
-        let RemoteItem {
-            key,
-            track,
-            report,
-            unsupported,
-        } = item;
+        let RemoteItem { key, track, report } = item;
         keys.push(key.clone());
         if !seen.insert(key.clone()) {
             duplicates.push(report);
             continue;
         }
-        let status = unsupported.map_or(Status::Pending, |message| {
-            Status::Unpaired(
-                UnpairedTrack::new(report.clone(), UnpairedReason::Unsupported)
-                    .with_message(message),
-            )
-        });
+        let (track, status) = match track {
+            Ok(track) => (Some(track), Status::Pending),
+            Err(message) => (
+                None,
+                Status::Unpaired(
+                    UnpairedTrack::new(report.clone(), UnpairedReason::Unsupported)
+                        .with_message(message),
+                ),
+            ),
+        };
         entries.push(RemoteEntry {
             key,
             track,
@@ -334,9 +316,17 @@ pub(crate) fn plan_remote_edits<R: RemotePlaylist>(
     current_keys: &[R::Key],
     target_keys: &[R::Key],
 ) -> anyhow::Result<Vec<ListEdit<String>>> {
+    // Only paired items are removed or inserted, all others must only be moved.
     let items = |keys: Vec<R::Key>| {
         keys.into_iter()
-            .map(R::edit_item)
+            .map(|key| {
+                key.pair_key().map(ToOwned::to_owned).with_context(|| {
+                    format!(
+                        "unexpected modification of {service} playlist item {key}",
+                        service = R::SERVICE
+                    )
+                })
+            })
             .collect::<anyhow::Result<Vec<_>>>()
     };
     plan_list_edits(current_keys, target_keys, R::MAX_ITEMS_PER_EDIT)
