@@ -10,7 +10,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use sqlx::SqlitePool;
 
 use endjine::{
-    LibraryPath, Playlist, UnixTimestamp,
+    LibraryPath, Playlist,
     playlist_sync::{
         InitialSync, MappingStore, MatchThresholds, Side, SyncParams, SyncReport, SyncState,
         UnpairedTrack, local_track_key,
@@ -21,7 +21,7 @@ use endjine::{
     },
 };
 
-use crate::MusicDirArgs;
+use crate::{MusicDirArgs, backup_file_path};
 
 #[derive(Debug, Args)]
 pub(crate) struct SpotifyArgs {
@@ -366,31 +366,6 @@ async fn sync(
         log::info!("Dry run: nothing has been modified, use --apply to apply the changes");
     }
     Ok(())
-}
-
-/// A new timestamped file next to the database file.
-///
-/// The timestamp only has a resolution of seconds. A numeric suffix is
-/// appended if a backup file with that timestamp already exists, because
-/// the backup would fail otherwise.
-fn backup_file_path(db_file_path: &Path) -> anyhow::Result<PathBuf> {
-    let mut backup_file_name = db_file_path
-        .file_name()
-        .context("missing database file name")?
-        .to_os_string();
-    backup_file_name.push(format!(
-        ".backup-{timestamp}",
-        timestamp = UnixTimestamp::now().seconds_since_epoch_origin
-    ));
-    let mut backup_file_path = db_file_path.with_file_name(&backup_file_name);
-    let mut suffix = 0_u32;
-    while backup_file_path.try_exists().context("check backup file")? {
-        suffix += 1;
-        let mut unique_file_name = backup_file_name.clone();
-        unique_file_name.push(format!("-{suffix}"));
-        backup_file_path = db_file_path.with_file_name(unique_file_name);
-    }
-    Ok(backup_file_path)
 }
 
 fn log_unpaired(side: &str, unpaired: &[UnpairedTrack]) {

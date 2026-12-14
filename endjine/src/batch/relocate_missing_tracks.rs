@@ -24,7 +24,7 @@ use tokio::task::block_in_place;
 use crate::{
     TEMP_FILE_SUFFIX, Track, TrackFileResolver, TrackId,
     audio_file_comment::MAX_JUNK_BYTES,
-    batch::{TrackFileIssue, TrackFileIssueItem, find_track_file_issues},
+    batch::find_missing_track_ids,
     track_matching::{MatchOutcome, MatchThresholds, MetadataIndex, TrackMetadata, track_metadata},
 };
 
@@ -237,17 +237,7 @@ async fn find_missing_tracks(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
 ) -> anyhow::Result<Vec<(MissingTrack, TrackMetadata)>> {
-    let missing_ids = find_track_file_issues(pool, resolver)
-        .try_filter_map(|item| {
-            let TrackFileIssueItem {
-                db_id, file_issue, ..
-            } = item;
-            std::future::ready(Ok(
-                matches!(file_issue, TrackFileIssue::FileMissing).then_some(db_id)
-            ))
-        })
-        .try_collect::<Vec<_>>()
-        .await?;
+    let missing_ids = find_missing_track_ids(pool, resolver).await?;
     let mut missing = Vec::with_capacity(missing_ids.len());
     for id in missing_ids {
         let Some(track) = Track::try_load(pool, id).await? else {

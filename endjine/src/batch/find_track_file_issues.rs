@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use futures_util::{StreamExt as _, stream::BoxStream};
+use futures_util::{StreamExt as _, TryStreamExt as _, stream::BoxStream};
 use sqlx::SqliteExecutor;
 use tokio::task::block_in_place;
 
@@ -90,6 +90,27 @@ pub fn find_track_file_issues<'a>(
         }
     })
     .boxed()
+}
+
+/// Finds all tracks whose file is missing.
+///
+/// Tracks whose path cannot be resolved or whose file is inaccessible
+/// are not considered missing.
+pub(crate) async fn find_missing_track_ids<'a>(
+    executor: impl SqliteExecutor<'a> + 'a,
+    resolver: &'a TrackFileResolver,
+) -> sqlx::Result<Vec<TrackId>> {
+    find_track_file_issues(executor, resolver)
+        .try_filter_map(|item| {
+            let TrackFileIssueItem {
+                db_id, file_issue, ..
+            } = item;
+            future::ready(Ok(
+                matches!(file_issue, TrackFileIssue::FileMissing).then_some(db_id)
+            ))
+        })
+        .try_collect()
+        .await
 }
 
 fn check_file_exists(

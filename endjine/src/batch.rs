@@ -2,9 +2,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
 mod find_track_file_issues;
+use self::find_track_file_issues::find_missing_track_ids;
 pub use self::find_track_file_issues::{
     TrackFileIssue, TrackFileIssueItem, find_track_file_issues,
 };
+
+mod delete_missing_tracks;
+pub use self::delete_missing_tracks::{DeletedTrack, delete_missing_tracks};
 
 mod purge_album_art;
 pub use self::purge_album_art::purge_album_art;

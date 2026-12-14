@@ -19,8 +19,8 @@ use sqlx::{SqliteExecutor, SqlitePool};
 
 use endjine::{
     AlbumArt, DbUuid, FilePath, Historylist, HistorylistEntity, LibraryPath, PerformanceData,
-    Playlist, PlaylistEntity, PreparelistEntity, Smartlist, Track, TrackFileResolver, batch,
-    open_database, resolve_playlist_track_refs_from_file_paths,
+    Playlist, PlaylistEntity, PreparelistEntity, Smartlist, Track, TrackFileResolver,
+    UnixTimestamp, batch, open_database, resolve_playlist_track_refs_from_file_paths,
 };
 
 /// Default log level for debug builds.
@@ -48,6 +48,13 @@ enum Command {
     /// that are not referenced by the database yet. Only unambiguous matches
     /// are relocated, and only if no other missing track matches the same file.
     RelocateMissingTracks(RelocateMissingTracksArgs),
+    /// Delete tracks whose files are missing.
+    ///
+    /// Deletes the tracks with their performance data, i.e. cue points,
+    /// loops, and beat grids, and removes them from all playlists. Tracks
+    /// whose path cannot be resolved or whose file is inaccessible are kept.
+    /// Consider relocating missing tracks first. Engine DJ must be closed.
+    DeleteMissingTracks(DeleteMissingTracksArgs),
     /// Import playlist from M3U file.
     ImportPlaylist(ImportPlaylistArgs),
     /// Delete all empty playlists.
@@ -115,6 +122,20 @@ struct RelocateMissingTracksArgs {
     /// if --music-dir is given.
     #[arg(long)]
     base_dir: PathBuf,
+
+    #[command(flatten)]
+    music_dir: MusicDirArgs,
+}
+
+#[derive(Debug, Parser)]
+struct DeleteMissingTracksArgs {
+    /// Report what would be deleted without modifying anything.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Don't create a backup of the database before deleting tracks.
+    #[arg(long, conflicts_with = "dry_run")]
+    no_backup: bool,
 
     #[command(flatten)]
     music_dir: MusicDirArgs,
@@ -312,6 +333,17 @@ async fn main() -> anyhow::Result<()> {
             let resolver = music_dir.track_file_resolver(library_path)?;
             let base_dir = path::absolute(&base_dir).context("base directory")?;
             relocate_missing_tracks(&pool, &resolver, &base_dir, dry_run).await?;
+        }
+        Command::DeleteMissingTracks(DeleteMissingTracksArgs {
+            dry_run,
+            no_backup,
+            music_dir,
+        }) => {
+            let resolver = music_dir.track_file_resolver(library_path)?;
+            let backup_file_path = (!dry_run && !no_backup)
+                .then(|| backup_file_path(&db_file_path.to_path()))
+                .transpose()?;
+            delete_missing_tracks(&pool, &resolver, backup_file_path.as_deref(), dry_run).await?;
         }
         Command::DeleteEmptyPlaylists => {
             playlist_delete_empty(&pool).await;
@@ -565,6 +597,68 @@ async fn relocate_missing_tracks(
         "Track: {missing} missing, {relocated} {relocated_label}, {conflicting} conflicting, {ambiguous} ambiguous, {unmatched} unmatched, {unmatchable} unmatchable; {unreferenced} unreferenced file(s), {unreadable} unreadable"
     );
     Ok(())
+}
+
+async fn delete_missing_tracks(
+    pool: &SqlitePool,
+    resolver: &TrackFileResolver,
+    backup_file_path: Option<&Path>,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    log::info!("Track: Deleting tracks with missing files...");
+    let deleted = batch::delete_missing_tracks(pool, resolver, backup_file_path, dry_run)
+        .await
+        .context("delete missing tracks")?;
+    let verb = if dry_run { "Would delete" } else { "Deleted" };
+    for batch::DeletedTrack {
+        id,
+        path,
+        artist,
+        title,
+        playlist_entry_count,
+    } in &deleted
+    {
+        let artist = artist.as_deref().unwrap_or_default();
+        let title = title.as_deref().unwrap_or_default();
+        log::info!(
+            "Track: {verb} track {id} \"{artist} - {title}\" with path \"{path}\" and {playlist_entry_count} playlist entr(y/ies)"
+        );
+    }
+    let count = deleted.len();
+    let playlist_entry_count = deleted
+        .iter()
+        .map(|track| track.playlist_entry_count)
+        .sum::<u64>();
+    log::info!("Track: {verb} {count} track(s) and {playlist_entry_count} playlist entr(y/ies)");
+    if dry_run {
+        log::info!("Dry run: nothing has been modified");
+    }
+    Ok(())
+}
+
+/// A new timestamped file next to the database file.
+///
+/// The timestamp only has a resolution of seconds. A numeric suffix is
+/// appended if a backup file with that timestamp already exists, because
+/// the backup would fail otherwise.
+fn backup_file_path(db_file_path: &Path) -> anyhow::Result<PathBuf> {
+    let mut backup_file_name = db_file_path
+        .file_name()
+        .context("missing database file name")?
+        .to_os_string();
+    backup_file_name.push(format!(
+        ".backup-{timestamp}",
+        timestamp = UnixTimestamp::now().seconds_since_epoch_origin
+    ));
+    let mut backup_file_path = db_file_path.with_file_name(&backup_file_name);
+    let mut suffix = 0_u32;
+    while backup_file_path.try_exists().context("check backup file")? {
+        suffix += 1;
+        let mut unique_file_name = backup_file_name.clone();
+        unique_file_name.push(format!("-{suffix}"));
+        backup_file_path = db_file_path.with_file_name(unique_file_name);
+    }
+    Ok(backup_file_path)
 }
 
 async fn performance_data_delete_orphaned(pool: &SqlitePool) {
