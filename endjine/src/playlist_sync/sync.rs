@@ -377,10 +377,6 @@ async fn apply_changes<R: RemotePlaylist>(
         backup_database(pool, backup_file_path)
             .await
             .context("back up database")?;
-        log::info!(
-            "Backed up database into \"{backup_file_path}\"",
-            backup_file_path = backup_file_path.display()
-        );
     }
     // Lock the database before modifying the remote playlist. This fails
     // early if another application like Engine DJ is accessing it, and the

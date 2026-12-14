@@ -4,7 +4,7 @@
 mod find_track_file_issues;
 use self::find_track_file_issues::find_missing_track_ids;
 pub use self::find_track_file_issues::{
-    TrackFileIssue, TrackFileIssueItem, find_track_file_issues,
+    MissingTrack, TrackFileIssue, TrackFileIssueItem, find_track_file_issues,
 };
 
 mod delete_missing_tracks;
@@ -21,8 +21,6 @@ pub use self::sync_cues_and_loops::{
 
 mod relocate_missing_tracks;
 pub use self::relocate_missing_tracks::{
-    MissingTrack, RELOCATION_MATCH_THRESHOLDS, RelocateMissingTracksSummary, RelocatedTrack,
-    RelocationFile, RelocationOutcome, relocate_missing_tracks,
+    RelocateMissingTracksSummary, RelocatedTrack, RelocationFile, RelocationOutcome,
+    relocate_missing_tracks,
 };
-
-pub use crate::track_matching::MatchThresholds;

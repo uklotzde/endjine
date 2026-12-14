@@ -12,7 +12,7 @@ use super::matching::{MatchOutcome, MatchThresholds, TrackMetadata, select_best_
 const MAX_TRACKS_PER_WORD: usize = 500;
 
 /// Metadata of tracks, indexed for finding candidates.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct MetadataIndex {
     metadata: Vec<TrackMetadata>,
     /// Indexes of the tracks by the words of their title and artists.

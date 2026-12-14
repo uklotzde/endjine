@@ -6,7 +6,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
+    fs::{self, File},
+    io::{self, BufReader},
     path::{Path, PathBuf},
 };
 
@@ -22,9 +23,9 @@ use sqlx::SqlitePool;
 use tokio::task::block_in_place;
 
 use crate::{
-    TEMP_FILE_SUFFIX, Track, TrackFileResolver, TrackId,
+    TEMP_FILE_SUFFIX, TrackFileResolver, TrackId,
     audio_file_comment::MAX_JUNK_BYTES,
-    batch::find_missing_track_ids,
+    batch::{MissingTrack, find_missing_track_ids, find_track_file_issues::try_load_missing_track},
     track_matching::{MatchOutcome, MatchThresholds, MetadataIndex, TrackMetadata, track_metadata},
 };
 
@@ -37,23 +38,11 @@ const AUDIO_FILE_EXTENSIONS: &[&str] = &[
 ///
 /// Stricter than for pairing playlist entries, because moving a track to
 /// the file of a different version would go unnoticed.
-pub const RELOCATION_MATCH_THRESHOLDS: MatchThresholds = MatchThresholds {
+const RELOCATION_MATCH_THRESHOLDS: MatchThresholds = MatchThresholds {
     accept: 0.95,
     margin: 0.05,
     candidate: 0.6,
 };
-
-/// A track whose file is missing.
-#[derive(Debug, Clone)]
-pub struct MissingTrack {
-    pub id: TrackId,
-
-    /// The track path in the database.
-    pub path: String,
-
-    pub artist: Option<String>,
-    pub title: Option<String>,
-}
 
 /// An audio file that is not referenced by the database.
 #[derive(Debug, Clone)]
@@ -64,12 +53,6 @@ pub struct RelocationFile {
     pub track_path: String,
 
     pub file_bytes: u64,
-
-    pub artist: Option<String>,
-    pub title: Option<String>,
-
-    /// Duration in seconds.
-    pub duration_secs: Option<f64>,
 }
 
 /// How a missing track has been relocated.
@@ -117,24 +100,13 @@ pub struct RelocateMissingTracksSummary {
     pub unreadable_file_count: usize,
 }
 
-impl RelocateMissingTracksSummary {
-    /// Number of relocated tracks.
-    #[must_use]
-    pub fn relocated_count(&self) -> usize {
-        self.tracks
-            .iter()
-            .filter(|track| matches!(track.outcome, RelocationOutcome::Relocated { .. }))
-            .count()
-    }
-}
-
 /// Relocates missing track files.
 ///
 /// Missing tracks are matched by their metadata against audio files in the
 /// base directory and its subdirectories that are not referenced by any
 /// track. Files that are already referenced are never used, even if they
-/// match better. See [`RELOCATION_MATCH_THRESHOLDS`] for the thresholds.
-/// Only unambiguous matches are relocated, and only if no other missing
+/// match better. The thresholds for matching are stricter than for
+/// synchronizing playlists. Only unambiguous matches are relocated, and only if no other missing
 /// track matches the same file. The path, file name, file type, and file
 /// size of relocated tracks are updated in a single transaction.
 ///
@@ -143,7 +115,6 @@ pub async fn relocate_missing_tracks(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
     base_dir: &Path,
-    thresholds: &MatchThresholds,
     dry_run: bool,
 ) -> anyhow::Result<RelocateMissingTracksSummary> {
     let missing = find_missing_tracks(pool, resolver).await?;
@@ -166,30 +137,28 @@ pub async fn relocate_missing_tracks(
         count = files.len()
     );
     let index = MetadataIndex::new(metadata);
-    let mut matched = missing
+    // `None` if the metadata is insufficient for matching.
+    let matched = missing
         .into_iter()
         .map(|(track, metadata)| {
-            let outcome = if metadata.is_matchable() {
-                index.find(&metadata, thresholds)
-            } else {
-                // Distinguished from unmatched tracks below.
-                MatchOutcome::Unmatched
-            };
-            (track, metadata.is_matchable(), outcome)
+            let outcome = metadata
+                .is_matchable()
+                .then(|| index.find(&metadata, &RELOCATION_MATCH_THRESHOLDS));
+            (track, outcome)
         })
         .collect::<Vec<_>>();
     // Files that are matched by multiple tracks.
     let mut tracks_by_file = HashMap::<usize, Vec<TrackId>>::new();
-    for (track, _, outcome) in &matched {
-        if let MatchOutcome::Matched { index, .. } = outcome {
+    for (track, outcome) in &matched {
+        if let Some(MatchOutcome::Matched { index, .. }) = outcome {
             tracks_by_file.entry(*index).or_default().push(track.id);
         }
     }
     let tracks = matched
-        .drain(..)
-        .map(|(track, is_matchable, outcome)| {
+        .into_iter()
+        .map(|(track, outcome)| {
             let outcome = match outcome {
-                MatchOutcome::Matched { index, score } => {
+                Some(MatchOutcome::Matched { index, score }) => {
                     let other_track_ids = tracks_by_file[&index]
                         .iter()
                         .copied()
@@ -209,14 +178,14 @@ pub async fn relocate_missing_tracks(
                         }
                     }
                 }
-                MatchOutcome::Ambiguous { candidates } => RelocationOutcome::Ambiguous {
+                Some(MatchOutcome::Ambiguous { candidates }) => RelocationOutcome::Ambiguous {
                     candidates: candidates
                         .into_iter()
                         .map(|(index, score)| (files[index].clone(), score.score))
                         .collect(),
                 },
-                MatchOutcome::Unmatched if is_matchable => RelocationOutcome::Unmatched,
-                MatchOutcome::Unmatched => RelocationOutcome::Unmatchable,
+                Some(MatchOutcome::Unmatched) => RelocationOutcome::Unmatched,
+                None => RelocationOutcome::Unmatchable,
             };
             RelocatedTrack { track, outcome }
         })
@@ -240,15 +209,11 @@ async fn find_missing_tracks(
     let missing_ids = find_missing_track_ids(pool, resolver).await?;
     let mut missing = Vec::with_capacity(missing_ids.len());
     for id in missing_ids {
-        let Some(track) = Track::try_load(pool, id).await? else {
-            // Deleted concurrently.
-            continue;
-        };
-        let Some(path) = track.path else {
+        let Some((missing_track, track)) = try_load_missing_track(pool, id).await? else {
             continue;
         };
         // Engine DJ uses the file name as title if the file has no title.
-        let title = track.title.clone().or_else(|| {
+        let title = track.title.or_else(|| {
             track
                 .filename
                 .as_deref()
@@ -262,15 +227,7 @@ async fn find_missing_tracks(
             track.remixer.as_deref(),
             track.length.map(|length| length as f64),
         );
-        missing.push((
-            MissingTrack {
-                id,
-                path,
-                artist: track.artist,
-                title: track.title,
-            },
-            metadata,
-        ));
+        missing.push((missing_track, metadata));
     }
     Ok(missing)
 }
@@ -326,7 +283,7 @@ fn scan_unreferenced_files(
             continue;
         }
         log::debug!("Reading tags of file \"{}\"", file_path.display());
-        let (file, metadata) = match read_file(file_path.clone(), track_path) {
+        let (file_bytes, metadata) = match read_file(&file_path) {
             Ok(ok) => ok,
             Err(err) => {
                 log::warn!(
@@ -337,7 +294,11 @@ fn scan_unreferenced_files(
                 continue;
             }
         };
-        scan.files.push(file);
+        scan.files.push(RelocationFile {
+            file_path,
+            track_path,
+            file_bytes,
+        });
         scan.metadata.push(metadata);
     }
     Ok(scan)
@@ -388,18 +349,15 @@ fn file_stem(path: &Path) -> String {
         .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned())
 }
 
-/// Reads the tags and properties of an audio file.
-fn read_file(
-    file_path: PathBuf,
-    track_path: String,
-) -> anyhow::Result<(RelocationFile, TrackMetadata)> {
-    let file_bytes = fs::metadata(&file_path).context("metadata")?.len();
+/// Reads the size, tags, and properties of an audio file.
+fn read_file(file_path: &Path) -> anyhow::Result<(u64, TrackMetadata)> {
+    let file = File::open(file_path).context("open file")?;
+    let file_bytes = file.metadata().context("metadata")?.len();
     let options = ParseOptions::new()
         .read_cover_art(false)
         .parsing_mode(ParsingMode::Relaxed)
         .max_junk_bytes(MAX_JUNK_BYTES);
-    let tagged_file = Probe::open(&file_path)
-        .context("open file")?
+    let tagged_file = Probe::new(BufReader::new(file))
         .options(options)
         .guess_file_type()
         .context("guess file type")?
@@ -417,7 +375,7 @@ fn read_file(
     let title = tag
         .and_then(|tag| tag_string(tag.title().as_deref()))
         // Engine DJ uses the file name as title if the file has no title.
-        .or_else(|| Some(file_stem(&file_path)));
+        .or_else(|| Some(file_stem(file_path)));
     let artist = tag.and_then(|tag| tag_string(tag.artist().as_deref()));
     let album = tag.and_then(|tag| tag_string(tag.album().as_deref()));
     let remixer = tag.and_then(|tag| tag_string(tag.get_string(ItemKey::Remixer)));
@@ -430,15 +388,7 @@ fn read_file(
         remixer.as_deref(),
         duration_secs,
     );
-    let file = RelocationFile {
-        file_path,
-        track_path,
-        file_bytes,
-        artist,
-        title,
-        duration_secs,
-    };
-    Ok((file, metadata))
+    Ok((file_bytes, metadata))
 }
 
 /// Updates the file of all relocated tracks in a single transaction.

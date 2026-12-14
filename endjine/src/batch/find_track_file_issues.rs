@@ -11,7 +11,7 @@ use futures_util::{StreamExt as _, TryStreamExt as _, stream::BoxStream};
 use sqlx::SqliteExecutor;
 use tokio::task::block_in_place;
 
-use crate::{TrackFileResolver, TrackId};
+use crate::{Track, TrackFileResolver, TrackId};
 
 #[derive(Debug)]
 pub enum TrackFileIssue {
@@ -111,6 +111,53 @@ pub(crate) async fn find_missing_track_ids<'a>(
         })
         .try_collect()
         .await
+}
+
+/// A track whose file is missing.
+#[derive(Debug, Clone)]
+pub struct MissingTrack {
+    pub id: TrackId,
+
+    /// The track path in the database.
+    pub path: String,
+
+    pub artist: Option<String>,
+    pub title: Option<String>,
+}
+
+/// Loads a missing track.
+///
+/// Returns `None` if the track has been deleted concurrently or has no path.
+pub(crate) async fn try_load_missing_track(
+    executor: impl SqliteExecutor<'_>,
+    id: TrackId,
+) -> sqlx::Result<Option<(MissingTrack, Track)>> {
+    let Some(track) = Track::try_load(executor, id).await? else {
+        return Ok(None);
+    };
+    let Some(path) = track.path.clone() else {
+        return Ok(None);
+    };
+    let missing = MissingTrack {
+        id,
+        path,
+        artist: track.artist.clone(),
+        title: track.title.clone(),
+    };
+    Ok(Some((missing, track)))
+}
+
+/// Checks if the file of a track is missing.
+///
+/// Same semantics as [`find_missing_track_ids()`]. Blocking file I/O.
+pub(crate) fn is_track_file_missing(resolver: &TrackFileResolver, db_path: &str) -> bool {
+    let Ok(mut file_path) = resolver.resolve(db_path) else {
+        return false;
+    };
+    matches!(
+        check_file_exists(&mut HashMap::new(), &mut file_path),
+        Ok(false)
+    )
 }
 
 fn check_file_exists(

@@ -9,18 +9,18 @@ use anyhow::{Context as _, ensure};
 use sqlx::SqlitePool;
 use tokio::task::block_in_place;
 
-use crate::{Track, TrackFileResolver, TrackId, backup_database, batch::find_missing_track_ids};
+use crate::{
+    TrackFileResolver, backup_database,
+    batch::{
+        MissingTrack, find_missing_track_ids,
+        find_track_file_issues::{is_track_file_missing, try_load_missing_track},
+    },
+};
 
 /// A deleted track.
 #[derive(Debug, Clone)]
 pub struct DeletedTrack {
-    pub id: TrackId,
-
-    /// The track path in the database.
-    pub path: String,
-
-    pub artist: Option<String>,
-    pub title: Option<String>,
+    pub track: MissingTrack,
 
     /// Number of removed playlist entries.
     pub playlist_entry_count: u64,
@@ -57,27 +57,17 @@ pub async fn delete_missing_tracks(
         // A backup cannot be created within a transaction.
         backup_database(pool, backup_file_path)
             .await
-            .context("backup database")?;
-        log::info!(
-            "Backed up database into \"{backup_file_path}\"",
-            backup_file_path = backup_file_path.display()
-        );
+            .context("back up database")?;
     }
     let mut tx = pool.begin().await?;
     let mut deleted = Vec::with_capacity(missing_ids.len());
     for id in missing_ids {
-        let Some(track) = Track::try_load(&mut *tx, id).await? else {
-            // Deleted concurrently.
+        let Some((missing, track)) = try_load_missing_track(&mut *tx, id).await? else {
             continue;
         };
-        let Some(path) = track.path else {
-            continue;
-        };
+        let path = &missing.path;
         // The file might have reappeared in the meantime.
-        let file_exists = resolver
-            .resolve(&path)
-            .is_ok_and(|file_path| block_in_place(|| file_path.try_exists().unwrap_or(true)));
-        if file_exists {
+        if !block_in_place(|| is_track_file_missing(resolver, path)) {
             log::info!("Keeping track {id}, its file \"{path}\" is no longer missing");
             continue;
         }
@@ -95,7 +85,7 @@ pub async fn delete_missing_tracks(
         .rows_affected();
         let result = sqlx::query(r#"DELETE FROM "Track" WHERE "id"=?1 AND "path"=?2"#)
             .bind(id)
-            .bind(&path)
+            .bind(path)
             .execute(&mut *tx)
             .await
             .with_context(|| format!("delete track {id}"))?;
@@ -104,10 +94,7 @@ pub async fn delete_missing_tracks(
             "track {id} has been modified concurrently"
         );
         deleted.push(DeletedTrack {
-            id,
-            path,
-            artist: track.artist,
-            title: track.title,
+            track: missing,
             playlist_entry_count,
         });
     }

@@ -19,8 +19,8 @@ use sqlx::{SqliteExecutor, SqlitePool};
 
 use endjine::{
     AlbumArt, DbUuid, FilePath, Historylist, HistorylistEntity, LibraryPath, PerformanceData,
-    Playlist, PlaylistEntity, PreparelistEntity, Smartlist, Track, TrackFileResolver,
-    UnixTimestamp, batch, open_database, resolve_playlist_track_refs_from_file_paths,
+    Playlist, PlaylistEntity, PreparelistEntity, Smartlist, Track, TrackFileResolver, batch,
+    new_backup_file_path, open_database, resolve_playlist_track_refs_from_file_paths,
 };
 
 /// Default log level for debug builds.
@@ -341,7 +341,7 @@ async fn main() -> anyhow::Result<()> {
         }) => {
             let resolver = music_dir.track_file_resolver(library_path)?;
             let backup_file_path = (!dry_run && !no_backup)
-                .then(|| backup_file_path(&db_file_path.to_path()))
+                .then(|| new_backup_file_path(&db_file_path.to_path()))
                 .transpose()?;
             delete_missing_tracks(&pool, &resolver, backup_file_path.as_deref(), dry_run).await?;
         }
@@ -521,30 +521,22 @@ async fn relocate_missing_tracks(
     dry_run: bool,
 ) -> anyhow::Result<()> {
     log::info!("Track: Relocating missing files...");
-    let summary = batch::relocate_missing_tracks(
-        pool,
-        resolver,
-        base_dir,
-        &batch::RELOCATION_MATCH_THRESHOLDS,
-        dry_run,
-    )
-    .await
-    .context("relocate missing tracks")?;
-    let mut counts = [0usize; 5];
+    let summary = batch::relocate_missing_tracks(pool, resolver, base_dir, dry_run)
+        .await
+        .context("relocate missing tracks")?;
+    let mut relocated = 0;
+    let mut conflicting = 0;
+    let mut ambiguous = 0;
+    let mut unmatched = 0;
+    let mut unmatchable = 0;
     for batch::RelocatedTrack { track, outcome } in &summary.tracks {
-        let batch::MissingTrack {
-            id,
-            path,
-            artist,
-            title,
-        } = track;
-        let artist = artist.as_deref().unwrap_or_default();
-        let title = title.as_deref().unwrap_or_default();
+        let batch::MissingTrack { id, path, .. } = track;
+        let artist_title = artist_title(track);
         match outcome {
             batch::RelocationOutcome::Relocated { file, score } => {
-                counts[0] += 1;
+                relocated += 1;
                 log::info!(
-                    "Track: Relocating track {id} \"{artist} - {title}\" from \"{path}\" to \"{new_path}\" (score {score:.2})",
+                    "Track: Relocating track {id} \"{artist_title}\" from \"{path}\" to \"{new_path}\" (score {score:.2})",
                     new_path = file.track_path
                 );
             }
@@ -553,16 +545,16 @@ async fn relocate_missing_tracks(
                 score,
                 other_track_ids,
             } => {
-                counts[1] += 1;
+                conflicting += 1;
                 log::warn!(
-                    "Track: Not relocating track {id} \"{artist} - {title}\" with path \"{path}\": \"{new_path}\" (score {score:.2}) also matches track(s) {other_track_ids:?}",
+                    "Track: Not relocating track {id} \"{artist_title}\" with path \"{path}\": \"{new_path}\" (score {score:.2}) also matches track(s) {other_track_ids:?}",
                     new_path = file.track_path
                 );
             }
             batch::RelocationOutcome::Ambiguous { candidates } => {
-                counts[2] += 1;
+                ambiguous += 1;
                 log::warn!(
-                    "Track: Not relocating track {id} \"{artist} - {title}\" with path \"{path}\": Ambiguous candidates {candidates}",
+                    "Track: Not relocating track {id} \"{artist_title}\" with path \"{path}\": Ambiguous candidates {candidates}",
                     candidates = candidates
                         .iter()
                         .map(|(file, score)| format!("\"{}\" ({score:.2})", file.track_path))
@@ -571,20 +563,19 @@ async fn relocate_missing_tracks(
                 );
             }
             batch::RelocationOutcome::Unmatched => {
-                counts[3] += 1;
+                unmatched += 1;
                 log::info!(
-                    "Track: No file found for track {id} \"{artist} - {title}\" with path \"{path}\""
+                    "Track: No file found for track {id} \"{artist_title}\" with path \"{path}\""
                 );
             }
             batch::RelocationOutcome::Unmatchable => {
-                counts[4] += 1;
+                unmatchable += 1;
                 log::info!(
                     "Track: Insufficient metadata of track {id} with path \"{path}\" for relocation"
                 );
             }
         }
     }
-    let [relocated, conflicting, ambiguous, unmatched, unmatchable] = counts;
     let missing = summary.tracks.len();
     let unreferenced = summary.unreferenced_file_count;
     let unreadable = summary.unreadable_file_count;
@@ -611,17 +602,14 @@ async fn delete_missing_tracks(
         .context("delete missing tracks")?;
     let verb = if dry_run { "Would delete" } else { "Deleted" };
     for batch::DeletedTrack {
-        id,
-        path,
-        artist,
-        title,
+        track,
         playlist_entry_count,
     } in &deleted
     {
-        let artist = artist.as_deref().unwrap_or_default();
-        let title = title.as_deref().unwrap_or_default();
+        let batch::MissingTrack { id, path, .. } = track;
+        let artist_title = artist_title(track);
         log::info!(
-            "Track: {verb} track {id} \"{artist} - {title}\" with path \"{path}\" and {playlist_entry_count} playlist entr(y/ies)"
+            "Track: {verb} track {id} \"{artist_title}\" with path \"{path}\" and {playlist_entry_count} playlist entr(y/ies)"
         );
     }
     let count = deleted.len();
@@ -636,29 +624,10 @@ async fn delete_missing_tracks(
     Ok(())
 }
 
-/// A new timestamped file next to the database file.
-///
-/// The timestamp only has a resolution of seconds. A numeric suffix is
-/// appended if a backup file with that timestamp already exists, because
-/// the backup would fail otherwise.
-fn backup_file_path(db_file_path: &Path) -> anyhow::Result<PathBuf> {
-    let mut backup_file_name = db_file_path
-        .file_name()
-        .context("missing database file name")?
-        .to_os_string();
-    backup_file_name.push(format!(
-        ".backup-{timestamp}",
-        timestamp = UnixTimestamp::now().seconds_since_epoch_origin
-    ));
-    let mut backup_file_path = db_file_path.with_file_name(&backup_file_name);
-    let mut suffix = 0_u32;
-    while backup_file_path.try_exists().context("check backup file")? {
-        suffix += 1;
-        let mut unique_file_name = backup_file_name.clone();
-        unique_file_name.push(format!("-{suffix}"));
-        backup_file_path = db_file_path.with_file_name(unique_file_name);
-    }
-    Ok(backup_file_path)
+fn artist_title(track: &batch::MissingTrack) -> String {
+    let artist = track.artist.as_deref().unwrap_or_default();
+    let title = track.title.as_deref().unwrap_or_default();
+    format!("{artist} - {title}")
 }
 
 async fn performance_data_delete_orphaned(pool: &SqlitePool) {

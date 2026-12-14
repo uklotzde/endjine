@@ -34,8 +34,9 @@ pub(crate) use self::local::{
     LocalPlaylistItem, LocalTrack, load_local_playlist, load_local_playlist_keys, load_local_tracks,
 };
 
-pub use crate::track_matching::MatchThresholds;
-pub(crate) use crate::track_matching::{MatchOutcome, TrackMetadata, select_best_match};
+pub(crate) use crate::track_matching::{
+    MatchOutcome, MatchThresholds, TrackMetadata, select_best_match,
+};
 
 mod merge;
 pub use self::merge::{MergeConflict, Side};

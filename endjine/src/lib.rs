@@ -34,7 +34,7 @@ mod changelog;
 pub use self::changelog::{ChangeLog, ChangeLogId};
 
 mod database;
-pub use self::database::{backup_database, open_database, optimize_database};
+pub use self::database::{backup_database, new_backup_file_path, open_database, optimize_database};
 
 mod db_id;
 
@@ -115,6 +115,8 @@ pub use self::track::{
     )
 )]
 mod track_matching;
+#[cfg(any(feature = "batch", feature = "playlist-sync"))]
+pub use self::track_matching::MatchThresholds;
 
 mod unix_timestamp;
 pub use self::unix_timestamp::UnixTimestamp;

@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: The endjine authors
 // SPDX-License-Identifier: MPL-2.0
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use sqlx::{SqliteExecutor, SqlitePool};
 
-use crate::{DbUuid, Information};
+use crate::{DbUuid, Information, UnixTimestamp};
 
 pub async fn open_database(
     file_path: impl AsRef<Path>,
@@ -54,7 +54,33 @@ pub async fn backup_database(pool: &SqlitePool, file_path: &Path) -> anyhow::Res
         .bind(file_path)
         .execute(pool)
         .await?;
+    log::info!("Backed up database into \"{file_path}\"");
     Ok(())
+}
+
+/// A new timestamped file next to the database file.
+///
+/// The timestamp only has a resolution of seconds. A numeric suffix is
+/// appended if a backup file with that timestamp already exists, because
+/// the backup would fail otherwise.
+pub fn new_backup_file_path(db_file_path: &Path) -> anyhow::Result<PathBuf> {
+    let mut backup_file_name = db_file_path
+        .file_name()
+        .context("missing database file name")?
+        .to_os_string();
+    backup_file_name.push(format!(
+        ".backup-{timestamp}",
+        timestamp = UnixTimestamp::now().seconds_since_epoch_origin
+    ));
+    let mut backup_file_path = db_file_path.with_file_name(&backup_file_name);
+    let mut suffix = 0_u32;
+    while backup_file_path.try_exists().context("check backup file")? {
+        suffix += 1;
+        let mut unique_file_name = backup_file_name.clone();
+        unique_file_name.push(format!("-{suffix}"));
+        backup_file_path = db_file_path.with_file_name(unique_file_name);
+    }
+    Ok(backup_file_path)
 }
 
 /// Checks if a table exists in the database.

@@ -10,10 +10,10 @@ use clap::{Args, Subcommand, ValueEnum};
 use sqlx::SqlitePool;
 
 use endjine::{
-    LibraryPath, Playlist,
+    LibraryPath, MatchThresholds, Playlist,
     playlist_sync::{
-        InitialSync, MappingStore, MatchThresholds, Side, SyncParams, SyncReport, SyncState,
-        UnpairedTrack, local_track_key,
+        InitialSync, MappingStore, Side, SyncParams, SyncReport, SyncState, UnpairedTrack,
+        local_track_key,
     },
     spotify::{
         DEFAULT_REDIRECT_PORT, SpotifyClient, login as login_spotify, parse_spotify_id,
@@ -21,7 +21,7 @@ use endjine::{
     },
 };
 
-use crate::{MusicDirArgs, backup_file_path};
+use crate::MusicDirArgs;
 
 #[derive(Debug, Args)]
 pub(crate) struct SpotifyArgs {
@@ -328,7 +328,7 @@ async fn sync(
     let client = SpotifyClient::new(args.token_file()?)?;
 
     let backup_file_path = (*apply && !no_backup)
-        .then(|| backup_file_path(db_file_path))
+        .then(|| endjine::new_backup_file_path(db_file_path))
         .transpose()?;
     let thresholds = MatchThresholds {
         accept: *min_score,
