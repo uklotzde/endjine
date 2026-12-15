@@ -556,6 +556,11 @@ async fn update_track_paths(pool: &SqlitePool, tracks: &[RelocatedTrack]) -> any
             "path of track {id} has been modified concurrently or file \"{path}\" is already referenced",
             id = track.id
         );
+        log::info!(
+            "Relocated track {id} from \"{old_path}\" to \"{path}\"",
+            id = track.id,
+            old_path = track.path
+        );
     }
     tx.commit().await?;
     Ok(())
