@@ -315,8 +315,9 @@ impl TrackFileResolver {
         let path_in_music_dir = file_path
             .strip_prefix(music_dir)
             .ok()
-            .and_then(|path| RelativePath::from_path(path).ok())
-            .map(RelativePath::normalize)
+            // Converts platform-specific separators, unlike `RelativePath::from_path()`.
+            .and_then(|path| RelativePathBuf::from_path(path).ok())
+            .map(|path| path.normalize())
             .filter(|path| {
                 path.components()
                     .next()
