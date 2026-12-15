@@ -62,11 +62,11 @@ enum Command {
     /// Import playlist from M3U file.
     ImportPlaylist(ImportPlaylistArgs),
     /// Delete all empty playlists.
-    DeleteEmptyPlaylists,
+    DeleteEmptyPlaylists(DryRunArgs),
     /// Purge all album art for re-import.
-    PurgeAlbumArt,
+    PurgeAlbumArt(DryRunArgs),
     /// Purge cruft from the database.
-    Housekeeping,
+    Housekeeping(DryRunArgs),
     /// Optimize the database.
     Optimize,
     /// Export cue points and loops as tags into the comment of the audio files.
@@ -216,7 +216,18 @@ enum ImportPlaylistMode {
 }
 
 #[derive(Debug, Parser)]
+struct DryRunArgs {
+    /// Report what would be changed without modifying anything.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Parser)]
 struct ImportPlaylistArgs {
+    /// Report what would be imported without modifying anything.
+    #[arg(long)]
+    dry_run: bool,
+
     /// M3U file path.
     ///
     /// Optional. Defaults to reading from stdin instead of a file.
@@ -380,13 +391,14 @@ async fn main() -> anyhow::Result<()> {
                 .transpose()?;
             delete_missing_tracks(&pool, &resolver, backup_file_path.as_deref(), dry_run).await?;
         }
-        Command::DeleteEmptyPlaylists => {
-            playlist_delete_empty(&pool).await;
+        Command::DeleteEmptyPlaylists(DryRunArgs { dry_run }) => {
+            playlist_delete_empty(&pool, dry_run).await;
         }
-        Command::PurgeAlbumArt => {
-            album_art_purge_images(&pool).await;
+        Command::PurgeAlbumArt(DryRunArgs { dry_run }) => {
+            album_art_purge_images(&pool, dry_run).await;
         }
         Command::ImportPlaylist(ImportPlaylistArgs {
+            dry_run,
             playlist_path,
             mode,
             m3u_file,
@@ -408,24 +420,29 @@ async fn main() -> anyhow::Result<()> {
                 Cow::Borrowed("stdin")
             };
             log::info!("Importing M3U playlist from {source}");
-            if let Err(err) = import_playlist_from_m3u_file(
-                &pool,
-                *info.uuid(),
-                &library_path,
-                &playlist_path,
-                mode,
-                m3u_file.as_deref(),
-                m3u_base_path.as_deref(),
-            )
-            .await
-            {
+            let result = async {
+                let track_file_paths = read_track_file_paths_from_m3u_file(
+                    m3u_file.as_deref(),
+                    m3u_base_path.as_deref(),
+                )?;
+                import_playlist_from_track_file_paths(
+                    &pool,
+                    *info.uuid(),
+                    &library_path,
+                    &playlist_path,
+                    mode,
+                    track_file_paths,
+                    dry_run,
+                )
+                .await
+            }
+            .await;
+            if let Err(err) = result {
                 bail!("Failed to import M3U playlist from {source}: {err:#}");
             }
         }
-        Command::Housekeeping => {
-            performance_data_delete_orphaned(&pool).await;
-            track_reset_unused_default_album_art(&pool).await;
-            album_art_delete_unused(&pool).await;
+        Command::Housekeeping(DryRunArgs { dry_run }) => {
+            housekeeping(&pool, dry_run).await?;
         }
         Command::Optimize => {
             optimize_database(&pool).await;
@@ -753,12 +770,55 @@ fn artist_title(track: &batch::MissingTrack) -> String {
     format!("{artist} - {title}")
 }
 
-async fn performance_data_delete_orphaned(pool: &SqlitePool) {
+/// Purges cruft from the database within a single transaction.
+///
+/// Failed steps are logged and skipped.
+async fn housekeeping(pool: &SqlitePool, dry_run: bool) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await.context("begin transaction")?;
+    performance_data_delete_orphaned(&mut *tx, dry_run).await;
+    track_reset_unused_default_album_art(&mut *tx, dry_run).await;
+    album_art_delete_unused(&mut *tx, dry_run).await;
+    finish_transaction(tx, dry_run)
+        .await
+        .context("finish transaction")?;
+    log_dry_run(dry_run);
+    Ok(())
+}
+
+/// Commits the transaction, or rolls it back in a dry run.
+async fn finish_transaction(
+    tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    dry_run: bool,
+) -> sqlx::Result<()> {
+    if dry_run {
+        tx.rollback().await
+    } else {
+        tx.commit().await
+    }
+}
+
+fn log_dry_run(dry_run: bool) {
+    if dry_run {
+        log::info!("Dry run: nothing has been modified, omit --dry-run to apply the changes");
+    }
+}
+
+/// Past tense of a modification, or its conditional form in a dry run.
+const fn modified_label(
+    dry_run: bool,
+    past: &'static str,
+    conditional: &'static str,
+) -> &'static str {
+    if dry_run { conditional } else { past }
+}
+
+async fn performance_data_delete_orphaned(executor: impl SqliteExecutor<'_>, dry_run: bool) {
     log::info!("PerformanceData: Deleting orphaned...");
-    match PerformanceData::delete_orphaned(pool).await {
+    match PerformanceData::delete_orphaned(executor).await {
         Ok(rows_affected) => {
             if rows_affected > 0 {
-                log::info!("PerformanceData: Deleted {rows_affected} orphaned row(s)");
+                let deleted = modified_label(dry_run, "Deleted", "Would delete");
+                log::info!("PerformanceData: {deleted} {rows_affected} orphaned row(s)");
             } else {
                 log::info!("PerformanceData: No orphaned rows found");
             }
@@ -769,13 +829,14 @@ async fn performance_data_delete_orphaned(pool: &SqlitePool) {
     }
 }
 
-async fn track_reset_unused_default_album_art(executor: impl SqliteExecutor<'_>) {
+async fn track_reset_unused_default_album_art(executor: impl SqliteExecutor<'_>, dry_run: bool) {
     log::info!("Track: Resetting unused default album art...");
     match Track::reset_unused_default_album_art(executor).await {
         Ok(rows_affected) => {
             if rows_affected > 0 {
+                let reset = modified_label(dry_run, "Reset", "Would reset");
                 log::info!(
-                    "Track: Reset {rows_affected} row(s) with unused default album art \"{}\"",
+                    "Track: {reset} {rows_affected} row(s) with unused default album art \"{}\"",
                     Track::DEFAULT_ALBUM_ART
                 );
             } else {
@@ -788,12 +849,13 @@ async fn track_reset_unused_default_album_art(executor: impl SqliteExecutor<'_>)
     }
 }
 
-async fn album_art_delete_unused(pool: &SqlitePool) {
+async fn album_art_delete_unused(executor: impl SqliteExecutor<'_>, dry_run: bool) {
     log::info!("AlbumArt: Deleting unused...");
-    match AlbumArt::delete_unused(pool).await {
+    match AlbumArt::delete_unused(executor).await {
         Ok(rows_affected) => {
             if rows_affected > 0 {
-                log::info!("AlbumArt: Deleted {rows_affected} unused row(s)");
+                let deleted = modified_label(dry_run, "Deleted", "Would delete");
+                log::info!("AlbumArt: {deleted} {rows_affected} unused row(s)");
             } else {
                 log::info!("AlbumArt: No unused found");
             }
@@ -804,11 +866,13 @@ async fn album_art_delete_unused(pool: &SqlitePool) {
     }
 }
 
-async fn album_art_purge_images(pool: &SqlitePool) {
+async fn album_art_purge_images(pool: &SqlitePool, dry_run: bool) {
     log::info!("AlbumArt: Purging images...");
-    match purge_album_art_in_transaction(pool).await {
+    match purge_album_art_in_transaction(pool, dry_run).await {
         Ok(purged_count) => {
-            log::info!("AlbumArt: Purged {purged_count} image(s)");
+            let purged = modified_label(dry_run, "Purged", "Would purge");
+            log::info!("AlbumArt: {purged} {purged_count} image(s)");
+            log_dry_run(dry_run);
         }
         Err(err) => {
             log::warn!("AlbumArt: Purging of images aborted with error: {err}");
@@ -816,18 +880,20 @@ async fn album_art_purge_images(pool: &SqlitePool) {
     }
 }
 
-async fn purge_album_art_in_transaction(pool: &SqlitePool) -> sqlx::Result<u64> {
+async fn purge_album_art_in_transaction(pool: &SqlitePool, dry_run: bool) -> sqlx::Result<u64> {
     let mut tx = pool.begin().await?;
     let purged_count = batch::purge_album_art(&mut tx).await?;
-    tx.commit().await?;
+    finish_transaction(tx, dry_run).await?;
     Ok(purged_count)
 }
 
-async fn playlist_delete_empty(pool: &SqlitePool) {
+async fn playlist_delete_empty(pool: &SqlitePool, dry_run: bool) {
     log::info!("Playlist: Deleting empty...");
-    match delete_empty_playlists_in_transaction(pool).await {
+    match delete_empty_playlists_in_transaction(pool, dry_run).await {
         Ok(deleted_count) => {
-            log::info!("Playlist: Deleted {deleted_count} empty");
+            let deleted = modified_label(dry_run, "Deleted", "Would delete");
+            log::info!("Playlist: {deleted} {deleted_count} empty");
+            log_dry_run(dry_run);
         }
         Err(err) => {
             log::warn!("Playlist: Failed to delete empty: {err}");
@@ -835,10 +901,13 @@ async fn playlist_delete_empty(pool: &SqlitePool) {
     }
 }
 
-async fn delete_empty_playlists_in_transaction(pool: &SqlitePool) -> sqlx::Result<u64> {
+async fn delete_empty_playlists_in_transaction(
+    pool: &SqlitePool,
+    dry_run: bool,
+) -> sqlx::Result<u64> {
     let mut tx = pool.begin().await?;
     let deleted_count = Playlist::delete_all_empty(&mut tx).await?;
-    tx.commit().await?;
+    finish_transaction(tx, dry_run).await?;
     Ok(deleted_count)
 }
 
@@ -896,15 +965,11 @@ fn m3u_entry_to_file_path(entry: &m3u::Entry) -> anyhow::Result<Cow<'_, Path>> {
     }
 }
 
-async fn import_playlist_from_m3u_file(
-    pool: &SqlitePool,
-    local_db_uuid: DbUuid,
-    library_path: &LibraryPath,
-    playlist_path: &str,
-    mode: ImportPlaylistMode,
+/// Reads the track file paths from an M3U file or stdin.
+fn read_track_file_paths_from_m3u_file(
     m3u_file_path: Option<&Path>,
     m3u_base_path: Option<&Path>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<FilePath<'static>>> {
     let m3u_base_path = m3u_base_path.or_else(|| m3u_file_path.and_then(Path::parent));
     if let Some(m3u_base_path) = m3u_base_path {
         log::info!(
@@ -919,16 +984,7 @@ async fn import_playlist_from_m3u_file(
         "Imported {count} track file path(s) from M3U playlist",
         count = track_file_paths.len()
     );
-
-    import_playlist_from_track_file_paths(
-        pool,
-        local_db_uuid,
-        library_path,
-        playlist_path,
-        mode,
-        track_file_paths,
-    )
-    .await
+    Ok(track_file_paths)
 }
 
 async fn import_playlist_from_track_file_paths(
@@ -938,6 +994,7 @@ async fn import_playlist_from_track_file_paths(
     playlist_path: &str,
     mode: ImportPlaylistMode,
     track_file_paths: impl IntoIterator<Item = FilePath<'_>>,
+    dry_run: bool,
 ) -> anyhow::Result<()> {
     let track_refs = resolve_playlist_track_refs_from_file_paths(
         pool,
@@ -984,7 +1041,9 @@ async fn import_playlist_from_track_file_paths(
             ignored_count = ignored_track_refs.len()
         );
     }
-    tx.commit().await.map_err(Into::into)
+    finish_transaction(tx, dry_run).await?;
+    log_dry_run(dry_run);
+    Ok(())
 }
 
 async fn restore_cues_and_loops_in_transaction(
