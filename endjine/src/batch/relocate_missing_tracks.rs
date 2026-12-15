@@ -37,11 +37,11 @@ const AUDIO_FILE_EXTENSIONS: &[&str] = &[
     "aac", "aif", "aiff", "alac", "flac", "m4a", "mp3", "mp4", "ogg", "opus", "wav",
 ];
 
-/// Thresholds for accepting a file as the replacement of a missing track.
+/// Default thresholds for accepting a file as the replacement of a missing track.
 ///
 /// Stricter than for pairing playlist entries, because moving a track to
 /// the file of a different version would go unnoticed.
-const RELOCATION_MATCH_THRESHOLDS: MatchThresholds = MatchThresholds {
+pub const RELOCATION_MATCH_THRESHOLDS: MatchThresholds = MatchThresholds {
     accept: 0.95,
     margin: 0.05,
     candidate: 0.6,
@@ -122,8 +122,8 @@ pub struct RelocateMissingTracksSummary {
 /// Missing tracks are matched by their metadata against audio files in the
 /// base directory and its subdirectories that are not referenced by any
 /// track. Files that are already referenced are never used, even if they
-/// match better. The thresholds for matching are stricter than for
-/// synchronizing playlists. Only unambiguous matches are relocated, and
+/// match better. The default [`RELOCATION_MATCH_THRESHOLDS`] are stricter
+/// than for synchronizing playlists. Only unambiguous matches are relocated, and
 /// only if the file is neither matched by another missing track nor a
 /// candidate of an ambiguous match. The path, file name, file type, and file
 /// size of relocated tracks are updated in a single, exclusive transaction.
@@ -143,9 +143,16 @@ pub async fn relocate_missing_tracks(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
     base_dir: &Path,
+    thresholds: &MatchThresholds,
     backup_file_path: Option<&Path>,
     dry_run: bool,
 ) -> anyhow::Result<RelocateMissingTracksSummary> {
+    ensure!(
+        (0.0..=1.0).contains(&thresholds.accept)
+            && (0.0..=1.0).contains(&thresholds.margin)
+            && (0.0..=1.0).contains(&thresholds.candidate),
+        "match thresholds must be in the range [0, 1]: {thresholds:?}"
+    );
     let missing = find_missing_tracks(pool, resolver).await?;
     log::info!("Found {count} missing track file(s)", count = missing.len());
     if missing.is_empty() {
@@ -174,7 +181,7 @@ pub async fn relocate_missing_tracks(
         .map(|(track, file_bytes, metadata)| {
             let outcome = metadata
                 .is_matchable()
-                .then(|| index.find(&metadata, &RELOCATION_MATCH_THRESHOLDS));
+                .then(|| index.find(&metadata, thresholds));
             (track, file_bytes, outcome)
         })
         .collect::<Vec<_>>();

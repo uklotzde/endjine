@@ -18,9 +18,10 @@ use log::LevelFilter;
 use sqlx::{SqliteExecutor, SqlitePool};
 
 use endjine::{
-    AlbumArt, DbUuid, FilePath, Historylist, HistorylistEntity, LibraryPath, PerformanceData,
-    Playlist, PlaylistEntity, PreparelistEntity, Smartlist, Track, TrackFileResolver, batch,
-    new_backup_file_path, open_database, resolve_playlist_track_refs_from_file_paths,
+    AlbumArt, DbUuid, FilePath, Historylist, HistorylistEntity, LibraryPath, MatchThresholds,
+    PerformanceData, Playlist, PlaylistEntity, PreparelistEntity, Smartlist, Track,
+    TrackFileResolver, batch, new_backup_file_path, open_database,
+    resolve_playlist_track_refs_from_file_paths,
 };
 
 /// Default log level for debug builds.
@@ -48,7 +49,8 @@ enum Command {
     /// that are not referenced by the database yet. Only unambiguous matches
     /// are relocated, and only if no other missing track matches the same file.
     /// Relocated tracks whose file size has changed are marked for reanalysis
-    /// and metadata import by Engine DJ.
+    /// and metadata import by Engine DJ. Tracks that could not be relocated
+    /// are listed at the end with the scores of their potential candidates.
     RelocateMissingTracks(RelocateMissingTracksArgs),
     /// Delete tracks whose files are missing.
     ///
@@ -124,6 +126,13 @@ struct RelocateMissingTracksArgs {
     /// if --music-dir is given.
     #[arg(long)]
     base_dir: PathBuf,
+
+    /// Minimum score in the range [0, 1] for accepting a match automatically.
+    ///
+    /// Lower values relocate more tracks, but risk relocating tracks to the
+    /// file of a different version, e.g. a remix or a live recording.
+    #[arg(long, default_value_t = batch::RELOCATION_MATCH_THRESHOLDS.accept, value_parser = parse_score)]
+    min_score: f64,
 
     /// Don't create a backup of the database before relocating tracks.
     #[arg(long, conflicts_with = "dry_run")]
@@ -334,11 +343,19 @@ async fn main() -> anyhow::Result<()> {
         Command::RelocateMissingTracks(RelocateMissingTracksArgs {
             dry_run,
             base_dir,
+            min_score,
             no_backup,
             music_dir,
         }) => {
             let resolver = music_dir.track_file_resolver(library_path)?;
             let base_dir = path::absolute(&base_dir).context("base directory")?;
+            let defaults = batch::RELOCATION_MATCH_THRESHOLDS;
+            let thresholds = MatchThresholds {
+                accept: min_score,
+                // Report near misses below a lowered minimum score as candidates.
+                candidate: defaults.candidate.min(min_score),
+                ..defaults
+            };
             let backup_file_path = (!dry_run && !no_backup)
                 .then(|| new_backup_file_path(&db_file_path.to_path()))
                 .transpose()?;
@@ -346,6 +363,7 @@ async fn main() -> anyhow::Result<()> {
                 &pool,
                 &resolver,
                 &base_dir,
+                &thresholds,
                 backup_file_path.as_deref(),
                 dry_run,
             )
@@ -535,20 +553,33 @@ async fn relocate_missing_tracks(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
     base_dir: &Path,
+    thresholds: &MatchThresholds,
     backup_file_path: Option<&Path>,
     dry_run: bool,
 ) -> anyhow::Result<()> {
-    log::info!("Track: Relocating missing files...");
-    let summary =
-        batch::relocate_missing_tracks(pool, resolver, base_dir, backup_file_path, dry_run)
-            .await
-            .context("relocate missing tracks")?;
+    log::info!(
+        "Track: Relocating missing files with minimum score {min_score:.2}...",
+        min_score = thresholds.accept
+    );
+    let summary = batch::relocate_missing_tracks(
+        pool,
+        resolver,
+        base_dir,
+        thresholds,
+        backup_file_path,
+        dry_run,
+    )
+    .await
+    .context("relocate missing tracks")?;
     let mut relocated = 0;
     let mut reanalyze_count = 0;
     let mut conflicting = 0;
     let mut ambiguous = 0;
     let mut unmatched = 0;
     let mut unmatchable = 0;
+    // Tracks that have not been relocated with a description of their outcome
+    // and the best candidate score, if any.
+    let mut not_relocated = Vec::new();
     for batch::RelocatedTrack { track, outcome } in &summary.tracks {
         let batch::MissingTrack { id, path, .. } = track;
         let artist_title = artist_title(track);
@@ -569,41 +600,31 @@ async fn relocate_missing_tracks(
                     "Track: Relocating track {id} \"{artist_title}\" from \"{path}\" to \"{new_path}\" (score {score:.2}{reanalyze_label})",
                     new_path = file.track_path
                 );
+                continue;
             }
-            batch::RelocationOutcome::Conflict {
-                file,
-                score,
-                other_track_ids,
-            } => {
-                conflicting += 1;
-                log::warn!(
-                    "Track: Not relocating track {id} \"{artist_title}\" with path \"{path}\": \"{new_path}\" (score {score:.2}) also matches track(s) {other_track_ids:?}",
-                    new_path = file.track_path
-                );
-            }
-            batch::RelocationOutcome::Ambiguous { candidates } => {
-                ambiguous += 1;
-                log::warn!(
-                    "Track: Not relocating track {id} \"{artist_title}\" with path \"{path}\": Ambiguous candidates {candidates}",
-                    candidates = candidates
-                        .iter()
-                        .map(|(file, score)| format!("\"{}\" ({score:.2})", file.track_path))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            }
-            batch::RelocationOutcome::Unmatched => {
-                unmatched += 1;
-                log::info!(
-                    "Track: No file found for track {id} \"{artist_title}\" with path \"{path}\""
-                );
-            }
-            batch::RelocationOutcome::Unmatchable => {
-                unmatchable += 1;
-                log::info!(
-                    "Track: Insufficient metadata of track {id} with path \"{path}\" for relocation"
-                );
-            }
+            batch::RelocationOutcome::Conflict { .. } => conflicting += 1,
+            batch::RelocationOutcome::Ambiguous { .. } => ambiguous += 1,
+            batch::RelocationOutcome::Unmatched => unmatched += 1,
+            batch::RelocationOutcome::Unmatchable => unmatchable += 1,
+        }
+        let (reason, best_score) = not_relocated_reason(outcome, thresholds);
+        not_relocated.push((track, reason, best_score));
+    }
+    if !not_relocated.is_empty() {
+        // Most promising candidates first.
+        not_relocated.sort_by(|(_, _, lhs), (_, _, rhs)| {
+            rhs.unwrap_or(-1.0).total_cmp(&lhs.unwrap_or(-1.0))
+        });
+        log::warn!(
+            "Track: {count} missing track(s) not relocated:",
+            count = not_relocated.len()
+        );
+        for (track, reason, _) in &not_relocated {
+            let batch::MissingTrack { id, path, .. } = track;
+            log::warn!(
+                "Track: - {id} \"{artist_title}\" with path \"{path}\": {reason}",
+                artist_title = artist_title(track)
+            );
         }
     }
     let missing = summary.tracks.len();
@@ -619,6 +640,67 @@ async fn relocate_missing_tracks(
         "Track: {missing} missing, {relocated} {relocated_label} ({reanalyze_count} to be reanalyzed and reimported), {conflicting} conflicting, {ambiguous} ambiguous, {unmatched} unmatched, {unmatchable} unmatchable; {unreferenced} unreferenced file(s), {unreadable} unreadable, {unreadable_dirs} unreadable director(ies) skipped"
     );
     Ok(())
+}
+
+/// Describes why a track has not been relocated.
+///
+/// Returns the description and the best candidate score, if any.
+fn not_relocated_reason(
+    outcome: &batch::RelocationOutcome,
+    thresholds: &MatchThresholds,
+) -> (String, Option<f64>) {
+    match outcome {
+        batch::RelocationOutcome::Conflict {
+            file,
+            score,
+            other_track_ids,
+        } => {
+            let other_track_ids = other_track_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                format!(
+                    "conflict, candidate \"{new_path}\" ({score:.2}) also matches track(s) {other_track_ids}",
+                    new_path = file.track_path
+                ),
+                Some(*score),
+            )
+        }
+        batch::RelocationOutcome::Ambiguous { candidates } => {
+            let reason = if candidates
+                .iter()
+                .all(|(_, score)| *score < thresholds.accept)
+            {
+                "below minimum score"
+            } else {
+                "ambiguous"
+            };
+            (
+                format!(
+                    "{reason}, candidate(s) {candidates}",
+                    candidates = candidates
+                        .iter()
+                        .map(|(file, score)| format!("\"{}\" ({score:.2})", file.track_path))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                candidates.first().map(|(_, score)| *score),
+            )
+        }
+        batch::RelocationOutcome::Unmatched => (
+            format!(
+                "unmatched, no candidate with score {min_score:.2} or higher",
+                min_score = thresholds.candidate
+            ),
+            None,
+        ),
+        batch::RelocationOutcome::Unmatchable => {
+            ("unmatchable, insufficient metadata".to_owned(), None)
+        }
+        batch::RelocationOutcome::Relocated { .. } => unreachable!("relocated"),
+    }
 }
 
 async fn delete_missing_tracks(
@@ -653,6 +735,16 @@ async fn delete_missing_tracks(
         log::info!("Dry run: nothing has been modified");
     }
     Ok(())
+}
+
+/// Parses a score in the range [0, 1].
+fn parse_score(arg: &str) -> Result<f64, String> {
+    let score = arg.parse::<f64>().map_err(|err| err.to_string())?;
+    if (0.0..=1.0).contains(&score) {
+        Ok(score)
+    } else {
+        Err(format!("{score} is not in the range [0, 1]"))
+    }
 }
 
 fn artist_title(track: &batch::MissingTrack) -> String {

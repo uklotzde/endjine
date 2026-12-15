@@ -21,6 +21,6 @@ pub use self::sync_cues_and_loops::{
 
 mod relocate_missing_tracks;
 pub use self::relocate_missing_tracks::{
-    RelocateMissingTracksSummary, RelocatedTrack, RelocationFile, RelocationOutcome,
-    relocate_missing_tracks,
+    RELOCATION_MATCH_THRESHOLDS, RelocateMissingTracksSummary, RelocatedTrack, RelocationFile,
+    RelocationOutcome, relocate_missing_tracks,
 };
