@@ -83,8 +83,8 @@ pub struct SyncParams<'a> {
     /// in the remote playlist.
     pub search: bool,
 
-    /// Apply the changes. Otherwise only report what would be changed.
-    pub apply: bool,
+    /// Only report what would be changed without modifying the playlists.
+    pub dry_run: bool,
 
     /// Back up the database into this new file before modifying the local playlist.
     ///
@@ -138,7 +138,7 @@ async fn sync<R: RemotePlaylist>(
         local_playlist_path,
         initial,
         preferred,
-        apply,
+        dry_run,
         state_file,
         resolver,
         thresholds,
@@ -195,7 +195,7 @@ async fn sync<R: RemotePlaylist>(
     report.remote_changes = SideChanges::between(&remote_unique_keys, &remote_target_keys);
     entries.fill_report(&mut report, plan.conflicts);
 
-    if !apply {
+    if dry_run {
         return Ok(report);
     }
 

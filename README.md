@@ -48,8 +48,8 @@ cargo run -p endjine-cli --features spotify -- spotify --help
 1. Create an app in the [Spotify developer dashboard](https://developer.spotify.com/dashboard) with
    the redirect URI `http://127.0.0.1:8888/callback`.
 2. `endjine spotify login --client-id <client id>`
-3. `endjine --db-file <m.db> spotify sync --playlist-path "Parent;Child" --spotify-playlist <URL> --initial union`
-   reports what would be changed. Close Engine DJ and add `--apply` to apply the changes. The
+3. `endjine --db-file <m.db> spotify sync --playlist-path "Parent;Child" --spotify-playlist <URL> --initial union --dry-run`
+   reports what would be changed. Close Engine DJ and omit `--dry-run` to apply the changes. The
    database is locked while applying them, which fails if another application is accessing it.
 4. Tracks without a counterpart on the other side remain in place and are listed in the report. Pair
    them with `endjine spotify map --local <file> --spotify <URL>` or exclude them with `--ignore`.

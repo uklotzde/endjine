@@ -80,7 +80,7 @@ enum SpotifyCommand {
     /// stay in place and are reported for manual post-processing, see the
     /// "map" command.
     ///
-    /// Only reports the changes unless --apply is given.
+    /// Engine DJ must be closed, unless --dry-run is given.
     Sync(SyncArgs),
 
     /// Map a local track to a Spotify track manually, or ignore a track.
@@ -159,15 +159,14 @@ struct SyncArgs {
     #[arg(long, value_enum, default_value = "local")]
     prefer: SideArg,
 
-    /// Apply the changes.
+    /// Report what would be changed without modifying the playlists.
     ///
-    /// Otherwise only report what would be changed. Automatic matches
-    /// are stored in any case. Engine DJ must be closed.
+    /// Automatic matches are stored in any case.
     #[arg(long)]
-    apply: bool,
+    dry_run: bool,
 
     /// Don't create a backup of the database before modifying the local playlist.
-    #[arg(long, requires = "apply")]
+    #[arg(long, conflicts_with = "dry_run")]
     no_backup: bool,
 
     /// Don't search Spotify for local tracks that are not in the Spotify playlist.
@@ -285,7 +284,7 @@ async fn sync(
         spotify_playlist,
         initial,
         prefer,
-        apply,
+        dry_run,
         no_backup,
         no_search,
         min_score,
@@ -327,7 +326,7 @@ async fn sync(
     let (mut mappings, mapping_file) = args.load_mappings()?;
     let client = SpotifyClient::new(args.token_file()?)?;
 
-    let backup_file_path = (*apply && !no_backup)
+    let backup_file_path = (!dry_run && !no_backup)
         .then(|| endjine::new_backup_file_path(db_file_path))
         .transpose()?;
     let thresholds = MatchThresholds {
@@ -342,7 +341,7 @@ async fn sync(
         preferred: (*prefer).into(),
         thresholds,
         search: !no_search,
-        apply: *apply,
+        dry_run: *dry_run,
         backup_file_path: backup_file_path.as_deref(),
         state_file: &state_file,
         mapping_file: &mapping_file,
@@ -363,7 +362,7 @@ async fn sync(
         report_file = report_file.display()
     );
     if !report.applied {
-        log::info!("Dry run: nothing has been modified, use --apply to apply the changes");
+        log::info!("Dry run: nothing has been modified, omit --dry-run to apply the changes");
     }
     Ok(())
 }
