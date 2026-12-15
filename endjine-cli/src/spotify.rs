@@ -28,14 +28,14 @@ pub(crate) struct SpotifyArgs {
     /// File with the Spotify access token.
     ///
     /// Optional. Defaults to "spotify/token.json" in the "endjine"
-    /// configuration directory.
+    /// data directory.
     #[arg(long, global = true)]
     token_file: Option<PathBuf>,
 
     /// File with the mappings between local and Spotify tracks.
     ///
     /// Optional. Shared by all playlists. Defaults to "spotify/mappings.json"
-    /// in the "endjine" configuration directory.
+    /// in the "endjine" data directory.
     #[arg(long, global = true)]
     mapping_file: Option<PathBuf>,
 
@@ -53,12 +53,12 @@ impl SpotifyArgs {
     }
 
     fn token_file(&self) -> anyhow::Result<PathBuf> {
-        config_file(self.token_file.as_ref(), "token.json")
+        data_file(self.token_file.as_ref(), "token.json")
     }
 
     /// Loads the mappings and returns them with their file.
     fn load_mappings(&self) -> anyhow::Result<(MappingStore, PathBuf)> {
-        let mapping_file = config_file(self.mapping_file.as_ref(), "mappings.json")?;
+        let mapping_file = data_file(self.mapping_file.as_ref(), "mappings.json")?;
         let mappings = MappingStore::load(&mapping_file).context("load mappings")?;
         Ok((mappings, mapping_file))
     }
@@ -180,7 +180,7 @@ struct SyncArgs {
     /// File with the state of the last synchronization.
     ///
     /// Optional. Defaults to "spotify/playlists/<id>.json" in the "endjine"
-    /// configuration directory.
+    /// data directory.
     #[arg(long)]
     state_file: Option<PathBuf>,
 
@@ -217,18 +217,18 @@ struct MapArgs {
     unmap: bool,
 }
 
-fn config_dir() -> anyhow::Result<PathBuf> {
-    let Some(config_dir) = dirs::config_dir() else {
-        bail!("unknown configuration directory");
+fn data_dir() -> anyhow::Result<PathBuf> {
+    let Some(data_dir) = dirs::data_dir() else {
+        bail!("unknown data directory");
     };
-    Ok(config_dir.join("endjine").join("spotify"))
+    Ok(data_dir.join("endjine").join("spotify"))
 }
 
-/// Returns the given file or the default file in the configuration directory.
-fn config_file(file: Option<&PathBuf>, default: impl AsRef<Path>) -> anyhow::Result<PathBuf> {
+/// Returns the given file or the default file in the data directory.
+fn data_file(file: Option<&PathBuf>, default: impl AsRef<Path>) -> anyhow::Result<PathBuf> {
     match file {
         Some(file) => Ok(file.clone()),
-        None => Ok(config_dir()?.join(default)),
+        None => Ok(data_dir()?.join(default)),
     }
 }
 
@@ -305,7 +305,7 @@ async fn sync(
         bail!("playlist \"{playlist_path}\" not found");
     };
 
-    let state_file = config_file(
+    let state_file = data_file(
         state_file.as_ref(),
         Path::new("playlists").join(format!("{spotify_playlist_id}.json")),
     )?;
