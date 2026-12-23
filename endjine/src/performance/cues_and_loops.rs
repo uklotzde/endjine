@@ -29,7 +29,7 @@ use std::fmt;
 
 use anyhow::{Context as _, bail, ensure};
 
-use super::blob::{Reader, q_compress, q_uncompress, write_count, write_label};
+use super::blob::{Reader, encode_count, q_compress, q_uncompress, write_label};
 
 /// Number of quick cue and loop slots that are used by Engine DJ.
 pub const SLOT_COUNT: usize = 8;
@@ -97,21 +97,17 @@ impl Color {
         let value =
             u32::from_str_radix(hex, 16).with_context(|| format!("invalid hex color \"{hex}\""))?;
         let [alpha, red, green, blue] = value.to_be_bytes();
-        match hex.len() {
-            6 => Ok(Self {
-                alpha: u8::MAX,
-                red,
-                green,
-                blue,
-            }),
-            8 => Ok(Self {
-                alpha,
-                red,
-                green,
-                blue,
-            }),
+        let alpha = match hex.len() {
+            6 => u8::MAX,
+            8 => alpha,
             _ => bail!("invalid hex color \"{hex}\""),
-        }
+        };
+        Ok(Self {
+            alpha,
+            red,
+            green,
+            blue,
+        })
     }
 }
 
@@ -264,17 +260,12 @@ impl CuesAndLoops {
 fn decode_quick_cues(blob: &[u8]) -> anyhow::Result<(Vec<QuickCue>, MainCue)> {
     let data = q_uncompress(blob)?;
     let mut reader = Reader::new(&data);
-    let count = Reader::read_count(reader.read_i64_be()?)?;
+    let count = reader.read_count_be()?;
     let quick_cues = (0..count)
         .map(|_| {
             let label = reader.read_label()?;
             let sample_offset = reader.read_f64_be()?;
-            let color = Color::from_argb_bytes([
-                reader.read_u8()?,
-                reader.read_u8()?,
-                reader.read_u8()?,
-                reader.read_u8()?,
-            ]);
+            let color = Color::from_argb_bytes(reader.read_array()?);
             Ok(QuickCue {
                 label,
                 sample_offset,
@@ -296,7 +287,7 @@ fn decode_quick_cues(blob: &[u8]) -> anyhow::Result<(Vec<QuickCue>, MainCue)> {
 
 fn encode_quick_cues(quick_cues: &[QuickCue], main_cue: &MainCue) -> anyhow::Result<Vec<u8>> {
     let mut data = Vec::new();
-    write_count(&mut data, quick_cues.len(), true);
+    data.extend_from_slice(&encode_count(quick_cues.len()).to_be_bytes());
     for QuickCue {
         label,
         sample_offset,
@@ -320,7 +311,7 @@ fn encode_quick_cues(quick_cues: &[QuickCue], main_cue: &MainCue) -> anyhow::Res
 
 fn decode_loops(blob: &[u8]) -> anyhow::Result<Vec<Loop>> {
     let mut reader = Reader::new(blob);
-    let count = Reader::read_count(reader.read_i64_le()?)?;
+    let count = reader.read_count_le()?;
     let loops = (0..count)
         .map(|_| {
             let label = reader.read_label()?;
@@ -328,12 +319,7 @@ fn decode_loops(blob: &[u8]) -> anyhow::Result<Vec<Loop>> {
             let end_sample_offset = reader.read_f64_le()?;
             let is_start_set = reader.read_bool()?;
             let is_end_set = reader.read_bool()?;
-            let color = Color::from_argb_bytes([
-                reader.read_u8()?,
-                reader.read_u8()?,
-                reader.read_u8()?,
-                reader.read_u8()?,
-            ]);
+            let color = Color::from_argb_bytes(reader.read_array()?);
             Ok(Loop {
                 label,
                 start_sample_offset,
@@ -350,7 +336,7 @@ fn decode_loops(blob: &[u8]) -> anyhow::Result<Vec<Loop>> {
 
 fn encode_loops(loops: &[Loop]) -> anyhow::Result<Vec<u8>> {
     let mut data = Vec::new();
-    write_count(&mut data, loops.len(), false);
+    data.extend_from_slice(&encode_count(loops.len()).to_le_bytes());
     for Loop {
         label,
         start_sample_offset,

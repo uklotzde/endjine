@@ -19,7 +19,6 @@ use anyhow::{Context as _, bail};
 pub const TEMP_FILE_SUFFIX: &str = ".endjine-tmp";
 
 /// Flushes all data of a file to the storage device.
-#[cfg(feature = "file-tags")]
 pub(crate) fn sync_file(path: &Path) -> anyhow::Result<()> {
     File::open(path)
         .and_then(|file| file.sync_all())
@@ -66,7 +65,6 @@ impl TempFile {
     /// Creates a copy of the file in the same directory.
     ///
     /// Also copies the permissions.
-    #[cfg(feature = "file-tags")]
     pub(crate) fn copy_from(path: &Path) -> anyhow::Result<Self> {
         let temp_file = Self::beside(path)?;
         fs::copy(path, temp_file.path()).context("copy file")?;
@@ -108,11 +106,9 @@ impl TempFile {
 
     /// Atomically replaces the given file with this file.
     pub(crate) fn replace(mut self, path: &Path) -> anyhow::Result<()> {
-        let temp_path = self.path.take().expect("not yet replaced");
-        if let Err(err) = fs::rename(&temp_path, path) {
-            self.path = Some(temp_path);
-            return Err(err).context("replace file");
-        }
+        fs::rename(self.path(), path).context("replace file")?;
+        // Nothing left to delete when dropped.
+        self.path = None;
         // Persist the rename.
         #[cfg(unix)]
         {

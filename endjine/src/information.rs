@@ -116,11 +116,9 @@ impl Information {
     }
 
     pub async fn count_all(executor: impl SqliteExecutor<'_>) -> sqlx::Result<u64> {
-        let count: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "Information""#)
+        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "Information""#)
             .fetch_one(executor)
-            .await?;
-        debug_assert!(count >= 0);
-        Ok(count.cast_unsigned())
+            .await
     }
 
     /// Loads the singular entry.

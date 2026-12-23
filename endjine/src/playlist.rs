@@ -132,6 +132,19 @@ impl Playlist {
             .await
     }
 
+    /// Finds the ID of a [`Playlist`] by its path.
+    ///
+    /// Fails if the playlist does not exist.
+    pub async fn load_id_by_path(
+        executor: impl SqliteExecutor<'_>,
+        path: &str,
+    ) -> anyhow::Result<PlaylistId> {
+        Self::find_id_by_path(executor, path)
+            .await
+            .context("find playlist by path")?
+            .with_context(|| format!("playlist \"{path}\" not found"))
+    }
+
     /// Appends tracks to a playlist.
     ///
     /// Returns all duplicate tracks that have been ignored.
@@ -425,13 +438,10 @@ impl PlaylistEntity {
         executor: impl SqliteExecutor<'_>,
         list_id: PlaylistId,
     ) -> sqlx::Result<u64> {
-        let count: i64 =
-            sqlx::query_scalar(r#"SELECT COUNT(*) FROM "PlaylistEntity" WHERE "listId"=?1"#)
-                .bind(list_id)
-                .fetch_one(executor)
-                .await?;
-        debug_assert!(count >= 0);
-        Ok(count.cast_unsigned())
+        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "PlaylistEntity" WHERE "listId"=?1"#)
+            .bind(list_id)
+            .fetch_one(executor)
+            .await
     }
 
     /// Reads the (unambiguous) database UUID for this playlist's entries.

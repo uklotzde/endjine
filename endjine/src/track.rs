@@ -285,12 +285,7 @@ impl TrackFileResolver {
         let path_in_music_dir = track_path
             .strip_prefix(music_dir_prefix)
             .ok()
-            .filter(|path| {
-                // Must neither be empty nor escape from the music directory.
-                path.components()
-                    .next()
-                    .is_some_and(|first| first != relative_path::Component::ParentDir)
-            })
+            .filter(|path| is_inside_dir(path))
             .with_context(|| {
                 format!("track path \"{track_path}\" is outside of \"{music_dir_prefix}\"")
             })?;
@@ -318,11 +313,7 @@ impl TrackFileResolver {
             // Converts platform-specific separators, unlike `RelativePath::from_path()`.
             .and_then(|path| RelativePathBuf::from_path(path).ok())
             .map(|path| path.normalize())
-            .filter(|path| {
-                path.components()
-                    .next()
-                    .is_some_and(|first| first != relative_path::Component::ParentDir)
-            })
+            .filter(|path| is_inside_dir(path))
             .with_context(|| {
                 format!(
                     "file path \"{}\" is outside of the music directory \"{}\"",
@@ -332,6 +323,14 @@ impl TrackFileResolver {
             })?;
         Ok(self.music_dir_prefix.join_normalized(path_in_music_dir))
     }
+}
+
+/// Checks that a normalized path neither is empty nor escapes from
+/// the directory that it is relative to.
+fn is_inside_dir(path: &RelativePath) -> bool {
+    path.components()
+        .next()
+        .is_some_and(|first| first != relative_path::Component::ParentDir)
 }
 
 pub fn import_track_file_path<'p>(
@@ -361,7 +360,7 @@ mod tests {
 
     use relative_path::RelativePath;
 
-    use crate::{FilePath, LIBRARY_DIRECTORY_NAME, LibraryPath};
+    use crate::{FilePath, LIBRARY_DIRECTORY_NAME, LibraryPath, tests::root_path};
 
     use super::{RELATIVE_TRACK_PATH_PREFIX, TrackFileResolver};
 
@@ -378,10 +377,7 @@ mod tests {
 
     #[test]
     fn resolve_track_file_path() {
-        #[cfg(target_os = "windows")]
-        let root_path = Path::new("C:\\");
-        #[cfg(not(target_os = "windows"))]
-        let root_path = Path::new("/");
+        let root_path = root_path();
 
         let resolver = TrackFileResolver::new(library_path(root_path));
         assert_eq!(
@@ -443,10 +439,7 @@ mod tests {
 
     #[test]
     fn track_path_of_file_path() {
-        #[cfg(target_os = "windows")]
-        let root_path = Path::new("C:\\");
-        #[cfg(not(target_os = "windows"))]
-        let root_path = Path::new("/");
+        let root_path = root_path();
 
         let resolver = TrackFileResolver::new(library_path(root_path));
         let file_path = root_path.join("DJ").join("Music").join("a").join("b.mp3");
@@ -486,10 +479,7 @@ mod tests {
 
     #[test]
     fn import_track_file_path() {
-        #[cfg(target_os = "windows")]
-        let root_path = Path::new("C:\\");
-        #[cfg(not(target_os = "windows"))]
-        let root_path = Path::new("/");
+        let root_path = root_path();
         assert!(root_path.is_absolute());
 
         let base_path = RelativePath::new("foo/bar").to_relative_path_buf();

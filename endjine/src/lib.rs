@@ -380,14 +380,20 @@ mod tests {
 
     use crate::FilePath;
 
+    /// Platform-specific, absolute root path.
+    pub(crate) fn root_path() -> &'static Path {
+        Path::new(if cfg!(target_os = "windows") {
+            "C:\\"
+        } else {
+            "/"
+        })
+    }
+
     #[test]
     fn import_file_path() {
         let empty_root_path = Path::new("");
 
-        #[cfg(target_os = "windows")]
-        let root_path = Path::new("C:\\");
-        #[cfg(not(target_os = "windows"))]
-        let root_path = Path::new("/");
+        let root_path = root_path();
         assert!(root_path.is_absolute());
 
         //

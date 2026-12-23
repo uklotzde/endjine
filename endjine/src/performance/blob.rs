@@ -50,7 +50,7 @@ impl<'a> Reader<'a> {
         Self { remaining: bytes }
     }
 
-    fn read_array<const N: usize>(&mut self) -> anyhow::Result<[u8; N]> {
+    pub(super) fn read_array<const N: usize>(&mut self) -> anyhow::Result<[u8; N]> {
         let Some((head, tail)) = self.remaining.split_first_chunk::<N>() else {
             bail!("unexpected end of data");
         };
@@ -102,11 +102,13 @@ impl<'a> Reader<'a> {
     }
 
     /// Reads the number of entries that follow.
-    pub(super) fn read_count(count: i64) -> anyhow::Result<usize> {
-        usize::try_from(count)
-            .ok()
-            .filter(|count| *count <= MAX_ENTRY_COUNT)
-            .with_context(|| format!("invalid number of entries: {count}"))
+    pub(super) fn read_count_be(&mut self) -> anyhow::Result<usize> {
+        self.read_i64_be().and_then(decode_count)
+    }
+
+    /// Reads the number of entries that follow.
+    pub(super) fn read_count_le(&mut self) -> anyhow::Result<usize> {
+        self.read_i64_le().and_then(decode_count)
     }
 
     /// Ensures that all data has been consumed.
@@ -135,14 +137,17 @@ pub(super) fn write_label(bytes: &mut Vec<u8>, label: &str) -> anyhow::Result<()
     Ok(())
 }
 
-pub(super) fn write_count(bytes: &mut Vec<u8>, count: usize, big_endian: bool) {
+fn decode_count(count: i64) -> anyhow::Result<usize> {
+    usize::try_from(count)
+        .ok()
+        .filter(|count| *count <= MAX_ENTRY_COUNT)
+        .with_context(|| format!("invalid number of entries: {count}"))
+}
+
+/// Converts the number of entries that follow for writing.
+pub(super) fn encode_count(count: usize) -> i64 {
     // A `usize` always fits into an `i64` on all supported platforms.
-    let count = i64::try_from(count).expect("valid count");
-    if big_endian {
-        bytes.extend_from_slice(&count.to_be_bytes());
-    } else {
-        bytes.extend_from_slice(&count.to_le_bytes());
-    }
+    i64::try_from(count).expect("valid count")
 }
 
 #[cfg(test)]
