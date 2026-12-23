@@ -131,7 +131,15 @@ fn parse_options() -> ParseOptions {
 
 /// Some files contain more than the default 1024 bytes of padding
 /// after the `ID3v2` tag, which prevents detecting the file type.
-pub(crate) const MAX_JUNK_BYTES: usize = 64 * 1024;
+const MAX_JUNK_BYTES: usize = 64 * 1024;
+
+/// Options for only reading selected tags, ignoring invalid content.
+pub(crate) fn relaxed_parse_options() -> ParseOptions {
+    ParseOptions::new()
+        .read_cover_art(false)
+        .parsing_mode(ParsingMode::Relaxed)
+        .max_junk_bytes(MAX_JUNK_BYTES)
+}
 
 /// `ID3v2` language code for an unknown language.
 const UNKNOWN_LANGUAGE: [u8; 3] = *b"XXX";

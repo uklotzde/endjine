@@ -9,12 +9,13 @@ use std::{
     fs::{self, File},
     io::{self, BufReader},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
 };
 
 use anyhow::{Context as _, bail, ensure};
 use futures_util::TryStreamExt as _;
 use lofty::{
-    config::{ParseOptions, ParsingMode},
     file::{AudioFile as _, TaggedFileExt as _},
     probe::Probe,
     tag::{Accessor as _, ItemKey},
@@ -26,11 +27,14 @@ use unicode_normalization::UnicodeNormalization as _;
 
 use crate::{
     TEMP_FILE_SUFFIX, TrackFileResolver, TrackId,
-    audio_file_comment::MAX_JUNK_BYTES,
+    audio_file_comment::relaxed_parse_options,
     backup_database,
     batch::{MissingTrack, find_missing_track_ids, find_track_file_issues::try_load_missing_track},
     track_matching::{MatchOutcome, MatchThresholds, MetadataIndex, TrackMetadata, track_metadata},
 };
+
+/// Maximum number of audio files that are read concurrently.
+const MAX_CONCURRENT_FILE_READS: usize = 8;
 
 /// File extensions of audio files, lowercase.
 const AUDIO_FILE_EXTENSIONS: &[&str] = &[
@@ -361,6 +365,7 @@ fn scan_unreferenced_files(
         unreadable_count: 0,
         unreadable_dir_count,
     };
+    let mut unreferenced = Vec::new();
     for file_path in file_paths {
         let track_path = match resolver.track_path(&file_path) {
             Ok(track_path) => track_path.into_string(),
@@ -369,11 +374,13 @@ fn scan_unreferenced_files(
                 continue;
             }
         };
-        if referenced_paths.contains(&track_path_key(&track_path)) {
-            continue;
+        if !referenced_paths.contains(&track_path_key(&track_path)) {
+            unreferenced.push((file_path, track_path));
         }
-        log::debug!("Reading tags of file \"{}\"", file_path.display());
-        let (file_bytes, metadata) = match read_file(&file_path) {
+    }
+    let results = read_files(&unreferenced);
+    for ((file_path, track_path), result) in unreferenced.into_iter().zip(results) {
+        let (file_bytes, metadata) = match result {
             Ok(ok) => ok,
             Err(err) => {
                 log::warn!(
@@ -392,6 +399,35 @@ fn scan_unreferenced_files(
         scan.metadata.push(metadata);
     }
     Ok(scan)
+}
+
+/// Reads multiple audio files concurrently.
+///
+/// Returns the results in the order of the files.
+fn read_files(files: &[(PathBuf, String)]) -> Vec<anyhow::Result<(u64, TrackMetadata)>> {
+    let next_index = AtomicUsize::new(0);
+    let read_next_files = || {
+        let mut results = Vec::new();
+        loop {
+            let index = next_index.fetch_add(1, Ordering::Relaxed);
+            let Some((file_path, _)) = files.get(index) else {
+                return results;
+            };
+            log::debug!("Reading tags of file \"{}\"", file_path.display());
+            results.push((index, read_file(file_path)));
+        }
+    };
+    let mut results = thread::scope(|scope| {
+        let threads = (0..files.len().min(MAX_CONCURRENT_FILE_READS))
+            .map(|_| scope.spawn(read_next_files))
+            .collect::<Vec<_>>();
+        threads
+            .into_iter()
+            .flat_map(|thread| thread.join().expect("no panic"))
+            .collect::<Vec<_>>()
+    });
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
 /// Collects the paths of all audio files in a directory recursively.
@@ -473,12 +509,8 @@ fn file_stem(path: &Path) -> String {
 fn read_file(file_path: &Path) -> anyhow::Result<(u64, TrackMetadata)> {
     let file = File::open(file_path).context("open file")?;
     let file_bytes = file.metadata().context("metadata")?.len();
-    let options = ParseOptions::new()
-        .read_cover_art(false)
-        .parsing_mode(ParsingMode::Relaxed)
-        .max_junk_bytes(MAX_JUNK_BYTES);
     let tagged_file = Probe::new(BufReader::new(file))
-        .options(options)
+        .options(relaxed_parse_options())
         .guess_file_type()
         .context("guess file type")?
         .read()

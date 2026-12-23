@@ -7,7 +7,6 @@ use std::path::Path;
 
 use anyhow::Context as _;
 use lofty::{
-    config::{ParseOptions, ParsingMode},
     file::{AudioFile as _, FileType, TaggedFile, TaggedFileExt as _},
     flac::FlacFile,
     id3::v2::{Frame, Id3v2Tag},
@@ -18,7 +17,7 @@ use lofty::{
     tag::ItemKey,
 };
 
-use crate::audio_file_comment::MAX_JUNK_BYTES;
+use crate::audio_file_comment::relaxed_parse_options;
 
 /// Separator between multiple ISRCs in the returned value.
 const ISRC_SEPARATOR: &str = ";";
@@ -34,11 +33,7 @@ const ISRC_SEPARATOR: &str = ";";
 ///
 /// Returns `Ok(None)` if the file has no ISRC.
 pub fn read_audio_file_isrc(path: &Path) -> anyhow::Result<Option<String>> {
-    let options = ParseOptions::new()
-        .read_properties(false)
-        .read_cover_art(false)
-        .parsing_mode(ParsingMode::Relaxed)
-        .max_junk_bytes(MAX_JUNK_BYTES);
+    let options = relaxed_parse_options().read_properties(false);
     let probe = Probe::open(path)
         .context("open file")?
         .options(options)
