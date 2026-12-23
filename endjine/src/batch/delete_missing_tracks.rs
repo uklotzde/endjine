@@ -10,11 +10,12 @@ use sqlx::{SqliteConnection, SqlitePool};
 use tokio::task::block_in_place;
 
 use crate::{
-    Track, TrackFileResolver, TrackId, backup_database,
+    Track, TrackFileResolver, TrackId,
     batch::{
         MissingTrack, find_missing_track_ids,
         find_track_file_issues::{is_track_file_missing, try_load_missing_track},
     },
+    database::begin_exclusive,
 };
 
 /// A deleted track.
@@ -52,19 +53,11 @@ pub async fn delete_missing_tracks(
     if missing_ids.is_empty() {
         return Ok(Vec::new());
     }
-    if let (Some(backup_file_path), false) = (backup_file_path, dry_run) {
-        // A backup cannot be created within a transaction.
-        backup_database(pool, backup_file_path)
-            .await
-            .context("back up database")?;
-    }
     let mut tx = if dry_run {
         // Deferred transaction that only acquires a shared lock for reading.
         pool.begin().await?
     } else {
-        pool.begin_with("BEGIN EXCLUSIVE")
-            .await
-            .context("lock the database for writing, make sure that Engine DJ is closed")?
+        begin_exclusive(pool, backup_file_path).await?
     };
     let mut deleted = Vec::with_capacity(missing_ids.len());
     // Tracks that would have been deleted in a dry run.
@@ -81,34 +74,14 @@ pub async fn delete_missing_tracks(
         }
         // Playlist entries reference the track by its origin. Rows of
         // multiple origin databases might share the same reference.
-        if dry_run {
+        let playlist_entry_count = if dry_run {
             let playlist_entry_count =
                 count_playlist_entries_dry_run(&mut tx, &track, &dry_run_deleted_ids).await?;
             dry_run_deleted_ids.insert(id);
-            deleted.push(DeletedTrack {
-                track: missing,
-                playlist_entry_count,
-            });
-            continue;
-        }
-        let playlist_entry_count = sqlx::query(r#"DELETE FROM "PlaylistEntity" WHERE "databaseUuid"=?1 AND "trackId"=?2 AND NOT EXISTS (SELECT 1 FROM "Track" WHERE "originDatabaseUuid"=?1 AND "originTrackId"=?2 AND "id"<>?3)"#)
-            .bind(track.origin_database_uuid)
-            .bind(track.origin_track_id)
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .with_context(|| format!("delete playlist entries of track {id}"))?
-            .rows_affected();
-        let result = sqlx::query(r#"DELETE FROM "Track" WHERE "id"=?1 AND "path"=?2"#)
-            .bind(id)
-            .bind(path)
-            .execute(&mut *tx)
-            .await
-            .with_context(|| format!("delete track {id}"))?;
-        ensure!(
-            result.rows_affected() == 1,
-            "track {id} has been modified concurrently"
-        );
+            playlist_entry_count
+        } else {
+            delete_track(&mut tx, &track, path).await?
+        };
         deleted.push(DeletedTrack {
             track: missing,
             playlist_entry_count,
@@ -120,6 +93,32 @@ pub async fn delete_missing_tracks(
         tx.commit().await?;
     }
     Ok(deleted)
+}
+
+/// Deletes a track and its playlist entries.
+///
+/// Returns the number of deleted playlist entries.
+async fn delete_track(tx: &mut SqliteConnection, track: &Track, path: &str) -> anyhow::Result<u64> {
+    let id = track.id;
+    let playlist_entry_count = sqlx::query(r#"DELETE FROM "PlaylistEntity" WHERE "databaseUuid"=?1 AND "trackId"=?2 AND NOT EXISTS (SELECT 1 FROM "Track" WHERE "originDatabaseUuid"=?1 AND "originTrackId"=?2 AND "id"<>?3)"#)
+        .bind(track.origin_database_uuid)
+        .bind(track.origin_track_id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("delete playlist entries of track {id}"))?
+        .rows_affected();
+    let result = sqlx::query(r#"DELETE FROM "Track" WHERE "id"=?1 AND "path"=?2"#)
+        .bind(id)
+        .bind(path)
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("delete track {id}"))?;
+    ensure!(
+        result.rows_affected() == 1,
+        "track {id} has been modified concurrently"
+    );
+    Ok(playlist_entry_count)
 }
 
 /// Counts the playlist entries that would be deleted with a track.
@@ -147,13 +146,12 @@ async fn count_playlist_entries_dry_run(
     {
         return Ok(0);
     }
-    let count = sqlx::query_scalar::<_, i64>(
+    sqlx::query_scalar::<_, u64>(
         r#"SELECT COUNT(*) FROM "PlaylistEntity" WHERE "databaseUuid"=?1 AND "trackId"=?2"#,
     )
     .bind(track.origin_database_uuid)
     .bind(track.origin_track_id)
     .fetch_one(&mut *tx)
     .await
-    .with_context(|| format!("count playlist entries of track {id}"))?;
-    Ok(count.try_into().unwrap_or_default())
+    .with_context(|| format!("count playlist entries of track {id}"))
 }

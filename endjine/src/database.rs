@@ -58,6 +58,26 @@ pub async fn backup_database(pool: &SqlitePool, file_path: &Path) -> anyhow::Res
     Ok(())
 }
 
+/// Begins an exclusive transaction for modifying the database.
+///
+/// Fails if another application like Engine DJ is accessing the database.
+/// The database is backed up before into the given file, if any, because
+/// a backup cannot be created within a transaction.
+#[cfg(any(feature = "batch", feature = "playlist-sync"))]
+pub(crate) async fn begin_exclusive(
+    pool: &SqlitePool,
+    backup_file_path: Option<&Path>,
+) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    if let Some(backup_file_path) = backup_file_path {
+        backup_database(pool, backup_file_path)
+            .await
+            .context("back up database")?;
+    }
+    pool.begin_with("BEGIN EXCLUSIVE")
+        .await
+        .context("lock the database for writing, make sure that Engine DJ is closed")
+}
+
 /// A new timestamped file next to the database file.
 ///
 /// The timestamp only has a resolution of seconds. A numeric suffix is

@@ -268,7 +268,6 @@ struct Args {
     command: Command,
 }
 
-#[expect(clippy::too_many_lines, reason = "TODO")]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::new()
@@ -320,65 +319,13 @@ async fn main() -> anyhow::Result<()> {
     log::info!("Database UUID: {uuid}", uuid = info.uuid());
 
     match command {
-        Command::Analyze => {
-            scan_rows("Track", Track::fetch_all(&pool)).await;
-            scan_rows("Playlist", Playlist::fetch_all(&pool)).await;
-            scan_rows("PlaylistEntity", PlaylistEntity::fetch_all(&pool)).await;
-            scan_rows_if_available(
-                "Smartlist",
-                Smartlist::is_available(&pool).await,
-                Smartlist::fetch_all(&pool),
-            )
-            .await;
-            scan_rows_if_available(
-                "PreparelistEntity",
-                PreparelistEntity::is_available(&pool).await,
-                PreparelistEntity::fetch_all(&pool),
-            )
-            .await;
-            if scan_rows_if_available(
-                "Historylist",
-                Historylist::is_available(&pool).await,
-                Historylist::fetch_all(&pool),
-            )
-            .await
-            {
-                scan_rows("HistorylistEntity", HistorylistEntity::fetch_all(&pool)).await;
-            }
-            scan_rows("PerformanceData", PerformanceData::fetch_all(&pool)).await;
-        }
+        Command::Analyze => analyze(&pool).await,
         Command::FindMissingTracks(music_dir) => {
             let resolver = music_dir.track_file_resolver(library_path)?;
             find_track_file_issues(&pool, &resolver).await;
         }
-        Command::RelocateMissingTracks(RelocateMissingTracksArgs {
-            dry_run,
-            base_dir,
-            min_score,
-            no_backup,
-            music_dir,
-        }) => {
-            let resolver = music_dir.track_file_resolver(library_path)?;
-            let base_dir = path::absolute(&base_dir).context("base directory")?;
-            let defaults = batch::RELOCATION_MATCH_THRESHOLDS;
-            let thresholds = MatchThresholds {
-                accept: min_score,
-                // Report near misses below a lowered minimum score as candidates.
-                candidate: defaults.candidate.min(min_score),
-                ..defaults
-            };
-            let backup_file_path = (!dry_run && !no_backup)
-                .then(|| new_backup_file_path(&db_file_path.to_path()))
-                .transpose()?;
-            relocate_missing_tracks(
-                &pool,
-                &resolver,
-                &base_dir,
-                &thresholds,
-                backup_file_path.as_deref(),
-                dry_run,
-            )
-            .await?;
+        Command::RelocateMissingTracks(args) => {
+            relocate_missing_tracks(&pool, &db_file_path.to_path(), library_path, args).await?;
         }
         Command::DeleteMissingTracks(DeleteMissingTracksArgs {
             dry_run,
@@ -386,9 +333,7 @@ async fn main() -> anyhow::Result<()> {
             music_dir,
         }) => {
             let resolver = music_dir.track_file_resolver(library_path)?;
-            let backup_file_path = (!dry_run && !no_backup)
-                .then(|| new_backup_file_path(&db_file_path.to_path()))
-                .transpose()?;
+            let backup_file_path = backup_file_path(&db_file_path.to_path(), dry_run, no_backup)?;
             delete_missing_tracks(&pool, &resolver, backup_file_path.as_deref(), dry_run).await?;
         }
         Command::DeleteEmptyPlaylists(DryRunArgs { dry_run }) => {
@@ -397,49 +342,8 @@ async fn main() -> anyhow::Result<()> {
         Command::PurgeAlbumArt(DryRunArgs { dry_run }) => {
             album_art_purge_images(&pool, dry_run).await;
         }
-        Command::ImportPlaylist(ImportPlaylistArgs {
-            dry_run,
-            playlist_path,
-            mode,
-            m3u_file,
-            m3u_base_path,
-        }) => {
-            let mode = mode.unwrap_or_default();
-            let Some(playlist_path) = playlist_path.map(Cow::Owned).or_else(|| {
-                m3u_file
-                    .as_deref()
-                    .and_then(Path::file_prefix)
-                    .and_then(|file_name| file_name.to_str().map(Cow::Borrowed))
-            }) else {
-                bail!("Missing playlist path");
-            };
-            log::info!("Playlist path: {playlist_path}");
-            let source = if let Some(m3u_file) = &m3u_file {
-                Cow::Owned(format!("file \"{}\"", m3u_file.display()))
-            } else {
-                Cow::Borrowed("stdin")
-            };
-            log::info!("Importing M3U playlist from {source}");
-            let result = async {
-                let track_file_paths = read_track_file_paths_from_m3u_file(
-                    m3u_file.as_deref(),
-                    m3u_base_path.as_deref(),
-                )?;
-                import_playlist_from_track_file_paths(
-                    &pool,
-                    *info.uuid(),
-                    &library_path,
-                    &playlist_path,
-                    mode,
-                    track_file_paths,
-                    dry_run,
-                )
-                .await
-            }
-            .await;
-            if let Err(err) = result {
-                bail!("Failed to import M3U playlist from {source}: {err:#}");
-            }
+        Command::ImportPlaylist(args) => {
+            import_playlist(&pool, *info.uuid(), &library_path, args).await?;
         }
         Command::Housekeeping(DryRunArgs { dry_run }) => {
             housekeeping(&pool, dry_run).await?;
@@ -447,50 +351,59 @@ async fn main() -> anyhow::Result<()> {
         Command::Optimize => {
             optimize_database(&pool).await;
         }
-        Command::ExportCuesAndLoops(ExportCuesAndLoopsArgs {
-            sync: args,
-            in_place,
-        }) => {
-            let resolver = args.music_dir.track_file_resolver(library_path)?;
-            let dry_run = args.dry_run;
-            let write_mode = if in_place {
-                log::info!("Modifying files in place");
-                endjine::FileWriteMode::InPlace
-            } else {
-                endjine::FileWriteMode::CopyAndReplace
-            };
-            let abort = install_abort_handler();
-            log::info!("Exporting cue points and loops into file tags...");
-            let summary = batch::export_cues_and_loops_to_file_tags(
-                &pool, &resolver, dry_run, write_mode, &abort,
-            )
-            .await
-            .context("export cue points and loops")?;
-            log_sync_cues_and_loops_summary(&summary, dry_run);
-            if summary.aborted {
-                bail!("aborted");
-            }
+        Command::ExportCuesAndLoops(args) => {
+            export_cues_and_loops(&pool, library_path, args).await?;
         }
         #[cfg(feature = "spotify")]
         Command::Spotify(args) => {
             spotify::run(&pool, &db_file_path.to_path(), library_path, &args).await?;
         }
         Command::RestoreCuesAndLoops(args) => {
-            let resolver = args.music_dir.track_file_resolver(library_path)?;
-            let dry_run = args.dry_run;
-            let abort = install_abort_handler();
-            log::info!("Restoring cue points and loops from file tags...");
-            let summary = restore_cues_and_loops_in_transaction(&pool, &resolver, dry_run, &abort)
-                .await
-                .context("restore cue points and loops")?;
-            log_sync_cues_and_loops_summary(&summary, dry_run);
-            if summary.aborted {
-                bail!("aborted, the database has not been modified");
-            }
+            restore_cues_and_loops(&pool, library_path, &args).await?;
         }
     }
 
     Ok(())
+}
+
+/// A new backup file, unless disabled or not needed in a dry run.
+fn backup_file_path(
+    db_file_path: &Path,
+    dry_run: bool,
+    no_backup: bool,
+) -> anyhow::Result<Option<PathBuf>> {
+    (!dry_run && !no_backup)
+        .then(|| new_backup_file_path(db_file_path))
+        .transpose()
+}
+
+/// Scans all tables of the database.
+async fn analyze(pool: &SqlitePool) {
+    scan_rows("Track", Track::fetch_all(pool)).await;
+    scan_rows("Playlist", Playlist::fetch_all(pool)).await;
+    scan_rows("PlaylistEntity", PlaylistEntity::fetch_all(pool)).await;
+    scan_rows_if_available(
+        "Smartlist",
+        Smartlist::is_available(pool).await,
+        Smartlist::fetch_all(pool),
+    )
+    .await;
+    scan_rows_if_available(
+        "PreparelistEntity",
+        PreparelistEntity::is_available(pool).await,
+        PreparelistEntity::fetch_all(pool),
+    )
+    .await;
+    if scan_rows_if_available(
+        "Historylist",
+        Historylist::is_available(pool).await,
+        Historylist::fetch_all(pool),
+    )
+    .await
+    {
+        scan_rows("HistorylistEntity", HistorylistEntity::fetch_all(pool)).await;
+    }
+    scan_rows("PerformanceData", PerformanceData::fetch_all(pool)).await;
 }
 
 /// Reads all rows to verify the schema definition.
@@ -537,19 +450,17 @@ async fn find_track_file_issues(pool: &SqlitePool, resolver: &TrackFileResolver)
     batch::find_track_file_issues(pool, resolver)
         .for_each(|next_result| {
             match next_result {
-                Ok(batch::TrackFileIssueItem { db_id, db_path, file_path, file_issue }) => match file_issue {
+                Ok(batch::TrackFileIssueItem { db_id, db_path, file_issue }) => match file_issue {
                     batch::TrackFileIssue::PathUnresolved(err) => {
                         log::warn!("Track: Path \"{db_path}\" of track {db_id} is unresolvable: {err:#}");
                     }
-                    batch::TrackFileIssue::FileMissing => {
-                        let file_path = file_path.unwrap_or_default();
+                    batch::TrackFileIssue::FileMissing { file_path } => {
                         log::warn!(
                             "Track: File \"{file_path}\" of track {db_id} with path \"{db_path}\" is missing",
                             file_path = file_path.display()
                         );
                     }
-                    batch::TrackFileIssue::FileError(err) => {
-                        let file_path = file_path.unwrap_or_default();
+                    batch::TrackFileIssue::FileError { file_path, err } => {
                         log::warn!(
                             "Track: File \"{file_path}\" of track {db_id} with path \"{db_path}\" is inaccessible: {err:#}",
                             file_path = file_path.display()
@@ -568,22 +479,34 @@ async fn find_track_file_issues(pool: &SqlitePool, resolver: &TrackFileResolver)
 
 async fn relocate_missing_tracks(
     pool: &SqlitePool,
-    resolver: &TrackFileResolver,
-    base_dir: &Path,
-    thresholds: &MatchThresholds,
-    backup_file_path: Option<&Path>,
-    dry_run: bool,
+    db_file_path: &Path,
+    library_path: LibraryPath,
+    args: RelocateMissingTracksArgs,
 ) -> anyhow::Result<()> {
-    log::info!(
-        "Track: Relocating missing files with minimum score {min_score:.2}...",
-        min_score = thresholds.accept
-    );
+    let RelocateMissingTracksArgs {
+        dry_run,
+        base_dir,
+        min_score,
+        no_backup,
+        music_dir,
+    } = args;
+    let resolver = music_dir.track_file_resolver(library_path)?;
+    let base_dir = path::absolute(&base_dir).context("base directory")?;
+    let defaults = batch::RELOCATION_MATCH_THRESHOLDS;
+    let thresholds = MatchThresholds {
+        accept: min_score,
+        // Report near misses below a lowered minimum score as candidates.
+        candidate: defaults.candidate.min(min_score),
+        ..defaults
+    };
+    let backup_file_path = backup_file_path(db_file_path, dry_run, no_backup)?;
+    log::info!("Track: Relocating missing files with minimum score {min_score:.2}...");
     let summary = batch::relocate_missing_tracks(
         pool,
-        resolver,
-        base_dir,
-        thresholds,
-        backup_file_path,
+        &resolver,
+        &base_dir,
+        &thresholds,
+        backup_file_path.as_deref(),
         dry_run,
     )
     .await
@@ -624,7 +547,7 @@ async fn relocate_missing_tracks(
             batch::RelocationOutcome::Unmatched => unmatched += 1,
             batch::RelocationOutcome::Unmatchable => unmatchable += 1,
         }
-        let (reason, best_score) = not_relocated_reason(outcome, thresholds);
+        let (reason, best_score) = not_relocated_reason(outcome, &thresholds);
         not_relocated.push((track, reason, best_score));
     }
     if !not_relocated.is_empty() {
@@ -648,11 +571,7 @@ async fn relocate_missing_tracks(
     let unreferenced = summary.unreferenced_file_count;
     let unreadable = summary.unreadable_file_count;
     let unreadable_dirs = summary.unreadable_dir_count;
-    let relocated_label = if dry_run {
-        "would be relocated"
-    } else {
-        "relocated"
-    };
+    let relocated_label = modified_label(dry_run, "relocated", "would be relocated");
     log::info!(
         "Track: {missing} missing, {relocated} {relocated_label} ({reanalyze_count} to be reanalyzed and reimported), {conflicting} conflicting, {ambiguous} ambiguous, {unmatched} unmatched, {unmatchable} unmatchable; {unreferenced} unreferenced file(s), {unreadable} unreadable, {unreadable_dirs} unreadable director(ies) skipped"
     );
@@ -730,7 +649,7 @@ async fn delete_missing_tracks(
     let deleted = batch::delete_missing_tracks(pool, resolver, backup_file_path, dry_run)
         .await
         .context("delete missing tracks")?;
-    let verb = if dry_run { "Would delete" } else { "Deleted" };
+    let verb = modified_label(dry_run, "Deleted", "Would delete");
     for batch::DeletedTrack {
         track,
         playlist_entry_count,
@@ -987,6 +906,56 @@ fn read_track_file_paths_from_m3u_file(
     Ok(track_file_paths)
 }
 
+async fn import_playlist(
+    pool: &SqlitePool,
+    local_db_uuid: DbUuid,
+    library_path: &LibraryPath,
+    args: ImportPlaylistArgs,
+) -> anyhow::Result<()> {
+    let ImportPlaylistArgs {
+        dry_run,
+        playlist_path,
+        mode,
+        m3u_file,
+        m3u_base_path,
+    } = args;
+    let mode = mode.unwrap_or_default();
+    let Some(playlist_path) = playlist_path.map(Cow::Owned).or_else(|| {
+        m3u_file
+            .as_deref()
+            .and_then(Path::file_prefix)
+            .and_then(|file_name| file_name.to_str().map(Cow::Borrowed))
+    }) else {
+        bail!("Missing playlist path");
+    };
+    log::info!("Playlist path: {playlist_path}");
+    let source = if let Some(m3u_file) = &m3u_file {
+        Cow::Owned(format!("file \"{}\"", m3u_file.display()))
+    } else {
+        Cow::Borrowed("stdin")
+    };
+    log::info!("Importing M3U playlist from {source}");
+    let result = async {
+        let track_file_paths =
+            read_track_file_paths_from_m3u_file(m3u_file.as_deref(), m3u_base_path.as_deref())?;
+        import_playlist_from_track_file_paths(
+            pool,
+            local_db_uuid,
+            library_path,
+            &playlist_path,
+            mode,
+            track_file_paths,
+            dry_run,
+        )
+        .await
+    }
+    .await;
+    if let Err(err) = result {
+        bail!("Failed to import M3U playlist from {source}: {err:#}");
+    }
+    Ok(())
+}
+
 async fn import_playlist_from_track_file_paths(
     pool: &SqlitePool,
     local_db_uuid: DbUuid,
@@ -1005,13 +974,8 @@ async fn import_playlist_from_track_file_paths(
     .await
     .context("resolve track refs from file paths")?;
 
-    let Some(playlist_id) = Playlist::find_id_by_path(pool, playlist_path)
-        .await
-        .context("find playlist by path")?
-    else {
-        // TODO: Create new playlist.
-        bail!("playlist \"{playlist_path}\" not found");
-    };
+    // TODO: Create new playlist if not found.
+    let playlist_id = Playlist::load_id_by_path(pool, playlist_path).await?;
 
     // Modify playlist within a transaction.
     let mut tx = pool.begin().await?;
@@ -1046,21 +1010,53 @@ async fn import_playlist_from_track_file_paths(
     Ok(())
 }
 
-async fn restore_cues_and_loops_in_transaction(
+async fn export_cues_and_loops(
     pool: &SqlitePool,
-    resolver: &TrackFileResolver,
-    dry_run: bool,
-    abort: &AtomicBool,
-) -> sqlx::Result<batch::SyncCuesAndLoopsSummary> {
-    let mut tx = pool.begin().await?;
-    let summary =
-        batch::restore_cues_and_loops_from_file_tags(&mut tx, resolver, dry_run, abort).await?;
-    if dry_run || summary.aborted {
-        tx.rollback().await?;
+    library_path: LibraryPath,
+    args: ExportCuesAndLoopsArgs,
+) -> anyhow::Result<()> {
+    let ExportCuesAndLoopsArgs {
+        sync: args,
+        in_place,
+    } = args;
+    let resolver = args.music_dir.track_file_resolver(library_path)?;
+    let dry_run = args.dry_run;
+    let write_mode = if in_place {
+        log::info!("Modifying files in place");
+        endjine::FileWriteMode::InPlace
     } else {
-        tx.commit().await?;
+        endjine::FileWriteMode::CopyAndReplace
+    };
+    let abort = install_abort_handler();
+    log::info!("Exporting cue points and loops into file tags...");
+    let summary =
+        batch::export_cues_and_loops_to_file_tags(pool, &resolver, dry_run, write_mode, &abort)
+            .await
+            .context("export cue points and loops")?;
+    log_sync_cues_and_loops_summary(&summary, dry_run);
+    if summary.aborted {
+        bail!("aborted");
     }
-    Ok(summary)
+    Ok(())
+}
+
+async fn restore_cues_and_loops(
+    pool: &SqlitePool,
+    library_path: LibraryPath,
+    args: &SyncCuesAndLoopsArgs,
+) -> anyhow::Result<()> {
+    let resolver = args.music_dir.track_file_resolver(library_path)?;
+    let dry_run = args.dry_run;
+    let abort = install_abort_handler();
+    log::info!("Restoring cue points and loops from file tags...");
+    let summary = batch::restore_cues_and_loops_from_file_tags(pool, &resolver, dry_run, &abort)
+        .await
+        .context("restore cue points and loops")?;
+    log_sync_cues_and_loops_summary(&summary, dry_run);
+    if summary.aborted {
+        bail!("aborted, the database has not been modified");
+    }
+    Ok(())
 }
 
 fn log_sync_cues_and_loops_summary(summary: &batch::SyncCuesAndLoopsSummary, dry_run: bool) {
@@ -1071,7 +1067,7 @@ fn log_sync_cues_and_loops_summary(summary: &batch::SyncCuesAndLoopsSummary, dry
         failed,
         aborted,
     } = summary;
-    let updated_label = if dry_run { "would update" } else { "updated" };
+    let updated_label = modified_label(dry_run, "updated", "would update");
     let message = format!(
         "Tracks: {updated} {updated_label}, {unchanged} unchanged, {skipped} skipped, {failed} failed"
     );

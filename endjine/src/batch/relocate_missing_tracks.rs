@@ -28,8 +28,8 @@ use unicode_normalization::UnicodeNormalization as _;
 use crate::{
     TEMP_FILE_SUFFIX, TrackFileResolver, TrackId,
     audio_file_comment::relaxed_parse_options,
-    backup_database,
     batch::{MissingTrack, find_missing_track_ids, find_track_file_issues::try_load_missing_track},
+    database::begin_exclusive,
     track_matching::{MatchOutcome, MatchThresholds, MetadataIndex, TrackMetadata, track_metadata},
 };
 
@@ -201,13 +201,7 @@ pub async fn relocate_missing_tracks(
         .iter()
         .any(|track| matches!(track.outcome, RelocationOutcome::Relocated { .. }));
     if relocate_any && !dry_run {
-        if let Some(backup_file_path) = backup_file_path {
-            // A backup cannot be created within a transaction.
-            backup_database(pool, backup_file_path)
-                .await
-                .context("back up database")?;
-        }
-        update_track_paths(pool, &summary.tracks).await?;
+        update_track_paths(pool, backup_file_path, &summary.tracks).await?;
     }
     Ok(summary)
 }
@@ -544,11 +538,14 @@ fn read_file(file_path: &Path) -> anyhow::Result<(u64, TrackMetadata)> {
 }
 
 /// Updates the file of all relocated tracks in a single transaction.
-async fn update_track_paths(pool: &SqlitePool, tracks: &[RelocatedTrack]) -> anyhow::Result<()> {
-    let mut tx = pool
-        .begin_with("BEGIN EXCLUSIVE")
-        .await
-        .context("lock the database for writing, make sure that Engine DJ is closed")?;
+///
+/// The database is backed up before into the given file, if any.
+async fn update_track_paths(
+    pool: &SqlitePool,
+    backup_file_path: Option<&Path>,
+    tracks: &[RelocatedTrack],
+) -> anyhow::Result<()> {
+    let mut tx = begin_exclusive(pool, backup_file_path).await?;
     for RelocatedTrack { track, outcome } in tracks {
         let RelocationOutcome::Relocated {
             file, reanalyze, ..

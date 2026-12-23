@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context as _, ensure};
-use sqlx::{FromRow, SqliteConnection, SqliteExecutor};
+use sqlx::{FromRow, SqliteConnection, SqliteExecutor, SqlitePool};
 use tokio::task::block_in_place;
 
 use crate::{
@@ -248,20 +248,21 @@ fn export_track(
 ///
 /// Tracks that have not been analyzed yet are skipped.
 ///
-/// Should be executed within a transaction. With `dry_run` the database
-/// is not modified.
+/// All tracks are restored in a single transaction. With `dry_run` the
+/// database is not modified.
 ///
-/// Setting `abort` stops the operation before the next track. The caller
-/// is responsible for rolling back the transaction if the returned
-/// summary indicates that the operation has been aborted.
+/// Setting `abort` stops the operation before the next track. The database
+/// is not modified if the returned summary indicates that the operation
+/// has been aborted.
 pub async fn restore_cues_and_loops_from_file_tags(
-    connection: &mut SqliteConnection,
+    pool: &SqlitePool,
     resolver: &TrackFileResolver,
     dry_run: bool,
     abort: &AtomicBool,
 ) -> sqlx::Result<SyncCuesAndLoopsSummary> {
+    let mut tx = pool.begin().await?;
     // All rows must be fetched in advance before modifying the database.
-    let rows = TrackRow::fetch_all(&mut *connection).await?;
+    let rows = TrackRow::fetch_all(&mut *tx).await?;
     let mut summary = SyncCuesAndLoopsSummary::default();
     for row in rows {
         if is_aborted(abort, &mut summary) {
@@ -272,12 +273,17 @@ pub async fn restore_cues_and_loops_from_file_tags(
         };
         let result = match block_in_place(|| prepare_restore_track(&row, &file_path)) {
             Ok(Some(cues_and_loops)) => {
-                restore_track(&mut *connection, &row, &cues_and_loops, dry_run).await
+                restore_track(&mut tx, &row, &cues_and_loops, dry_run).await
             }
             Ok(None) => Ok(Outcome::Skipped),
             Err(err) => Err(err),
         };
         summary.add(row.id, &file_path, result);
+    }
+    if dry_run || summary.aborted {
+        tx.rollback().await?;
+    } else {
+        tx.commit().await?;
     }
     Ok(summary)
 }

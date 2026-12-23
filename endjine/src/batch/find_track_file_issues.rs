@@ -19,19 +19,19 @@ pub enum TrackFileIssue {
     ///
     /// The track is located outside of the overridden music directory.
     PathUnresolved(anyhow::Error),
-    FileError(io::Error),
-    FileMissing,
+    FileError {
+        file_path: PathBuf,
+        err: io::Error,
+    },
+    FileMissing {
+        file_path: PathBuf,
+    },
 }
 
 #[derive(Debug)]
 pub struct TrackFileIssueItem {
     pub db_id: TrackId,
     pub db_path: String,
-
-    /// The absolute file path.
-    ///
-    /// `None` if the track path could not be resolved.
-    pub file_path: Option<PathBuf>,
 
     /// The issue.
     pub file_issue: TrackFileIssue,
@@ -48,26 +48,18 @@ pub fn find_track_file_issues<'a>(
         r#"SELECT "id","path" FROM "Track" WHERE "path" IS NOT NULL"#,
     )
     .fetch(executor)
-    .filter_map({
+    .try_filter_map({
         // Many tracks share the same parent directory.
         let mut canonical_parent_paths = HashMap::new();
         let mut canonical_root_dir_cell = None;
-        move |next_result| {
-            let (db_id, db_path) = match next_result {
-                Ok(ok) => ok,
-                Err(err) => {
-                    // Pass all errors through.
-                    return future::ready(Some(Err(err)));
-                }
-            };
+        move |(db_id, db_path)| {
             log::debug!("Checking path \"{db_path}\" of track {db_id}");
             let mut file_path = match resolver.resolve(&db_path) {
                 Ok(file_path) => file_path,
                 Err(err) => {
-                    return future::ready(Some(Ok(TrackFileIssueItem {
+                    return future::ready(Ok(Some(TrackFileIssueItem {
                         db_id,
                         db_path,
-                        file_path: None,
                         file_issue: TrackFileIssue::PathUnresolved(err),
                     })));
                 }
@@ -82,18 +74,14 @@ pub fn find_track_file_issues<'a>(
                     &mut file_path,
                 ) {
                     Ok(true) => None,
-                    Ok(false) => Some(TrackFileIssue::FileMissing),
-                    Err(err) => Some(TrackFileIssue::FileError(err)),
+                    Ok(false) => Some(TrackFileIssue::FileMissing { file_path }),
+                    Err(err) => Some(TrackFileIssue::FileError { file_path, err }),
                 });
-            let file_path = Some(file_path);
-            future::ready(file_issue.map(|file_issue| {
-                Ok(TrackFileIssueItem {
-                    db_id,
-                    db_path,
-                    file_path,
-                    file_issue,
-                })
-            }))
+            future::ready(Ok(file_issue.map(|file_issue| TrackFileIssueItem {
+                db_id,
+                db_path,
+                file_issue,
+            })))
         }
     })
     .boxed()
@@ -115,7 +103,7 @@ pub(crate) async fn find_missing_track_ids<'a>(
                 db_id, file_issue, ..
             } = item;
             future::ready(Ok(
-                matches!(file_issue, TrackFileIssue::FileMissing).then_some(db_id)
+                matches!(file_issue, TrackFileIssue::FileMissing { .. }).then_some(db_id)
             ))
         })
         .try_collect()
