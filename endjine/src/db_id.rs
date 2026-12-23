@@ -1,13 +1,10 @@
 // SPDX-FileCopyrightText: The endjine authors
 // SPDX-License-Identifier: MPL-2.0
 
-#![allow(unreachable_pub, reason = "False positive?")]
-
 /// Macro for defining type-safe database ID wrappers for _SQLx_.
 ///
 /// This macro creates a newtype wrapper for defining type-safe database IDs.
 #[allow(clippy::doc_markdown, reason = "SQLx")]
-#[macro_export]
 macro_rules! db_id {
     ($name:ident) => {
         #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -84,8 +81,10 @@ macro_rules! db_id {
         }
     };
 }
+pub(crate) use db_id;
 
 #[cfg(test)]
+#[allow(unreachable_pub, reason = "generated type is only used by the tests")]
 mod tests {
     db_id!(TestId);
 

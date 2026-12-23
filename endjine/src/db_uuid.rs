@@ -5,7 +5,6 @@
 ///
 /// This macro creates a newtype wrapper for defining type-safe database UUIDs.
 #[allow(clippy::doc_markdown, reason = "SQLx")]
-#[macro_export]
 macro_rules! db_uuid {
     ($name:ident) => {
         #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -81,6 +80,7 @@ macro_rules! db_uuid {
         }
     };
 }
+pub(crate) use db_uuid;
 
 db_uuid!(DbUuid);
 

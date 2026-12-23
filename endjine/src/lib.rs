@@ -37,9 +37,11 @@ mod database;
 pub use self::database::{backup_database, new_backup_file_path, open_database, optimize_database};
 
 mod db_id;
+pub(crate) use self::db_id::db_id;
 
 mod db_uuid;
 pub use self::db_uuid::DbUuid;
+pub(crate) use self::db_uuid::db_uuid;
 
 mod historylist;
 pub use self::historylist::{Historylist, HistorylistEntity, HistorylistEntityId, HistorylistId};
