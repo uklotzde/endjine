@@ -91,6 +91,16 @@ pub(crate) struct Track {
 }
 
 impl Track {
+    /// Identifies the track in a playlist.
+    ///
+    /// A relinked track is identified by the original track.
+    #[must_use]
+    pub(crate) fn original_uri(&self) -> &str {
+        self.linked_from
+            .as_ref()
+            .map_or(&self.uri, |linked_from| &linked_from.uri)
+    }
+
     #[must_use]
     pub(crate) fn isrc(&self) -> Option<&str> {
         self.external_ids.as_ref()?.isrc.as_deref()

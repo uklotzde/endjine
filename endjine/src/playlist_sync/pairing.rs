@@ -118,7 +118,7 @@ pub(crate) struct Entries<K> {
     pub remote: Vec<RemoteEntry<K>>,
 }
 
-impl<K: Clone> Entries<K> {
+impl<K> Entries<K> {
     /// Pairs or ignores open entries according to their mappings.
     fn apply_mappings(&mut self, mappings: &MappingStore) {
         for entry in &mut self.local {
@@ -335,7 +335,6 @@ pub(crate) async fn pair_entries<K, S>(
     entries: &mut Entries<K>,
 ) -> anyhow::Result<Option<LocalLibrary>>
 where
-    K: Clone,
     S: RemoteSearch,
 {
     let isrcs = &LocalIsrcs::new(params.resolver);
@@ -488,7 +487,6 @@ async fn search_local_tracks<K, S>(
     entries: &mut Entries<K>,
     isrcs: &LocalIsrcs<'_>,
 ) where
-    K: Clone,
     S: RemoteSearch,
 {
     let PairingParams {
@@ -564,9 +562,7 @@ async fn search_local_tracks<K, S>(
                         score,
                     },
                 ) else {
-                    entry
-                        .status
-                        .apply_mapping(mappings.find_by_local(&entry.key));
+                    // Remains open until the new mapping is applied.
                     continue;
                 };
                 UnpairedTrack::new(report, reason).with_candidates(report_candidates)

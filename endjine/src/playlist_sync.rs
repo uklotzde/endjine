@@ -20,7 +20,7 @@
 
 mod edit;
 #[cfg(test)]
-pub(crate) use self::edit::move_range;
+pub(crate) use self::edit::apply_list_edit;
 pub(crate) use self::edit::{ListEdit, plan_list_edits};
 
 mod isrc;

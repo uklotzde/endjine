@@ -153,23 +153,28 @@ impl SpotifyClient {
             .context("parse response")
     }
 
-    /// Sends a request with a JSON body.
+    /// Modifies the items of a playlist.
     ///
     /// Only `idempotent` requests are retried after ambiguous failures.
-    async fn send_json<B: Serialize, T: DeserializeOwned>(
+    ///
+    /// Returns the new snapshot id.
+    async fn modify_items(
         &self,
         method: Method,
-        url: &str,
-        body: &B,
+        playlist_id: &str,
+        body: &impl Serialize,
         idempotent: bool,
-    ) -> anyhow::Result<T> {
-        self.send(idempotent, |http| {
-            http.request(method.clone(), url).json(body)
-        })
-        .await?
-        .json()
-        .await
-        .context("parse response")
+    ) -> anyhow::Result<String> {
+        let url = format!("{API_BASE_URL}/playlists/{playlist_id}/items");
+        let response: SnapshotResponse = self
+            .send(idempotent, |http| {
+                http.request(method.clone(), &url).json(body)
+            })
+            .await?
+            .json()
+            .await
+            .context("parse response")?;
+        Ok(response.snapshot_id)
     }
 
     /// Fetches the metadata of a playlist.
@@ -232,13 +237,11 @@ impl SpotifyClient {
             position: usize,
         }
         debug_assert!(uris.len() <= MAX_ITEMS_PER_REQUEST);
-        let url = format!("{API_BASE_URL}/playlists/{playlist_id}/items");
-        let response: SnapshotResponse = self
+        self
             // Retrying might insert the items twice.
-            .send_json(Method::POST, &url, &Body { uris, position }, false)
+            .modify_items(Method::POST, playlist_id, &Body { uris, position }, false)
             .await
-            .context("add playlist items")?;
-        Ok(response.snapshot_id)
+            .context("add playlist items")
     }
 
     /// Removes all occurrences of items from a playlist.
@@ -260,17 +263,15 @@ impl SpotifyClient {
             snapshot_id: &'a str,
         }
         debug_assert!(uris.len() <= MAX_ITEMS_PER_REQUEST);
-        let url = format!("{API_BASE_URL}/playlists/{playlist_id}/items");
         let body = Body {
             items: uris.iter().map(|uri| Item { uri }).collect(),
             snapshot_id,
         };
-        let response: SnapshotResponse = self
+        self
             // Removing all occurrences again has no effect.
-            .send_json(Method::DELETE, &url, &body, true)
+            .modify_items(Method::DELETE, playlist_id, &body, true)
             .await
-            .context("remove playlist items")?;
-        Ok(response.snapshot_id)
+            .context("remove playlist items")
     }
 
     /// Moves a range of consecutive items within a playlist.
@@ -292,19 +293,17 @@ impl SpotifyClient {
             range_length: usize,
             snapshot_id: &'a str,
         }
-        let url = format!("{API_BASE_URL}/playlists/{playlist_id}/items");
         let body = Body {
             range_start,
             insert_before,
             range_length,
             snapshot_id,
         };
-        let response: SnapshotResponse = self
+        self
             // Retrying might move the item twice.
-            .send_json(Method::PUT, &url, &body, false)
+            .modify_items(Method::PUT, playlist_id, &body, false)
             .await
-            .context("reorder playlist items")?;
-        Ok(response.snapshot_id)
+            .context("reorder playlist items")
     }
 }
 

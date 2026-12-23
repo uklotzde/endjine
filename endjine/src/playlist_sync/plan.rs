@@ -143,15 +143,18 @@ where
     L: SideKey,
     R: SideKey,
 {
-    let mut local_pairs = paired_items(&local);
-    let mut remote_pairs = paired_items(&remote);
     let mut local_unknown = HashSet::new();
     let mut remote_unknown = HashSet::new();
     let (merged, conflicts) = match (base, initial) {
-        (None, InitialSync::Local) => (local_pairs, Vec::new()),
-        (None, InitialSync::Remote) => (remote_pairs, Vec::new()),
+        (None, InitialSync::Local) => (paired_items(&local), Vec::new()),
+        (None, InitialSync::Remote) => (paired_items(&remote), Vec::new()),
         (None, InitialSync::Union) => {
-            let outcome = merge(&[], &local_pairs, &remote_pairs, preferred);
+            let outcome = merge(
+                &[],
+                &paired_items(&local),
+                &paired_items(&remote),
+                preferred,
+            );
             (outcome.merged, outcome.conflicts)
         }
         (Some(base), _) => {
@@ -165,8 +168,8 @@ where
                     count = local_unknown.len() + remote_unknown.len()
                 );
             }
-            local_pairs = paired_items(&local);
-            remote_pairs = paired_items(&remote);
+            let mut local_pairs = paired_items(&local);
+            let mut remote_pairs = paired_items(&remote);
             insert_missing_from(&mut local_pairs, base, |pair| local_unknown.contains(pair));
             insert_missing_from(&mut remote_pairs, base, |pair| {
                 remote_unknown.contains(pair)

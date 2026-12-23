@@ -5,7 +5,9 @@
 
 use std::collections::HashMap;
 
-use super::matching::{MatchOutcome, MatchThresholds, TrackMetadata, select_best_match};
+use super::matching::{
+    MatchOutcome, MatchThresholds, TrackMetadata, match_score_at_least, select_best_match,
+};
 
 /// Words that occur in more tracks are not used for finding candidates,
 /// unless all words of a track are that common.
@@ -56,7 +58,7 @@ impl MetadataIndex {
     /// Other tracks could not reach the minimum similarity of both
     /// the title and the artists. Common words are ignored.
     #[must_use]
-    pub(crate) fn candidate_indexes(&self, metadata: &TrackMetadata) -> Vec<usize> {
+    fn candidate_indexes(&self, metadata: &TrackMetadata) -> Vec<usize> {
         let postings = metadata_words(metadata)
             .filter_map(|word| self.by_word.get(word))
             .collect::<Vec<_>>();
@@ -78,6 +80,29 @@ impl MetadataIndex {
         indexes.sort_unstable();
         indexes.dedup();
         indexes
+    }
+
+    /// Indexes of the best candidates with at least the minimum score.
+    ///
+    /// Sorted by descending score.
+    #[must_use]
+    pub(crate) fn best_candidates(
+        &self,
+        metadata: &TrackMetadata,
+        min_score: f64,
+        max_count: usize,
+    ) -> Vec<usize> {
+        let mut scored = self
+            .candidate_indexes(metadata)
+            .into_iter()
+            .filter_map(|index| {
+                match_score_at_least(metadata, &self.metadata[index], min_score)
+                    .map(|score| (index, score.score))
+            })
+            .collect::<Vec<_>>();
+        scored.sort_by(|(_, lhs), (_, rhs)| rhs.total_cmp(lhs));
+        scored.truncate(max_count);
+        scored.into_iter().map(|(index, _)| index).collect()
     }
 
     /// Finds a track by its metadata.

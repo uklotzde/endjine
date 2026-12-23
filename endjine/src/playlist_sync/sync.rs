@@ -8,7 +8,7 @@ use std::{collections::HashSet, fmt, path::Path};
 use anyhow::{Context as _, ensure};
 use sqlx::SqlitePool;
 
-use crate::{OriginTrackRef, Playlist, PlaylistId, TrackFileResolver, backup_database};
+use crate::{OriginTrackRef, Playlist, PlaylistId, TrackFileResolver, database::begin_exclusive};
 
 use super::{
     Entries, InitialSync, ListEdit, LocalEntry, MappingStore, MatchThresholds, PairingParams,
@@ -66,13 +66,13 @@ pub struct SyncParams<'a> {
     /// For reading the ISRC from audio files.
     pub resolver: &'a TrackFileResolver,
 
-    /// Path of the local playlist, for identifying the state.
+    /// Path of the local playlist.
     pub local_playlist_path: &'a str,
 
-    pub local_playlist_id: PlaylistId,
-
     /// How to combine both playlists without a previous state.
-    pub initial: InitialSync,
+    ///
+    /// Required for the first synchronization, otherwise ignored.
+    pub initial: Option<InitialSync>,
 
     /// The side that wins conflicts.
     pub preferred: Side,
@@ -91,30 +91,30 @@ pub struct SyncParams<'a> {
     /// No backup is created if the local playlist remains unchanged.
     pub backup_file_path: Option<&'a Path>,
 
-    /// File for the new state, which is saved after the changes have been applied.
+    /// File with the state of the previous synchronization, if any.
+    ///
+    /// The new state is saved after the changes have been applied.
     pub state_file: &'a Path,
 
-    /// File for the mappings, which are saved if they have been modified.
+    /// File with the mappings, which are saved if they have been modified.
     pub mapping_file: &'a Path,
 }
 
 /// Synchronizes a local playlist with a remote playlist.
 ///
-/// `state` is the state of the previous synchronization, if any. The new
-/// state is saved after the changes have been applied, before anything else
+/// The new state is saved after the changes have been applied, before anything else
 /// could fail. Otherwise the next synchronization would merge against an
 /// outdated base.
 ///
-/// New automatic matches are added to `mappings`, which are saved
+/// New automatic matches are added to the mappings, which are saved
 /// in any case, i.e. also after a dry run or a failure.
 pub(crate) async fn sync_playlist<R: RemotePlaylist>(
     pool: &SqlitePool,
     remote: &R,
-    mappings: &mut MappingStore,
-    state: Option<&SyncState>,
     params: &SyncParams<'_>,
 ) -> anyhow::Result<SyncReport> {
-    let result = sync(pool, remote, mappings, state, params).await;
+    let mut mappings = MappingStore::load(params.mapping_file).context("load mappings")?;
+    let result = sync(pool, remote, &mut mappings, params).await;
     let saved = mappings.save_if_modified(params.mapping_file);
     match result {
         Ok(report) => saved.map(|()| report),
@@ -131,7 +131,6 @@ async fn sync<R: RemotePlaylist>(
     pool: &SqlitePool,
     remote: &R,
     mappings: &mut MappingStore,
-    state: Option<&SyncState>,
     params: &SyncParams<'_>,
 ) -> anyhow::Result<SyncReport> {
     let SyncParams {
@@ -147,17 +146,30 @@ async fn sync<R: RemotePlaylist>(
     } = *params;
     let remote_playlist_id = remote.id();
 
-    if let Some(state) = state {
+    let state = SyncState::load(state_file).context("load sync state")?;
+    let initial = if let Some(state) = &state {
         state.ensure_playlists(local_playlist_path, remote_playlist_id)?;
-    }
+        // Irrelevant with a common base.
+        InitialSync::default()
+    } else {
+        initial.context(
+            "first synchronization of this playlist: specify how to combine both playlists with the \"initial\" option",
+        )?
+    };
+    let local_playlist_id = Playlist::load_id_by_path(pool, local_playlist_path).await?;
 
     let mut report = SyncReport {
         local_playlist: local_playlist_path.to_owned(),
         remote_playlist: remote_playlist_id.to_owned(),
         ..Default::default()
     };
-    let (mut entries, remote_current_keys, version) =
-        read_playlists(pool, remote, params, &mut report.remote_duplicates).await?;
+    let (mut entries, remote_current_keys, version) = read_playlists(
+        pool,
+        remote,
+        local_playlist_id,
+        &mut report.remote_duplicates,
+    )
+    .await?;
 
     let pairing_params = PairingParams {
         pool,
@@ -168,7 +180,7 @@ async fn sync<R: RemotePlaylist>(
     let library = pair_entries(&pairing_params, mappings, &mut entries).await?;
 
     // Plan the synchronization.
-    let base = state.map(|state| state.base.as_slice());
+    let base = state.as_ref().map(|state| state.base.as_slice());
     let plan = plan_sync(
         base,
         entries.local_items(),
@@ -200,6 +212,7 @@ async fn sync<R: RemotePlaylist>(
     }
 
     let changes = PlannedChanges {
+        local_playlist_id,
         local_target: (local_current_keys != local_target_keys)
             .then_some((local_target_refs, local_target_keys.as_slice())),
         local_current_keys: &local_current_keys,
@@ -232,12 +245,12 @@ async fn sync<R: RemotePlaylist>(
 async fn read_playlists<R: RemotePlaylist>(
     pool: &SqlitePool,
     remote: &R,
-    params: &SyncParams<'_>,
+    local_playlist_id: PlaylistId,
     remote_duplicates: &mut Vec<ReportTrack>,
 ) -> anyhow::Result<(Entries<R::Key>, Vec<R::Key>, String)> {
     let read_local = async {
         let mut connection = pool.acquire().await?;
-        load_local_playlist(&mut connection, params.local_playlist_id)
+        load_local_playlist(&mut connection, local_playlist_id)
             .await
             .context("load local playlist")
     };
@@ -337,6 +350,7 @@ pub(crate) fn plan_remote_edits<R: RemotePlaylist>(
 
 /// The planned changes of both playlists.
 struct PlannedChanges<'a, K> {
+    local_playlist_id: PlaylistId,
     /// The keys of the local playlist from which the changes have been planned.
     local_current_keys: &'a [String],
     /// The new tracks and their keys, if the local playlist is modified.
@@ -357,6 +371,7 @@ async fn apply_changes<R: RemotePlaylist>(
     changes: PlannedChanges<'_, R::Key>,
 ) -> anyhow::Result<String> {
     let PlannedChanges {
+        local_playlist_id,
         local_current_keys,
         local_target,
         remote_edits,
@@ -364,7 +379,6 @@ async fn apply_changes<R: RemotePlaylist>(
     } = changes;
     let SyncParams {
         local_playlist_path,
-        local_playlist_id,
         backup_file_path,
         ..
     } = *params;
@@ -372,21 +386,11 @@ async fn apply_changes<R: RemotePlaylist>(
     if local_target.is_none() && remote_edits.is_empty() {
         return Ok(version);
     }
-    // A backup cannot be created within a transaction, i.e. after locking.
-    if let (Some(backup_file_path), Some(_)) = (backup_file_path, &local_target) {
-        backup_database(pool, backup_file_path)
-            .await
-            .context("back up database")?;
-    }
     // Lock the database before modifying the remote playlist. This fails
     // early if another application like Engine DJ is accessing it, and the
     // final commit cannot be blocked by readers.
     let mut tx = if local_target.is_some() {
-        Some(
-            pool.begin_with("BEGIN EXCLUSIVE")
-                .await
-                .context("lock the database for writing, make sure that Engine DJ is closed")?,
-        )
+        Some(begin_exclusive(pool, backup_file_path).await?)
     } else {
         None
     };

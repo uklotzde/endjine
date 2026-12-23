@@ -9,9 +9,9 @@ use anyhow::ensure;
 use sqlx::SqlitePool;
 
 use crate::playlist_sync::{
-    ListEdit, MappingStore, RemoteCandidate, RemoteItem, RemotePlaylist, RemotePlaylistInfo,
-    RemoteSearch, RemoteTrack, ReportTrack, SearchTerms, SideKey, SyncParams, SyncReport,
-    SyncState, TrackMetadata, sync_playlist,
+    ListEdit, RemoteCandidate, RemoteItem, RemotePlaylist, RemotePlaylistInfo, RemoteSearch,
+    RemoteTrack, ReportTrack, SearchTerms, SideKey, SyncParams, SyncReport, TrackMetadata,
+    sync_playlist,
 };
 
 use super::{
@@ -78,21 +78,18 @@ impl fmt::Display for RemoteKey {
 
 /// Synchronizes a local playlist with a Spotify playlist.
 ///
-/// See [`SyncParams`] for the parameters and [`sync_playlist`] for the
-/// handling of `state` and `mappings`.
+/// See [`SyncParams`] for the parameters.
 pub async fn sync_spotify_playlist(
     pool: &SqlitePool,
     client: &SpotifyClient,
     spotify_playlist_id: &str,
-    mappings: &mut MappingStore,
-    state: Option<&SyncState>,
     params: &SyncParams<'_>,
 ) -> anyhow::Result<SyncReport> {
     let playlist = SpotifyPlaylist {
         client,
         id: spotify_playlist_id,
     };
-    sync_playlist(pool, &playlist, mappings, state, params).await
+    sync_playlist(pool, &playlist, params).await
 }
 
 /// A Spotify playlist.
@@ -125,11 +122,10 @@ impl RemotePlaylist for SpotifyPlaylist<'_> {
 
     async fn apply_edit(&self, edit: ListEdit<String>, version: &str) -> anyhow::Result<String> {
         let Self { client, id } = *self;
-        let mut snapshot_id = version.to_owned();
         match edit {
             ListEdit::Remove { items } => {
                 log::debug!("Removing {} item(s)", items.len());
-                snapshot_id = client.remove_items(id, &items, &snapshot_id).await?;
+                client.remove_items(id, &items, version).await
             }
             ListEdit::Move {
                 from,
@@ -137,16 +133,15 @@ impl RemotePlaylist for SpotifyPlaylist<'_> {
                 insert_before,
             } => {
                 log::debug!("Moving {length} item(s) from {from} before {insert_before}");
-                snapshot_id = client
-                    .move_items(id, from, length, insert_before, &snapshot_id)
-                    .await?;
+                client
+                    .move_items(id, from, length, insert_before, version)
+                    .await
             }
             ListEdit::Insert { position, items } => {
                 log::debug!("Inserting {} item(s) at {position}", items.len());
-                snapshot_id = client.add_items(id, &items, position).await?;
+                client.add_items(id, &items, position).await
             }
         }
-        Ok(snapshot_id)
     }
 
     /// Compares the URIs. Unavailable items are compared by their position,
@@ -183,17 +178,10 @@ impl RemoteSearch for SpotifyPlaylist<'_> {
         let tracks = self.client.search_tracks(query).await?;
         let candidates = tracks
             .into_iter()
-            .map(|mut track| {
-                // Identify a relinked track by the original track like
-                // in the playlist, see `remote_key()`.
-                if let Some(linked_from) = track.linked_from.take() {
-                    track.uri = linked_from.uri;
-                }
-                RemoteCandidate {
-                    metadata: spotify_metadata(&track),
-                    report: spotify_report_track(&track, None),
-                    id: track.uri,
-                }
+            .map(|track| RemoteCandidate {
+                metadata: spotify_metadata(&track),
+                report: spotify_report_track(&track, None),
+                id: track.original_uri().to_owned(),
             })
             .collect();
         Ok(candidates)
@@ -211,13 +199,7 @@ fn remote_key(position: usize, item: &PlaylistItem) -> RemoteKey {
                 position,
             }
         }
-        Some(PlayableItem::Track(track)) => RemoteKey::Uri(
-            track
-                .linked_from
-                .as_ref()
-                .map_or(&track.uri, |linked_from| &linked_from.uri)
-                .clone(),
-        ),
+        Some(PlayableItem::Track(track)) => RemoteKey::Uri(track.original_uri().to_owned()),
         Some(PlayableItem::Episode(episode)) => RemoteKey::Uri(episode.uri.clone()),
         Some(PlayableItem::Unknown) | None => RemoteKey::Unavailable { position },
     }
@@ -231,12 +213,11 @@ fn remote_items(items: Vec<PlaylistItem>) -> Vec<RemoteItem<RemoteKey>> {
         .map(|(position, item)| {
             let key = remote_key(position, &item);
             let (track, report) = match (item.into_playable(), &key) {
-                (Some(PlayableItem::Track(mut track)), RemoteKey::Uri(uri)) => {
+                (Some(PlayableItem::Track(track)), RemoteKey::Uri(uri)) => {
                     // Match a relinked track by the relinked metadata.
                     let metadata = spotify_metadata(&track);
-                    track.uri.clone_from(uri);
                     let report = spotify_report_track(&track, Some(position));
-                    let id = track.uri;
+                    let id = uri.clone();
                     (Ok(RemoteTrack { id, metadata }), report)
                 }
                 (Some(PlayableItem::Track(track)), _) => (
@@ -278,7 +259,7 @@ fn spotify_metadata(track: &Track) -> TrackMetadata {
 
 fn spotify_report_track(track: &Track, position: Option<usize>) -> ReportTrack {
     ReportTrack {
-        key: track.uri.clone(),
+        key: track.original_uri().to_owned(),
         artist: Some(track.artist_names()).filter(|artist| !artist.is_empty()),
         title: Some(track.name.clone()),
         album: track.album_name().map(ToOwned::to_owned),
@@ -331,9 +312,11 @@ fn search_queries(terms: &SearchTerms, metadata: &TrackMetadata) -> Vec<String> 
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
     use super::*;
     use crate::playlist_sync::{
-        InitialSync, PairKey, Side, SideItem, move_range, plan_remote_edits, plan_sync,
+        InitialSync, PairKey, Side, SideItem, apply_list_edit, plan_remote_edits, plan_sync,
         remote_entries, target_keys,
     };
 
@@ -348,26 +331,20 @@ mod tests {
         RemoteKey::Uri(format!("spotify:track:{id}"))
     }
 
+    /// The URIs of the items, `None` for unavailable items.
+    fn uris(keys: &[RemoteKey]) -> Vec<Option<String>> {
+        keys.iter()
+            .map(|key| key.uri().map(ToOwned::to_owned))
+            .collect()
+    }
+
     /// Applies the edits like the Spotify API, i.e. by URI and position.
     fn apply(keys: &[RemoteKey], edits: Vec<ListEdit<String>>) -> Vec<Option<String>> {
-        let mut uris = keys
-            .iter()
-            .map(|key| key.uri().map(ToOwned::to_owned))
-            .collect::<Vec<_>>();
+        let mut uris = uris(keys);
         for edit in edits {
-            match edit {
-                ListEdit::Remove { items } => {
-                    uris.retain(|uri| uri.as_ref().is_none_or(|uri| !items.contains(uri)));
-                }
-                ListEdit::Move {
-                    from,
-                    length,
-                    insert_before,
-                } => move_range(&mut uris, from, length, insert_before),
-                ListEdit::Insert { position, items } => {
-                    uris.splice(position..position, items.into_iter().map(Some));
-                }
-            }
+            let Ok(edit) = edit
+                .try_map_items(|items| Ok::<_, Infallible>(items.into_iter().map(Some).collect()));
+            apply_list_edit(&mut uris, &edit);
         }
         uris
     }
@@ -378,13 +355,7 @@ mod tests {
         let current = [uri("a"), unavailable.clone(), uri("b"), uri("x")];
         let target = [uri("b"), unavailable, uri("a"), uri("c")];
         let edits = plan_edits(&current, &target).unwrap();
-        assert_eq!(
-            apply(&current, edits),
-            target
-                .iter()
-                .map(|key| key.uri().map(ToOwned::to_owned))
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(apply(&current, edits), uris(&target));
     }
 
     #[test]
@@ -407,13 +378,7 @@ mod tests {
                 .iter()
                 .all(|edit| !matches!(edit, ListEdit::Remove { .. }))
         );
-        assert_eq!(
-            apply(&current, edits),
-            target
-                .iter()
-                .map(|key| key.uri().map(ToOwned::to_owned))
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(apply(&current, edits), uris(&target));
     }
 
     #[test]

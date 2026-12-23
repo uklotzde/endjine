@@ -12,9 +12,7 @@ mod matching;
 #[cfg(test)]
 pub(crate) use self::matching::MatchScore;
 pub use self::matching::MatchThresholds;
-pub(crate) use self::matching::{
-    MatchOutcome, TrackMetadata, match_score_at_least, select_best_match,
-};
+pub(crate) use self::matching::{MatchOutcome, TrackMetadata, select_best_match};
 
 mod normalize;
 use self::normalize::normalize_text;

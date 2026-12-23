@@ -83,7 +83,7 @@ where
 }
 
 /// Moves a range of consecutive items, see [`ListEdit::Move`].
-pub(crate) fn move_range<T>(list: &mut Vec<T>, from: usize, length: usize, insert_before: usize) {
+fn move_range<T>(list: &mut Vec<T>, from: usize, length: usize, insert_before: usize) {
     debug_assert!(insert_before <= from || insert_before >= from + length);
     let items = list.drain(from..from + length).collect::<Vec<_>>();
     let position = if insert_before > from {
@@ -122,16 +122,16 @@ where
     let mut edits = Vec::new();
 
     // Removals, including all duplicates.
-    let mut removed = Vec::new();
-    let mut removed_set = HashSet::new();
-    for item in current {
-        if (!target_set.contains(item) || counts[item] > 1) && removed_set.insert(item) {
-            removed.push(item.clone());
-        }
-    }
+    let is_removed = |item: &K| !target_set.contains(item) || counts[item] > 1;
+    let removed = current
+        .iter()
+        .filter(|item| is_removed(item))
+        .unique()
+        .cloned()
+        .collect::<Vec<_>>();
     let mut working = current
         .iter()
-        .filter(|item| !removed_set.contains(item))
+        .filter(|item| !is_removed(item))
         .cloned()
         .collect::<Vec<_>>();
     edits.extend(
@@ -201,26 +201,25 @@ where
 
     // Inserts of missing items in ascending target order.
     let working_set = working.iter().cloned().collect::<HashSet<_>>();
-    let mut pending: Option<(usize, Vec<K>)> = None;
     for (position, item) in target.iter().enumerate() {
         if working_set.contains(item) {
-            if let Some((position, items)) = pending.take() {
-                edits.push(ListEdit::Insert { position, items });
-            }
             continue;
         }
-        match &mut pending {
-            Some((_, items)) if items.len() < max_batch_size => items.push(item.clone()),
-            _ => {
-                if let Some((position, items)) = pending.take() {
-                    edits.push(ListEdit::Insert { position, items });
-                }
-                pending = Some((position, vec![item.clone()]));
-            }
+        // Extend the preceding insert if the items are consecutive.
+        if let Some(ListEdit::Insert {
+            position: start,
+            items,
+        }) = edits.last_mut()
+            && *start + items.len() == position
+            && items.len() < max_batch_size
+        {
+            items.push(item.clone());
+        } else {
+            edits.push(ListEdit::Insert {
+                position,
+                items: vec![item.clone()],
+            });
         }
-    }
-    if let Some((position, items)) = pending {
-        edits.push(ListEdit::Insert { position, items });
     }
 
     edits

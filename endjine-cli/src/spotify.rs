@@ -10,10 +10,9 @@ use clap::{Args, Subcommand, ValueEnum};
 use sqlx::SqlitePool;
 
 use endjine::{
-    LibraryPath, MatchThresholds, Playlist,
+    LibraryPath, MatchThresholds,
     playlist_sync::{
-        InitialSync, MappingStore, Side, SyncParams, SyncReport, SyncState, UnpairedTrack,
-        local_track_key,
+        InitialSync, MappingStore, Side, SyncParams, SyncReport, UnpairedTrack, local_track_key,
     },
     spotify::{
         DEFAULT_REDIRECT_PORT, SpotifyClient, login as login_spotify, parse_spotify_id,
@@ -56,11 +55,9 @@ impl SpotifyArgs {
         data_file(self.token_file.as_ref(), "token.json")
     }
 
-    /// Loads the mappings and returns them with their file.
-    fn load_mappings(&self) -> anyhow::Result<(MappingStore, PathBuf)> {
-        let mapping_file = data_file(self.mapping_file.as_ref(), "mappings.json")?;
-        let mappings = MappingStore::load(&mapping_file).context("load mappings")?;
-        Ok((mappings, mapping_file))
+    /// The file with the track mappings.
+    fn mapping_file(&self) -> anyhow::Result<PathBuf> {
+        data_file(self.mapping_file.as_ref(), "mappings.json")
     }
 }
 
@@ -174,7 +171,7 @@ struct SyncArgs {
     no_search: bool,
 
     /// Minimum score in the range [0, 1] for accepting a match automatically.
-    #[arg(long, default_value_t = MatchThresholds::default().accept)]
+    #[arg(long, default_value_t = MatchThresholds::default().accept, value_parser = crate::parse_score)]
     min_score: f64,
 
     /// File with the state of the last synchronization.
@@ -292,19 +289,8 @@ async fn sync(
         report_file,
         music_dir,
     } = sync_args;
-    ensure!(
-        (0.0..=1.0).contains(min_score),
-        "the minimum score must be in the range [0, 1]"
-    );
     let spotify_playlist_id = parse_spotify_id(spotify_playlist, "playlist")?;
     let resolver = music_dir.track_file_resolver(library_path)?;
-    let Some(local_playlist_id) = Playlist::find_id_by_path(pool, playlist_path)
-        .await
-        .context("find playlist by path")?
-    else {
-        bail!("playlist \"{playlist_path}\" not found");
-    };
-
     let state_file = data_file(
         state_file.as_ref(),
         Path::new("playlists").join(format!("{spotify_playlist_id}.json")),
@@ -312,23 +298,10 @@ async fn sync(
     let report_file = report_file
         .clone()
         .unwrap_or_else(|| state_file.with_extension("report.json"));
-    let state = SyncState::load(&state_file).context("load sync state")?;
-    let initial = match (&state, initial) {
-        (Some(_), _) => InitialSync::default(),
-        (None, Some(initial)) => (*initial).into(),
-        (None, None) => {
-            bail!(
-                "first synchronization of this playlist: specify how to combine both playlists with --initial"
-            );
-        }
-    };
-
-    let (mut mappings, mapping_file) = args.load_mappings()?;
+    let mapping_file = args.mapping_file()?;
     let client = SpotifyClient::new(args.token_file()?)?;
 
-    let backup_file_path = (!dry_run && !no_backup)
-        .then(|| endjine::new_backup_file_path(db_file_path))
-        .transpose()?;
+    let backup_file_path = crate::backup_file_path(db_file_path, *dry_run, *no_backup)?;
     let thresholds = MatchThresholds {
         accept: *min_score,
         ..Default::default()
@@ -336,8 +309,7 @@ async fn sync(
     let params = SyncParams {
         resolver: &resolver,
         local_playlist_path: playlist_path,
-        local_playlist_id,
-        initial,
+        initial: initial.map(Into::into),
         preferred: (*prefer).into(),
         thresholds,
         search: !no_search,
@@ -346,24 +318,14 @@ async fn sync(
         state_file: &state_file,
         mapping_file: &mapping_file,
     };
-    let report = sync_spotify_playlist(
-        pool,
-        &client,
-        &spotify_playlist_id,
-        &mut mappings,
-        state.as_ref(),
-        &params,
-    )
-    .await?;
+    let report = sync_spotify_playlist(pool, &client, &spotify_playlist_id, &params).await?;
     report.save(&report_file).context("save report")?;
     log_report(&report);
     log::info!(
         "Stored report in \"{report_file}\"",
         report_file = report_file.display()
     );
-    if !report.applied {
-        log::info!("Dry run: nothing has been modified, omit --dry-run to apply the changes");
-    }
+    crate::log_dry_run(!report.applied);
     Ok(())
 }
 
@@ -469,7 +431,8 @@ async fn map(
         .as_deref()
         .map(parse_spotify_track_uri)
         .transpose()?;
-    let (mut mappings, mapping_file) = args.load_mappings()?;
+    let mapping_file = args.mapping_file()?;
+    let mut mappings = MappingStore::load(&mapping_file).context("load mappings")?;
     match (local.as_deref(), spotify.as_deref()) {
         (Some(local), Some(spotify)) => {
             ensure!(
