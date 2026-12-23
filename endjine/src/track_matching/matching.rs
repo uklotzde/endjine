@@ -266,12 +266,25 @@ pub struct MatchThresholds {
 }
 
 impl MatchThresholds {
+    /// Replaces the minimum score of an accepted match.
+    ///
+    /// The minimum score of reported candidates is lowered along with it,
+    /// so that every acceptable candidate is also reported if ambiguous.
+    #[must_use]
+    pub const fn with_accept(self, accept: f64) -> Self {
+        Self {
+            accept,
+            candidate: self.candidate.min(accept),
+            ..self
+        }
+    }
+
     /// Candidates with a lower score cannot affect the outcome of [`select_best_match()`].
     ///
     /// They can neither be accepted nor reported, and they are too far behind
     /// an accepted candidate to violate the margin.
     #[must_use]
-    fn min_relevant_score(&self) -> f64 {
+    pub(crate) fn min_relevant_score(&self) -> f64 {
         self.candidate.min(self.accept - self.margin)
     }
 }

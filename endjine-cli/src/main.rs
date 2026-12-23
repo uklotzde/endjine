@@ -492,13 +492,7 @@ async fn relocate_missing_tracks(
     } = args;
     let resolver = music_dir.track_file_resolver(library_path)?;
     let base_dir = path::absolute(&base_dir).context("base directory")?;
-    let defaults = batch::RELOCATION_MATCH_THRESHOLDS;
-    let thresholds = MatchThresholds {
-        accept: min_score,
-        // Report near misses below a lowered minimum score as candidates.
-        candidate: defaults.candidate.min(min_score),
-        ..defaults
-    };
+    let thresholds = batch::RELOCATION_MATCH_THRESHOLDS.with_accept(min_score);
     let backup_file_path = backup_file_path(db_file_path, dry_run, no_backup)?;
     log::info!("Track: Relocating missing files with minimum score {min_score:.2}...");
     let summary = batch::relocate_missing_tracks(

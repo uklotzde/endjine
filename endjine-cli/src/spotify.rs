@@ -302,10 +302,7 @@ async fn sync(
     let client = SpotifyClient::new(args.token_file()?)?;
 
     let backup_file_path = crate::backup_file_path(db_file_path, *dry_run, *no_backup)?;
-    let thresholds = MatchThresholds {
-        accept: *min_score,
-        ..Default::default()
-    };
+    let thresholds = MatchThresholds::default().with_accept(*min_score);
     let params = SyncParams {
         resolver: &resolver,
         local_playlist_path: playlist_path,

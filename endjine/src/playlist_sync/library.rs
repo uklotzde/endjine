@@ -78,8 +78,11 @@ impl LocalLibrary {
     ) -> MatchOutcome {
         let has_isrc = !metadata.isrcs.is_empty();
         let library_index = self.index();
-        let indexes =
-            library_index.best_candidates(metadata, thresholds.candidate, MAX_ISRC_CANDIDATES);
+        let indexes = library_index.best_candidates(
+            metadata,
+            thresholds.min_relevant_score(),
+            MAX_ISRC_CANDIDATES,
+        );
         let candidates = future::join_all(indexes.iter().map(|&index| async move {
             let candidate = library_index.metadata()[index].clone();
             if has_isrc {
@@ -91,5 +94,65 @@ impl LocalLibrary {
         }))
         .await;
         select_best_match(metadata, &candidates, thresholds).map_index(|index| indexes[index])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt as _;
+
+    use crate::{DbUuid, FilePath, LibraryPath, TrackFileResolver, TrackId, tests::root_path};
+
+    use super::*;
+
+    #[test]
+    fn accepts_scores_below_the_default_candidate_threshold() {
+        let track_ref = OriginTrackRef {
+            id: TrackId::new(1),
+            db_uuid: DbUuid::nil(),
+        };
+        // Without a path no file is read.
+        let library = LocalLibrary::new(vec![LocalTrack {
+            key: LocalTrack::key(None, None, &track_ref),
+            track_ref,
+            path: None,
+            title: Some("Song".to_owned()),
+            artist: Some("Artist".to_owned()),
+            album: None,
+            remixer: None,
+            length: Some(200),
+        }]);
+        let db_file_path = root_path()
+            .join("Engine Library")
+            .join("Database2")
+            .join("m.db");
+        let library_path = LibraryPath::new(&FilePath::import_path(&db_file_path)).unwrap();
+        let resolver = TrackFileResolver::new(library_path);
+        let isrcs = LocalIsrcs::new(&resolver);
+        let find = |wanted: &TrackMetadata, thresholds: &MatchThresholds| {
+            library
+                .find(wanted, thresholds, &isrcs)
+                .now_or_never()
+                .expect("no pending file access")
+        };
+        // Same title by a different artist.
+        let wanted = TrackMetadata::new("Song", ["Unknown"], None, Some(200.0), None);
+
+        let defaults = MatchThresholds::default();
+        assert_eq!(find(&wanted, &defaults), MatchOutcome::Unmatched);
+        // Also if only the accepted score has been lowered.
+        for thresholds in [
+            defaults.with_accept(0.4),
+            MatchThresholds {
+                accept: 0.4,
+                ..defaults
+            },
+        ] {
+            let outcome = find(&wanted, &thresholds);
+            assert!(
+                matches!(outcome, MatchOutcome::Matched { index: 0, .. }),
+                "{outcome:?}"
+            );
+        }
     }
 }
