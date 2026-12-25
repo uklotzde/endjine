@@ -4,7 +4,7 @@
 use std::{
     cell::OnceCell,
     collections::HashMap,
-    future, io,
+    fs, future, io,
     path::{Path, PathBuf},
 };
 
@@ -152,6 +152,22 @@ impl<'a> TrackFileChecker<'a> {
             self.find_issue(&mut HashMap::new(), db_path),
             Some(TrackFileIssue::FileMissing { .. })
         )
+    }
+
+    /// Checks if the nearest existing directory of a missing file is empty.
+    ///
+    /// The directory might be the mount point of an unmounted volume. Also
+    /// returns `true` if the directory cannot be read. Blocking file I/O.
+    pub(crate) fn is_nearest_dir_empty(&self, db_path: &str) -> bool {
+        let Ok(file_path) = self.resolver.resolve(db_path) else {
+            return true;
+        };
+        file_path
+            .ancestors()
+            .skip(1)
+            .find(|ancestor| ancestor.is_dir())
+            .and_then(|dir| fs::read_dir(dir).ok())
+            .is_none_or(|mut entries| entries.next().is_none())
     }
 
     /// Blocking file I/O.

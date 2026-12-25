@@ -6,13 +6,14 @@
 use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context as _, ensure};
+use futures_util::TryStreamExt as _;
 use sqlx::{SqliteConnection, SqlitePool};
 use tokio::task::block_in_place;
 
 use crate::{
     Track, TrackFileResolver, TrackId,
     batch::{
-        MissingTrack, find_missing_track_ids,
+        MissingTrack, TrackFileIssue, find_track_file_issues,
         find_track_file_issues::{TrackFileChecker, try_load_missing_track},
     },
     database::begin_exclusive,
@@ -30,7 +31,11 @@ pub struct DeletedTrack {
 /// Deletes all tracks whose file is missing.
 ///
 /// Tracks whose path cannot be resolved or whose file is inaccessible are
-/// kept. The tracks are removed from all playlists, unless another track
+/// kept. The files of an unmounted volume must not be considered missing:
+/// Fails if none of the track files exists, and tracks whose nearest existing
+/// directory is empty are kept, because it might be a mount point.
+///
+/// The tracks are removed from all playlists, unless another track
 /// shares their reference. Their performance data and other dependent rows
 /// are deleted by the database. Engine DJ must be closed.
 ///
@@ -45,7 +50,15 @@ pub async fn delete_missing_tracks(
     backup_file_path: Option<&Path>,
     dry_run: bool,
 ) -> anyhow::Result<Vec<DeletedTrack>> {
-    let missing_ids = find_missing_track_ids(pool, resolver).await?;
+    let issues = find_track_file_issues(pool, resolver)
+        .try_collect::<Vec<_>>()
+        .await?;
+    let issue_count = issues.len();
+    let missing_ids = issues
+        .into_iter()
+        .filter(|item| matches!(item.file_issue, TrackFileIssue::FileMissing { .. }))
+        .map(|item| item.db_id)
+        .collect::<Vec<_>>();
     log::info!(
         "Found {count} missing track file(s)",
         count = missing_ids.len()
@@ -53,6 +66,15 @@ pub async fn delete_missing_tracks(
     if missing_ids.is_empty() {
         return Ok(Vec::new());
     }
+    let track_count =
+        sqlx::query_scalar::<_, u64>(r#"SELECT COUNT(*) FROM "Track" WHERE "path" IS NOT NULL"#)
+            .fetch_one(pool)
+            .await?;
+    ensure!(
+        u64::try_from(issue_count)? < track_count,
+        "none of the {track_count} track file(s) exists in \"{root_dir}\", make sure that the volume with the music files is mounted",
+        root_dir = resolver.root_dir().display()
+    );
     let mut tx = if dry_run {
         // Deferred transaction that only acquires a shared lock for reading.
         pool.begin().await?
@@ -71,6 +93,12 @@ pub async fn delete_missing_tracks(
         // The file might have reappeared in the meantime.
         if !block_in_place(|| file_checker.is_missing(path)) {
             log::info!("Keeping track {id}, its file \"{path}\" is no longer missing");
+            continue;
+        }
+        if block_in_place(|| file_checker.is_nearest_dir_empty(path)) {
+            log::warn!(
+                "Keeping track {id}, its file \"{path}\" is missing in an empty directory that might be an unmounted volume"
+            );
             continue;
         }
         // Playlist entries reference the track by its origin. Rows of
@@ -155,4 +183,83 @@ async fn count_playlist_entries_dry_run(
     .fetch_one(&mut *tx)
     .await
     .with_context(|| format!("count playlist entries of track {id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf};
+
+    use crate::{
+        FilePath, LibraryPath,
+        test_db::{empty_database, insert_track},
+    };
+
+    use super::*;
+
+    /// Creates a directory with a resolver for its library.
+    fn test_dir(name: &str) -> (PathBuf, TrackFileResolver) {
+        let dir = std::env::temp_dir().join(format!("endjine-test-{name}-{}", std::process::id()));
+        let db_dir = dir.join("Engine Library").join("Database2");
+        fs::create_dir_all(&db_dir).unwrap();
+        let library_path = LibraryPath::new(&FilePath::import_path(&db_dir.join("m.db"))).unwrap();
+        (dir, TrackFileResolver::new(library_path))
+    }
+
+    async fn delete(
+        pool: &SqlitePool,
+        resolver: &TrackFileResolver,
+    ) -> anyhow::Result<Vec<TrackId>> {
+        let dry_run = delete_missing_tracks(pool, resolver, None, true).await;
+        let deleted = delete_missing_tracks(pool, resolver, None, false).await;
+        assert_eq!(dry_run.is_ok(), deleted.is_ok());
+        let ids = |tracks: Vec<DeletedTrack>| {
+            let mut ids = tracks
+                .into_iter()
+                .map(|deleted| deleted.track.id)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        };
+        let deleted = ids(deleted?);
+        assert_eq!(ids(dry_run?), deleted);
+        Ok(deleted)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keep_tracks_of_unmounted_volumes() {
+        let (dir, resolver) = test_dir("delete-missing");
+        let pool = empty_database().await;
+        for (id, path) in [
+            (1, "../Music/Album/a.mp3"),
+            (2, "../Music/Album/b.mp3"),
+            (3, "../Mounted/c.mp3"),
+            (4, "../Mounted/Album/d.mp3"),
+            (5, "../Music/Deleted/e.mp3"),
+        ] {
+            insert_track(&pool, id, path).await;
+        }
+
+        // All files are missing.
+        fs::create_dir_all(dir.join("Music")).unwrap();
+        fs::create_dir_all(dir.join("Mounted")).unwrap();
+        assert!(delete(&pool, &resolver).await.is_err());
+
+        // Only one of the volumes is mounted.
+        fs::create_dir_all(dir.join("Music/Album")).unwrap();
+        fs::write(dir.join("Music/Album/a.mp3"), b"").unwrap();
+        assert_eq!(
+            delete(&pool, &resolver).await.unwrap(),
+            [2, 5].map(TrackId::new)
+        );
+        assert_eq!(delete(&pool, &resolver).await.unwrap(), []);
+
+        // Both volumes are mounted.
+        fs::write(dir.join("Mounted/other.mp3"), b"").unwrap();
+        assert_eq!(
+            delete(&pool, &resolver).await.unwrap(),
+            [3, 4].map(TrackId::new)
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

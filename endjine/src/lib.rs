@@ -103,7 +103,7 @@ mod test_rng;
 
 #[cfg(test)]
 #[cfg_attr(
-    not(feature = "playlist-sync"),
+    not(feature = "batch"),
     allow(dead_code, reason = "only partially used without all features")
 )]
 mod test_db;

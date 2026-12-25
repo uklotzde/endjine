@@ -57,6 +57,9 @@ enum Command {
     /// Deletes the tracks with their performance data, i.e. cue points,
     /// loops, and beat grids, and removes them from all playlists. Tracks
     /// whose path cannot be resolved or whose file is inaccessible are kept.
+    /// Tracks whose file is missing in an empty directory are also kept,
+    /// because it might be the mount point of an unmounted volume. Fails if
+    /// none of the track files exists.
     /// Consider relocating missing tracks first. Engine DJ must be closed.
     DeleteMissingTracks(DeleteMissingTracksArgs),
     /// Import playlist from M3U file.

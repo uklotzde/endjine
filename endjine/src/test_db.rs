@@ -32,3 +32,17 @@ pub(crate) async fn execute(pool: &SqlitePool, sql: &str) {
         .await
         .unwrap();
 }
+
+/// Inserts a track with a path.
+pub(crate) async fn insert_track(pool: &SqlitePool, id: i64, path: &str) {
+    sqlx::query(
+        r#"INSERT INTO "Track" ("id","path","originDatabaseUuid","originTrackId","isPlayed","isAnalyzed","dateCreated","dateAdded","isAvailable","isMetadataOfPackedTrackChanged","isPerfomanceDataOfPackedTrackChanged","isMetadataImported","isBeatGridLocked","streamingFlags","explicitLyrics","lastEditTime")
+        VALUES (?1,?2,?3,?1,0,0,0,0,1,0,0,0,0,0,0,0)"#,
+    )
+    .bind(id)
+    .bind(path)
+    .bind(crate::DbUuid::nil())
+    .execute(pool)
+    .await
+    .unwrap();
+}
