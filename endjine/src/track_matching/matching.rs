@@ -3,7 +3,7 @@
 
 //! Fuzzy matching of tracks by their metadata.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashSet};
 
 use itertools::Itertools as _;
 use strsim::sorensen_dice;
@@ -128,6 +128,19 @@ pub(crate) struct MatchScore {
     pub duration_diff_secs: Option<f64>,
 }
 
+impl MatchScore {
+    /// Orders matches with a shared ISRC first, then by descending score
+    /// and by ascending duration difference.
+    #[must_use]
+    pub(crate) fn cmp_best_first(&self, other: &Self) -> Ordering {
+        other
+            .isrc_match
+            .cmp(&self.isrc_match)
+            .then_with(|| other.score.total_cmp(&self.score))
+            .then_with(|| compare_duration_diff(self.duration_diff_secs, other.duration_diff_secs))
+    }
+}
+
 /// Compares two tracks.
 #[cfg(test)]
 #[must_use]
@@ -160,13 +173,15 @@ pub(crate) fn match_score_at_least(
         // Mismatches are rejected before the expensive comparisons.
         let reject_mismatch = min_score > MISMATCH_SCORE;
         let title_similarity = text_similarity(&lhs.title, &rhs.title);
-        if reject_mismatch && title_similarity < MIN_TITLE_SIMILARITY {
+        let is_title_mismatch = title_similarity < MIN_TITLE_SIMILARITY
+            || has_conflicting_numbers(&lhs.title, &rhs.title);
+        if reject_mismatch && is_title_mismatch {
             return None;
         }
         let artist_similarity = artist_similarity(&lhs.artists, &rhs.artists);
         let mut score = (TITLE_WEIGHT * title_similarity + ARTIST_WEIGHT * artist_similarity)
             / (TITLE_WEIGHT + ARTIST_WEIGHT);
-        if title_similarity < MIN_TITLE_SIMILARITY || artist_similarity < MIN_ARTIST_SIMILARITY {
+        if is_title_mismatch || artist_similarity < MIN_ARTIST_SIMILARITY {
             score = score.min(MISMATCH_SCORE);
         }
         score
@@ -176,6 +191,27 @@ pub(crate) fn match_score_at_least(
         isrc_match,
         duration_diff_secs,
     })
+}
+
+/// Checks if both titles contain numbers that are missing in the other title.
+///
+/// Distinguishes the parts of a series like "No. 1" and "No. 2", whose
+/// titles are very similar. Additional numbers in only one of the titles
+/// are accepted, e.g. a year.
+fn has_conflicting_numbers(lhs: &str, rhs: &str) -> bool {
+    fn numbers(title: &str) -> HashSet<&str> {
+        title
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|number| !number.is_empty())
+            .map(|number| number.trim_start_matches('0'))
+            .collect()
+    }
+
+    if lhs == rhs {
+        return false;
+    }
+    let (lhs, rhs) = (numbers(lhs), numbers(rhs));
+    !lhs.is_subset(&rhs) && !rhs.is_subset(&lhs)
 }
 
 /// Similarity of two normalized strings.
@@ -319,6 +355,19 @@ pub(crate) enum MatchOutcome {
 }
 
 impl MatchOutcome {
+    /// Orders matches by their score, best first, before all other outcomes.
+    #[must_use]
+    pub(crate) fn cmp_best_first(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Matched { score: lhs, .. }, Self::Matched { score: rhs, .. }) => {
+                lhs.cmp_best_first(rhs)
+            }
+            (Self::Matched { .. }, _) => Ordering::Less,
+            (_, Self::Matched { .. }) => Ordering::Greater,
+            _ => Ordering::Equal,
+        }
+    }
+
     /// Converts the candidate indexes.
     #[must_use]
     pub(crate) fn map_index(self, map: impl Fn(usize) -> usize) -> Self {
@@ -581,6 +630,31 @@ mod tests {
         let radio = track("Song (Radio Edit)", "Artist", Some(200.0));
         let extended = track("Song (Extended Mix)", "Artist", Some(380.0));
         assert!(match_score(&radio, &extended).score <= MISMATCH_SCORE);
+    }
+
+    #[test]
+    fn different_numbers_do_not_match() {
+        for (lhs, rhs) in [
+            ("Symphony No. 1", "Symphony No. 2"),
+            ("Symphony No. 1 in C, Op. 21", "Symphony No. 2 in D, Op. 36"),
+            ("Song, Pt. 1 (2020)", "Song, Pt. 2 (2020)"),
+        ] {
+            let score = match_score(
+                &track(lhs, "Artist", Some(200.0)),
+                &track(rhs, "Artist", Some(200.0)),
+            );
+            assert!(score.score <= MISMATCH_SCORE, "{lhs} {rhs} {score:?}");
+        }
+        for (lhs, rhs) in [
+            ("Symphony No. 01", "Symphony No. 1"),
+            ("99 Luftballons", "99 Luftballons 2023"),
+        ] {
+            let score = match_score(
+                &track(lhs, "Artist", Some(200.0)),
+                &track(rhs, "Artist", Some(200.0)),
+            );
+            assert!(score.score >= 0.85, "{lhs} {rhs} {score:?}");
+        }
     }
 
     #[test]

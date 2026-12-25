@@ -423,13 +423,16 @@ pub(crate) fn rekey_base(
 }
 
 /// Matches unpaired tracks within both playlists.
+///
+/// The best matches are paired first, regardless of the order of the tracks.
+/// Otherwise a track could be paired with a similar track although another
+/// track matches exactly. The remaining tracks are then matched again.
 async fn match_within_playlists<K>(
     mappings: &mut MappingStore,
     entries: &Entries<K>,
     isrcs: &LocalIsrcs<'_>,
     thresholds: &MatchThresholds,
 ) {
-    // Remote tracks that have been mapped during this pass are removed.
     let mut candidates = entries
         .remote
         .iter()
@@ -437,49 +440,73 @@ async fn match_within_playlists<K>(
         .filter_map(|entry| entry.track.as_ref())
         .filter(|track| mappings.find_by_remote(&track.id).is_none())
         .collect::<Vec<_>>();
+    let select = |metadata: &TrackMetadata, candidates: &[&RemoteTrack]| {
+        select_best_match(
+            metadata,
+            candidates.iter().map(|candidate| &candidate.metadata),
+            thresholds,
+        )
+    };
+    let mut unpaired = Vec::new();
     for entry in &entries.local {
-        if candidates.is_empty() {
-            break;
-        }
         if !entry.status.is_open() {
             continue;
         }
         let (Some(track), Some(metadata)) = (entry.track(), entry.metadata()) else {
             continue;
         };
-        if !metadata.is_matchable() {
+        if !metadata.is_matchable()
+            || matches!(select(metadata, &candidates), MatchOutcome::Unmatched)
+        {
             continue;
         }
-        let select = |metadata: &TrackMetadata| {
-            select_best_match(
-                metadata,
-                candidates.iter().map(|candidate| &candidate.metadata),
-                thresholds,
+        let isrc = isrcs.get(track).await;
+        let metadata = metadata.clone().with_isrc(isrc.as_deref());
+        unpaired.push((entry.key.as_str(), metadata));
+    }
+    loop {
+        let mut matches = unpaired
+            .iter()
+            .enumerate()
+            .filter_map(
+                |(local, (_, metadata))| match select(metadata, &candidates) {
+                    MatchOutcome::Matched { index, score } => Some((local, index, score)),
+                    MatchOutcome::Ambiguous { .. } | MatchOutcome::Unmatched => None,
+                },
             )
-        };
-        let mut outcome = select(metadata);
-        if matches!(outcome, MatchOutcome::Unmatched) {
-            continue;
-        }
-        // Only a shared ISRC can affect the outcome.
-        if let Some(isrc) = isrcs.get(track).await {
-            let metadata = metadata.clone().with_isrc(Some(&isrc));
-            if candidates
-                .iter()
-                .any(|candidate| candidate.metadata.shares_isrc(&metadata))
+            .collect::<Vec<_>>();
+        // Stable sort preserves the order of equal matches.
+        matches.sort_by(|(_, _, lhs), (_, _, rhs)| lhs.cmp_best_first(rhs));
+        let mut paired_locals = HashSet::new();
+        let mut paired_candidates = HashSet::new();
+        for (local, candidate, score) in matches {
+            if !paired_candidates.contains(&candidate)
+                && mappings.insert_auto(unpaired[local].0, &candidates[candidate].id, score.score)
             {
-                outcome = select(&metadata);
+                paired_locals.insert(local);
+                paired_candidates.insert(candidate);
             }
         }
-        if let MatchOutcome::Matched { index, score } = outcome
-            && mappings.insert_auto(&entry.key, &candidates[index].id, score.score)
-        {
-            candidates.remove(index);
+        if paired_locals.is_empty() {
+            return;
         }
+        unpaired = without_indexes(unpaired, &paired_locals);
+        candidates = without_indexes(candidates, &paired_candidates);
     }
 }
 
+fn without_indexes<T>(items: Vec<T>, indexes: &HashSet<usize>) -> Vec<T> {
+    items
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| !indexes.contains(index))
+        .map(|(_, item)| item)
+        .collect()
+}
+
 /// Matches unpaired remote tracks with the local library.
+///
+/// The best matches are paired first.
 async fn match_with_library<K>(
     mappings: &mut MappingStore,
     entries: &mut Entries<K>,
@@ -487,23 +514,23 @@ async fn match_with_library<K>(
     isrcs: &LocalIsrcs<'_>,
     thresholds: &MatchThresholds,
 ) {
-    // `None` if the entry is not open or has no track.
-    let outcomes = stream::iter(&entries.remote)
-        .map(|entry| async move {
-            match &entry.track {
-                Some(track) if entry.status.is_open() => {
-                    Some(library.find(&track.metadata, thresholds, isrcs).await)
-                }
-                _ => None,
-            }
+    let open_tracks = entries
+        .remote
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.status.is_open())
+        .filter_map(|(position, entry)| Some((position, entry.track.as_ref()?)));
+    let mut outcomes = stream::iter(open_tracks)
+        .map(|(position, track)| async move {
+            let outcome = library.find(&track.metadata, thresholds, isrcs).await;
+            (position, track.id.clone(), outcome)
         })
         .buffered(MAX_CONCURRENT_LIBRARY_MATCHES)
         .collect::<Vec<_>>()
         .await;
-    for (entry, outcome) in entries.remote.iter_mut().zip(outcomes) {
-        let (Some(RemoteTrack { id, .. }), Some(outcome)) = (&entry.track, outcome) else {
-            continue;
-        };
+    outcomes.sort_by(|(_, _, lhs), (_, _, rhs)| lhs.cmp_best_first(rhs));
+    for (position, id, outcome) in outcomes {
+        let entry = &mut entries.remote[position];
         let report_candidate = |index: usize, score: f64| {
             let track = &library.tracks()[index];
             ReportCandidate {
@@ -513,7 +540,7 @@ async fn match_with_library<K>(
         };
         if let Some((reason, candidates)) = resolve_outcome(
             outcome,
-            |index, score| mappings.insert_auto(&library.tracks()[index].key, id, score),
+            |index, score| mappings.insert_auto(&library.tracks()[index].key, &id, score),
             report_candidate,
         ) {
             let unpaired =
@@ -549,9 +576,38 @@ struct SearchedTrack {
     metadata: TrackMetadata,
 }
 
+type SearchResult = anyhow::Result<Vec<RemoteCandidate>>;
+
+/// Matches the searched tracks with their candidates, best matches first.
+fn match_search_results(
+    searched: Vec<SearchedTrack>,
+    results: Vec<SearchResult>,
+    thresholds: &MatchThresholds,
+) -> Vec<(SearchedTrack, SearchResult, MatchOutcome)> {
+    let mut results = searched
+        .into_iter()
+        .zip(results)
+        .map(|(track, result)| {
+            let outcome = result
+                .as_ref()
+                .map_or(MatchOutcome::Unmatched, |candidates| {
+                    select_best_match(
+                        &track.metadata,
+                        candidates.iter().map(|candidate| &candidate.metadata),
+                        thresholds,
+                    )
+                });
+            (track, result, outcome)
+        })
+        .collect::<Vec<_>>();
+    // Stable sort preserves the order of equal matches.
+    results.sort_by(|(_, _, lhs), (_, _, rhs)| lhs.cmp_best_first(rhs));
+    results
+}
+
 /// Searches the remote service for unpaired local tracks.
 ///
-/// The searches run concurrently, but their results are applied in order.
+/// The searches run concurrently. The best matches are paired first.
 async fn search_local_tracks<K, S>(
     params: &PairingParams<'_, S>,
     mappings: &mut MappingStore,
@@ -611,21 +667,14 @@ async fn search_local_tracks<K, S>(
         .buffered(MAX_CONCURRENT_SEARCHES)
         .collect::<Vec<_>>()
         .await;
-    for (track, result) in searched.into_iter().zip(results) {
+    let results = match_search_results(searched, results, &thresholds);
+    for (track, result, outcome) in results {
         let SearchedTrack {
-            position,
-            report,
-            terms: _,
-            metadata,
+            position, report, ..
         } = track;
         let entry = &mut entries.local[position];
         let unpaired = match result {
             Ok(candidates) => {
-                let outcome = select_best_match(
-                    &metadata,
-                    candidates.iter().map(|candidate| &candidate.metadata),
-                    &thresholds,
-                );
                 let Some((reason, report_candidates)) = resolve_outcome(
                     outcome,
                     |index, score| {
@@ -869,6 +918,61 @@ mod tests {
             target_keys(&plan.local_target, Side::Local),
             target_keys(&plan.remote_target, Side::Remote),
         )
+    }
+
+    #[tokio::test]
+    async fn best_matches_are_paired_first() {
+        // The first track is similar, but the second track matches exactly.
+        let tracks = [
+            local_track(1, "../a.mp3", "Wonderful Songs"),
+            local_track(2, "../b.mp3", "Wonderful Song"),
+        ];
+        let search = FakeSearch(vec![("r", metadata("Wonderful Song"))]);
+        for (remote, search) in [
+            // Within both playlists.
+            (&[("r", "Wonderful Song")][..], None),
+            // By searching.
+            (&[], Some(&search)),
+        ] {
+            let mut mappings = MappingStore::default();
+            let mut entries = entries(&tracks, remote);
+            pair(&tracks, search, &mut mappings, &mut entries).await;
+            assert_eq!(
+                mappings.find_by_remote("r").and_then(Mapping::pair),
+                Some(pair_key("../b.mp3", "r"))
+            );
+            assert!(matches!(entries.local[0].status, Status::Unpaired(_)));
+        }
+
+        // Within the library.
+        let mut mappings = MappingStore::default();
+        let mut entries = entries(&[], &[("r1", "Wonderful Songs"), ("r2", "Wonderful Song")]);
+        pair(&tracks[1..], None, &mut mappings, &mut entries).await;
+        assert_eq!(
+            mappings.find_by_local("../b.mp3").and_then(Mapping::pair),
+            Some(pair_key("../b.mp3", "r2"))
+        );
+        assert!(matches!(entries.remote[0].status, Status::Unpaired(_)));
+    }
+
+    #[tokio::test]
+    async fn remaining_tracks_are_matched_again() {
+        // Both tracks prefer the same counterpart.
+        let tracks = [
+            local_track(1, "../a.mp3", "Wonderful Songs"),
+            local_track(2, "../b.mp3", "Wonderful Song"),
+        ];
+        let mut mappings = MappingStore::default();
+        let mut entries = entries(
+            &tracks,
+            &[("r1", "Wonderful Song"), ("r2", "Wonderfully Songs")],
+        );
+        pair(&tracks, None, &mut mappings, &mut entries).await;
+        assert_eq!(mappings.mappings().len(), 2);
+        assert_eq!(
+            mappings.find_by_remote("r1").and_then(Mapping::pair),
+            Some(pair_key("../b.mp3", "r1"))
+        );
     }
 
     fn auto_mapping() -> MappingStore {

@@ -70,7 +70,8 @@ Limitations:
 - Tracks are matched by their title and artists, and by their ISRC if the tags of the local audio
   file contain one (also multiple or iTunes-style ISRCs). The duration is only used for choosing
   among equally similar tracks, and a match without a shared ISRC whose duration differs by 45 s or
-  more is not accepted automatically but reported as ambiguous.
+  more is not accepted automatically but reported as ambiguous. Titles with differing numbers like
+  "No. 1" and "No. 2" do not match.
 
 ## Naming
 
