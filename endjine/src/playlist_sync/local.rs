@@ -3,10 +3,11 @@
 
 //! Tracks of the local Engine DJ library for synchronization.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, path};
 
 use futures_util::{TryStreamExt as _, future};
-use sqlx::{FromRow, SqliteConnection, SqliteExecutor};
+use relative_path::RelativePath;
+use sqlx::{FromRow, SqliteConnection, SqliteExecutor, SqlitePool};
 
 use anyhow::{Context as _, bail};
 
@@ -181,21 +182,31 @@ pub(crate) async fn load_local_tracks<'a>(
 /// Determines the key of a local track for manual mappings.
 ///
 /// Accepts the path of an audio file, the path of a track in the database,
-/// or the key of a track without a path. Fails if the track is not found.
+/// or the key of a track without a path. A relative path refers to the
+/// current directory. Only if no such track is found it is considered as
+/// a path in the database. Fails if the track is not found.
 pub async fn local_track_key(
-    executor: impl SqliteExecutor<'_>,
+    pool: &SqlitePool,
     library_path: &LibraryPath,
     track: &str,
 ) -> anyhow::Result<String> {
     if !LocalTrack::is_path_key(track) {
         return Ok(track.to_owned());
     }
-    let path = import_track_file_path(library_path, FilePath::import_path(track))
-        .with_context(|| format!("import track file path \"{track}\""))?;
-    if Track::find_ref_by_path(executor, &path).await?.is_none() {
-        bail!("track \"{path}\" not found in the library");
+    let context = || format!("import track file path \"{track}\"");
+    let file_path = path::absolute(track).with_context(context)?;
+    let imported = import_track_file_path(library_path, FilePath::import_path(&file_path));
+    if let Ok(path) = &imported
+        && Track::find_ref_by_path(pool, path).await?.is_some()
+    {
+        return Ok(path.to_string());
     }
-    Ok(path.into_owned().into_string())
+    let db_path = RelativePath::new(track).normalize();
+    if db_path.starts_with("..") && Track::find_ref_by_path(pool, &db_path).await?.is_some() {
+        return Ok(db_path.into_string());
+    }
+    let path = imported.with_context(context)?;
+    bail!("track \"{path}\" not found in the library");
 }
 
 /// An entry of a local playlist.
@@ -271,4 +282,45 @@ pub(crate) async fn load_local_playlist_keys(
         .map(|item| item.key())
         .collect();
     Ok(keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_db::{empty_database, insert_track};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn local_track_key_of_paths() {
+        // The library is located next to the current directory.
+        let current_dir = std::env::current_dir().unwrap();
+        let dir_name = current_dir.file_name().unwrap().to_str().unwrap();
+        let db_file_path = current_dir
+            .with_file_name("Engine Library")
+            .join("Database2")
+            .join("m.db");
+        let library_path = LibraryPath::new(&FilePath::import_path(&db_file_path)).unwrap();
+        let file_key = format!("../{dir_name}/a.mp3");
+        let pool = empty_database().await;
+        insert_track(&pool, 1, &file_key).await;
+        insert_track(&pool, 2, "../a.mp3").await;
+        insert_track(&pool, 3, "../../b.mp3").await;
+
+        let key = async |track: &str| local_track_key(&pool, &library_path, track).await;
+        for file in [
+            "a.mp3",
+            "./a.mp3",
+            current_dir.join("a.mp3").to_str().unwrap(),
+        ] {
+            assert_eq!(key(file).await.unwrap(), file_key, "{file}");
+        }
+        // Both a file path and a path in the database.
+        assert_eq!(key("../a.mp3").await.unwrap(), "../a.mp3");
+        // Only a path in the database.
+        assert_eq!(key(&file_key).await.unwrap(), file_key);
+        assert_eq!(key("../../b.mp3").await.unwrap(), "../../b.mp3");
+        assert_eq!(key("uri:x").await.unwrap(), "uri:x");
+        assert!(key("b.mp3").await.is_err());
+        assert!(key("../b.mp3").await.is_err());
+    }
 }

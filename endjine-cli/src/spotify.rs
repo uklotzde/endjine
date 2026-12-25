@@ -195,6 +195,9 @@ struct SyncArgs {
 #[command(group = clap::ArgGroup::new("track").required(true).multiple(true).args(["local", "spotify"]))]
 struct MapArgs {
     /// The local track: path of the audio file or path in the database.
+    ///
+    /// A relative path refers to the current directory, or otherwise
+    /// to a path in the database if it starts with "..".
     #[arg(long)]
     local: Option<String>,
 

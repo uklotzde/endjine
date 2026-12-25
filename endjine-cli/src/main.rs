@@ -237,9 +237,11 @@ struct ImportPlaylistArgs {
     #[arg(long)]
     m3u_file: Option<PathBuf>,
 
-    /// Absolute base path for resolving relative M3U file paths.
+    /// Base path for resolving relative M3U file paths.
     ///
-    /// Optional. Defaults to the parent directory of the M3U file.
+    /// Optional. Defaults to the parent directory of the M3U file. A relative
+    /// base path refers to the parent directory of "Engine Library", not to
+    /// the current directory.
     #[arg(long)]
     m3u_base_path: Option<PathBuf>,
 
@@ -865,21 +867,38 @@ fn m3u_entry_to_file_path(entry: &m3u::Entry) -> anyhow::Result<Cow<'_, Path>> {
     }
 }
 
+/// The absolute path of the directory that contains the M3U file.
+///
+/// Relative track file paths would refer to the library directory
+/// instead of the current directory.
+fn default_m3u_base_path(m3u_file_path: &Path) -> anyhow::Result<PathBuf> {
+    let mut path = path::absolute(m3u_file_path).context("M3U file path")?;
+    path.pop();
+    Ok(path)
+}
+
 /// Reads the track file paths from an M3U file or stdin.
 fn read_track_file_paths_from_m3u_file(
     m3u_file_path: Option<&Path>,
     m3u_base_path: Option<&Path>,
 ) -> anyhow::Result<Vec<FilePath<'static>>> {
-    let m3u_base_path = m3u_base_path.or_else(|| m3u_file_path.and_then(Path::parent));
-    if let Some(m3u_base_path) = m3u_base_path {
+    let m3u_base_path = match (m3u_base_path, m3u_file_path) {
+        (Some(m3u_base_path), _) => Some(Cow::Borrowed(m3u_base_path)),
+        (None, Some(m3u_file_path)) => {
+            default_m3u_base_path(m3u_file_path).map(|path| Some(Cow::Owned(path)))?
+        }
+        (None, None) => None,
+    };
+    if let Some(m3u_base_path) = &m3u_base_path {
         log::info!(
             "M3U base path: {m3u_base_path}",
             m3u_base_path = m3u_base_path.display()
         );
     }
 
-    let track_file_paths = import_track_file_paths_from_m3u_file(m3u_file_path, m3u_base_path)
-        .context("import track file paths")?;
+    let track_file_paths =
+        import_track_file_paths_from_m3u_file(m3u_file_path, m3u_base_path.as_deref())
+            .context("import track file paths")?;
     log::info!(
         "Imported {count} track file path(s) from M3U playlist",
         count = track_file_paths.len()
@@ -1110,6 +1129,18 @@ async fn optimize_database(pool: &SqlitePool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_m3u_base_path_is_absolute() {
+        let current_dir = std::env::current_dir().unwrap();
+        for (m3u_file, expected) in [
+            (PathBuf::from("set.m3u"), current_dir.clone()),
+            (Path::new("dir").join("set.m3u"), current_dir.join("dir")),
+            (current_dir.join("set.m3u"), current_dir.clone()),
+        ] {
+            assert_eq!(default_m3u_base_path(&m3u_file).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn default_playlist_path_without_extension() {
