@@ -15,7 +15,8 @@ use sqlx::{
 };
 
 use crate::{
-    DbUuid, FilePath, LibraryPath, OriginTrackRef, Track, TrackId, import_track_file_path,
+    DbUuid, FilePath, LibraryPath, OriginTrackRef, Smartlist, Track, TrackId,
+    import_track_file_path,
 };
 
 crate::db_id!(PlaylistId);
@@ -26,6 +27,28 @@ crate::db_id!(PlaylistId);
 /// position in the playlist, which is solely determined by the linked list.
 /// 0 is the most common value in existing databases.
 const NEW_MEMBERSHIP_REFERENCE: i64 = 0;
+
+/// Condition for empty playlists without children.
+macro_rules! empty_without_children {
+    () => {
+        r#""id" NOT IN (SELECT "listId" FROM "PlaylistEntity")
+        AND "id" NOT IN (SELECT "parentListId" FROM "Playlist")"#
+    };
+}
+
+/// Condition for playlists without smartlists as children.
+///
+/// Smartlists refer to their parent by its path. The separator that
+/// terminates the path is ignored.
+macro_rules! without_smartlists {
+    () => {
+        r#""id" NOT IN (
+            SELECT "id" FROM "PlaylistPath" WHERE RTRIM("path",';') IN (
+                SELECT RTRIM("parentPlaylistPath",';') FROM "Smartlist"
+            )
+        )"#
+    };
+}
 
 #[derive(Debug, Clone, FromRow)]
 #[sqlx(rename_all = "camelCase")]
@@ -52,17 +75,28 @@ impl Playlist {
 
     /// Fetches all empty [`Playlist`]s without children.
     ///
+    /// Both playlists and smartlists are considered as children.
+    ///
     /// In no particular order.
-    pub fn fetch_all_empty_without_children<'a>(
-        executor: impl SqliteExecutor<'a> + 'a,
-    ) -> BoxStream<'a, sqlx::Result<Self>> {
-        sqlx::query_as(
-            r#"SELECT * FROM "Playlist"
-            WHERE "id" NOT IN (SELECT "listId" FROM "PlaylistEntity")
-            AND "id" NOT IN (SELECT "parentListId" FROM "Playlist")
-            ORDER BY "id""#,
-        )
-        .fetch(executor)
+    pub async fn fetch_all_empty_without_children(
+        connection: &mut SqliteConnection,
+    ) -> sqlx::Result<BoxStream<'_, sqlx::Result<Self>>> {
+        let query = if Smartlist::is_available(&mut *connection).await? {
+            concat!(
+                r#"SELECT * FROM "Playlist" WHERE "#,
+                empty_without_children!(),
+                " AND ",
+                without_smartlists!(),
+                r#" ORDER BY "id""#
+            )
+        } else {
+            concat!(
+                r#"SELECT * FROM "Playlist" WHERE "#,
+                empty_without_children!(),
+                r#" ORDER BY "id""#
+            )
+        };
+        Ok(sqlx::query_as(query).fetch(connection))
     }
 
     /// Deletes a playlist from the database.
@@ -79,23 +113,33 @@ impl Playlist {
 
     /// Deletes all empty [`Playlist`]s.
     ///
-    /// Parents whose children are all empty are deleted as well.
+    /// Parents whose children are all empty are deleted as well. Parents
+    /// of smartlists are kept.
     ///
     /// Returns the total number of deleted playlists.
     ///
     /// Should run within a transaction.
     pub async fn delete_all_empty(connection: &mut SqliteConnection) -> sqlx::Result<u64> {
+        let query = if Smartlist::is_available(&mut *connection).await? {
+            concat!(
+                r#"DELETE FROM "Playlist" WHERE "#,
+                empty_without_children!(),
+                " AND ",
+                without_smartlists!()
+            )
+        } else {
+            concat!(
+                r#"DELETE FROM "Playlist" WHERE "#,
+                empty_without_children!()
+            )
+        };
         let mut deleted_count = 0;
         loop {
             // Deleting empty leaves might turn their parents into empty leaves.
-            let rows_affected = sqlx::query(
-                r#"DELETE FROM "Playlist"
-                    WHERE "id" NOT IN (SELECT "listId" FROM "PlaylistEntity")
-                    AND "id" NOT IN (SELECT "parentListId" FROM "Playlist")"#,
-            )
-            .execute(&mut *connection)
-            .await?
-            .rows_affected();
+            let rows_affected = sqlx::query(query)
+                .execute(&mut *connection)
+                .await?
+                .rows_affected();
             if rows_affected == 0 {
                 return Ok(deleted_count);
             }
@@ -577,6 +621,62 @@ where
 
 #[cfg(test)]
 mod tests {
+    use futures_util::TryStreamExt as _;
+
+    use crate::test_db::{empty_database, execute};
+
+    use super::{Playlist, PlaylistId};
+
+    #[tokio::test]
+    async fn keep_parents_of_smartlists() {
+        let pool = empty_database().await;
+        execute(
+            &pool,
+            r#"INSERT INTO "Playlist" ("id","title","parentListId","isPersisted","nextListId","lastEditTime","isExplicitlyExported") VALUES
+            (1,'Parent',0,1,0,'2026-01-01 00:00:00',0),
+            (2,'Smart',1,1,0,'2026-01-01 00:00:00',0),
+            (3,'Empty',0,1,1,'2026-01-01 00:00:00',0),
+            (4,'Child',3,1,0,'2026-01-01 00:00:00',0),
+            (5,'Tracks',0,1,3,'2026-01-01 00:00:00',0),
+            (6,'Smart',0,1,5,'2026-01-01 00:00:00',0);
+            INSERT INTO "PlaylistEntity" ("listId","trackId","nextEntityId") VALUES (5,1,0);
+            INSERT INTO "Smartlist" ("listUuid","title","parentPlaylistPath") VALUES
+            ('a','A','Parent;Smart;'),('b','B','');"#,
+        )
+        .await;
+        let mut connection = pool.acquire().await.unwrap();
+
+        let empty = Playlist::fetch_all_empty_without_children(&mut connection)
+            .await
+            .unwrap()
+            .map_ok(|playlist| playlist.id)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(empty, [4, 6].map(PlaylistId::new));
+
+        assert_eq!(
+            Playlist::delete_all_empty(&mut connection).await.unwrap(),
+            3
+        );
+        let remaining = Playlist::fetch_all(&mut *connection)
+            .map_ok(|playlist| playlist.id)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(remaining, [1, 2, 5].map(PlaylistId::new));
+
+        // Without smartlists.
+        sqlx::query(r#"DROP TABLE "Smartlist""#)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            Playlist::delete_all_empty(&mut connection).await.unwrap(),
+            2
+        );
+    }
+
     #[test]
     fn concat_playlist_path_segments_to_string() {
         assert_eq!(
