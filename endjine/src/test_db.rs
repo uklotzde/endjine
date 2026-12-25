@@ -20,9 +20,14 @@ pub(crate) async fn empty_database() -> SqlitePool {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let schema = include_str!("../../schema_v5.3.0.sql").replace(CREATE_SQLITE_SEQUENCE, "");
-    execute(&pool, &schema).await;
+    create_schema(&pool).await;
     pool
+}
+
+/// Creates all tables, views, and triggers in an empty database.
+pub(crate) async fn create_schema(pool: &SqlitePool) {
+    let schema = include_str!("../../schema_v5.3.0.sql").replace(CREATE_SQLITE_SEQUENCE, "");
+    execute(pool, &schema).await;
 }
 
 /// Executes multiple statements.

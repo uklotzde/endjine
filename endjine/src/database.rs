@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
-use sqlx::{SqliteExecutor, SqlitePool};
+use sqlx::{SqliteExecutor, SqlitePool, sqlite::SqliteConnectOptions};
 
 use crate::{DbUuid, Information, UnixTimestamp};
 
@@ -12,11 +12,9 @@ pub async fn open_database(
     file_path: impl AsRef<Path>,
     db_uuid: Option<&DbUuid>,
 ) -> anyhow::Result<(SqlitePool, Information)> {
-    let database_url = format!(
-        "sqlite:{file_path}",
-        file_path = file_path.as_ref().display()
-    );
-    let pool = SqlitePool::connect(&database_url).await?;
+    // Special characters in the path would need to be escaped in a URL.
+    let options = SqliteConnectOptions::new().filename(file_path);
+    let pool = SqlitePool::connect_with(options).await?;
     let info = if let Some(db_uuid) = db_uuid {
         let Some(info) = Information::try_load_by_uuid(&pool, db_uuid).await? else {
             bail!("found no database information record with UUID {db_uuid}");
@@ -114,4 +112,53 @@ pub(crate) async fn table_exists(
     .bind(table_name)
     .fetch_one(executor)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use crate::{
+        SCHEMA_VERSION_MAJOR, SCHEMA_VERSION_MINOR, SCHEMA_VERSION_PATCH,
+        test_db::{create_schema, execute},
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn open_database_with_special_characters_in_path() {
+        let dir = std::env::temp_dir().join(format!("endjine-test-open-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("source.db"))
+            .create_if_missing(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        create_schema(&pool).await;
+        execute(
+            &pool,
+            &format!(
+                r#"INSERT INTO "Information" ("uuid","schemaVersionMajor","schemaVersionMinor","schemaVersionPatch","currentPlayedIndiciator","lastRekordBoxLibraryImportReadCounter")
+                VALUES ('00000000-0000-0000-0000-000000000001',{SCHEMA_VERSION_MAJOR},{SCHEMA_VERSION_MINOR},{SCHEMA_VERSION_PATCH},0,0)"#
+            ),
+        )
+        .await;
+        // Question marks are not supported on Windows.
+        let dir_names: &[_] = if cfg!(windows) {
+            &["My%20Drive", "a#b"]
+        } else {
+            &["My%20Drive", "a#b", "What?", "a?mode=ro"]
+        };
+        for dir_name in dir_names {
+            let db_file_path = dir.join(dir_name).join("m.db");
+            fs::create_dir_all(dir.join(dir_name)).unwrap();
+            assert!(open_database(&db_file_path, None).await.is_err());
+            assert!(!db_file_path.exists());
+            backup_database(&pool, &db_file_path).await.unwrap();
+            assert!(db_file_path.exists());
+            let (opened, _) = open_database(&db_file_path, None).await.unwrap();
+            opened.close().await;
+        }
+        pool.close().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
