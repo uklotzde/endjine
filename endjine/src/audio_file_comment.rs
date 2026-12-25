@@ -326,7 +326,7 @@ fn save_tag(tag: &impl TagExt, path: &Path, write_options: WriteOptions) -> anyh
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::borrow::Cow;
 
     use lofty::{TextEncoding, id3::v2::CommentFrame, mp4::Ilst};
@@ -393,7 +393,7 @@ mod tests {
     }
 
     /// A FLAC file without audio data.
-    fn flac_file(comments: &[&str]) -> Vec<u8> {
+    pub(crate) fn flac_file(comments: &[&str]) -> Vec<u8> {
         let mut vorbis_comments = Vec::new();
         let push_len = |bytes: &mut Vec<u8>, len: usize| {
             bytes.extend(u32::try_from(len).unwrap().to_le_bytes());

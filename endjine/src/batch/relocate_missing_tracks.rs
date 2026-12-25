@@ -7,6 +7,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
+    future,
     io::{self, BufReader},
     path::{Path, PathBuf},
 };
@@ -158,12 +159,23 @@ pub async fn relocate_missing_tracks(
     if missing.is_empty() {
         return Ok(RelocateMissingTracksSummary::default());
     }
-    let referenced_paths =
-        sqlx::query_scalar::<_, String>(r#"SELECT "path" FROM "Track" WHERE "path" IS NOT NULL"#)
-            .fetch(pool)
-            .map_ok(|path| track_path_key(&path))
-            .try_collect::<HashSet<_>>()
-            .await?;
+    // The path of a missing track might only differ from the path of its
+    // actual file in the letter case or Unicode representation.
+    let missing_ids = missing
+        .iter()
+        .map(|(track, _, _)| track.id)
+        .collect::<HashSet<_>>();
+    let referenced_paths = sqlx::query_as::<_, (TrackId, String)>(
+        r#"SELECT "id","path" FROM "Track" WHERE "path" IS NOT NULL"#,
+    )
+    .fetch(pool)
+    .try_filter_map(|(id, path)| {
+        future::ready(Ok(
+            (!missing_ids.contains(&id)).then(|| track_path_key(&path))
+        ))
+    })
+    .try_collect::<HashSet<_>>()
+    .await?;
     let FileScan {
         files,
         metadata,
@@ -567,13 +579,16 @@ async fn update_track_paths(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{fs, path::PathBuf};
 
     use super::{
-        MissingTrack, RelocationFile, RelocationOutcome, relocation_outcomes, track_path_key,
+        MissingTrack, RELOCATION_MATCH_THRESHOLDS, RelocationFile, RelocationOutcome,
+        relocate_missing_tracks, relocation_outcomes, track_path_key,
     };
     use crate::{
-        TrackId,
+        FilePath, LibraryPath, TrackFileResolver, TrackId,
+        audio_file_comment::tests::flac_file,
+        test_db::{empty_database, execute, insert_track},
         track_matching::{MatchOutcome, MatchScore},
     };
 
@@ -671,6 +686,54 @@ mod tests {
                 ),
                 "{file_bytes:?}"
             );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relocate_file_with_different_letter_case() {
+        let dir = std::env::temp_dir().join(format!("endjine-test-case-{}", std::process::id()));
+        let artist_dir = dir.join("Music").join("Artist");
+        fs::create_dir_all(&artist_dir).unwrap();
+        let is_case_sensitive = !dir.join("Music").join("artist").exists();
+        for title in ["a", "b"] {
+            fs::write(
+                artist_dir.join(title).with_extension("flac"),
+                flac_file(&[&format!("TITLE={title}"), "ARTIST=Artist"]),
+            )
+            .unwrap();
+        }
+        let pool = empty_database().await;
+        insert_track(&pool, 1, "../Music/artist/a.flac").await;
+        insert_track(&pool, 2, "../Music/Artist/b.flac").await;
+        execute(
+            &pool,
+            r#"UPDATE "Track" SET "title"='a',"artist"='Artist' WHERE "id"=1"#,
+        )
+        .await;
+        let db_file_path = dir.join("Engine Library").join("Database2").join("m.db");
+        let library_path = LibraryPath::new(&FilePath::import_path(&db_file_path)).unwrap();
+
+        let summary = relocate_missing_tracks(
+            &pool,
+            &TrackFileResolver::new(library_path),
+            &dir,
+            &RELOCATION_MATCH_THRESHOLDS,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        // The file is not missing if the file system ignores the letter case.
+        if is_case_sensitive {
+            assert_eq!(summary.unreferenced_file_count, 1);
+            let paths =
+                sqlx::query_scalar::<_, String>(r#"SELECT "path" FROM "Track" ORDER BY "id""#)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(paths, ["../Music/Artist/a.flac", "../Music/Artist/b.flac"]);
         }
     }
 
