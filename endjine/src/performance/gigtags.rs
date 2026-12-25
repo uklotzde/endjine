@@ -381,7 +381,7 @@ impl CuesAndLoops {
         decoded.tags.retain(|tag| !is_gigtag(tag));
         decoded.undecoded_prefix = remove_gigtag_tokens(&decoded.undecoded_prefix);
         decoded.tags.extend(self.to_gigtags(sample_rate)?);
-        Ok(decoded.reencode())
+        decoded.reencode().context("encode tags")
     }
 
     /// Decodes all information from the tags in a text field, e.g. a comment.

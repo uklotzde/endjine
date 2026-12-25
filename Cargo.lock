@@ -743,9 +743,9 @@ dependencies = [
 
 [[package]]
 name = "gigtag"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed8995fc1c8e1d60264fb61d97989e319f3bed9d4e8c4460a1664d8c45cd4028"
+checksum = "c2ff894c76234b0fcbf93d186bd0272831e1ba15f04cc431553f909e438e7f30"
 dependencies = [
  "anyhow",
  "derive_more",
