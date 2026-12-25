@@ -14,7 +14,7 @@ use super::{
     Entries, InitialSync, ListEdit, LocalEntry, MappingStore, MatchThresholds, PairingParams,
     RemoteEntry, RemoteSearch, RemoteTrack, ReportTrack, Side, SideChanges, SideKey, Status,
     SyncPlan, SyncReport, SyncState, UnpairedReason, UnpairedTrack, load_local_playlist,
-    load_local_playlist_keys, pair_entries, plan_list_edits, plan_sync, target_keys,
+    load_local_playlist_keys, pair_entries, plan_list_edits, plan_sync, rekey_base, target_keys,
 };
 
 /// Name and version of a remote playlist.
@@ -180,9 +180,11 @@ async fn sync<R: RemotePlaylist>(
     let library = pair_entries(&pairing_params, mappings, &mut entries).await?;
 
     // Plan the synchronization.
-    let base = state.as_ref().map(|state| state.base.as_slice());
+    let base = state
+        .as_ref()
+        .map(|state| rekey_base(&state.base, mappings, &library));
     let plan = plan_sync(
-        base,
+        base.as_deref(),
         entries.local_items(),
         entries.remote_items(),
         initial,
@@ -200,7 +202,7 @@ async fn sync<R: RemotePlaylist>(
         .collect::<Vec<_>>();
     let local_target_keys = target_keys(&plan.local_target, Side::Local);
     let remote_target_keys = target_keys(&plan.remote_target, Side::Remote);
-    let local_target_refs = entries.local_track_refs(&local_target_keys, library.as_ref())?;
+    let local_target_refs = entries.local_track_refs(&local_target_keys, &library)?;
     let remote_edits = plan_remote_edits::<R>(&remote_current_keys, &remote_target_keys)?;
 
     report.local_changes = SideChanges::between(&local_current_keys, &local_target_keys);

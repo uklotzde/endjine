@@ -38,6 +38,10 @@ strsim = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 unicode-normalization = { workspace = true, optional = true }
 
+[dev-dependencies]
+sqlx = { workspace = true, features = ["runtime-tokio"] }
+tokio = { workspace = true, features = ["macros"] }
+
 [features]
 default = ["batch"]
 # Batch operations, including relocating missing track files.

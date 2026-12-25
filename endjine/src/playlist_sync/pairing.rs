@@ -161,7 +161,7 @@ impl<K> Entries<K> {
     pub(crate) fn local_track_refs(
         &self,
         keys: &[String],
-        library: Option<&LocalLibrary>,
+        library: &LocalLibrary,
     ) -> anyhow::Result<Vec<OriginTrackRef>> {
         // Reversed to keep the first entry of duplicate keys.
         let playlist_refs = self
@@ -175,7 +175,7 @@ impl<K> Entries<K> {
                 playlist_refs
                     .get(key.as_str())
                     .copied()
-                    .or_else(|| library.and_then(|library| library.track_ref(key)))
+                    .or_else(|| library.track_ref(key))
                     .with_context(|| format!("unknown local track \"{key}\""))
             })
             .collect()
@@ -330,20 +330,28 @@ pub(crate) struct PairingParams<'a, S> {
 /// 4. Searching the remote service for local tracks.
 ///
 /// Finally, paired remote tracks must be available locally. New
-/// automatic matches are added to `mappings`.
+/// automatic matches are added to `mappings`. They replace automatic
+/// mappings whose local track no longer exists in the library.
 ///
-/// Returns the local library if it has been loaded.
+/// Returns the local library.
 pub(crate) async fn pair_entries<K, S>(
     params: &PairingParams<'_, S>,
     mappings: &mut MappingStore,
     entries: &mut Entries<K>,
-) -> anyhow::Result<Option<LocalLibrary>>
+) -> anyhow::Result<LocalLibrary>
 where
     S: RemoteSearch,
 {
     let isrcs = &LocalIsrcs::new(params.resolver);
-    let mut library = None;
+    let library = load_library(params).await?;
 
+    for track in entries
+        .remote
+        .iter()
+        .filter_map(|entry| entry.track.as_ref())
+    {
+        remove_outdated_mapping(mappings, &library, &track.id);
+    }
     entries.apply_mappings(mappings);
     // Read all ISRCs concurrently in advance. Almost all of them are needed
     // eventually, either for matching or for searching.
@@ -355,14 +363,63 @@ where
         .iter()
         .any(|entry| entry.status.is_open() && entry.track.is_some())
     {
-        let library = load_library(params, &mut library).await?;
-        match_with_library(mappings, entries, library, isrcs, &params.thresholds).await;
+        match_with_library(mappings, entries, &library, isrcs, &params.thresholds).await;
         entries.apply_mappings(mappings);
     }
-    search_local_tracks(params, mappings, entries, isrcs).await;
+    search_local_tracks(params, mappings, entries, &library, isrcs).await;
     entries.apply_mappings(mappings);
-    ensure_local_availability(params, entries, &mut library).await?;
+    ensure_local_availability(entries, &library);
     Ok(library)
+}
+
+/// Removes the mapping of a remote track if it prevents pairing the track
+/// again after its local track has been relocated.
+fn remove_outdated_mapping(mappings: &mut MappingStore, library: &LocalLibrary, remote: &str) {
+    if mappings.remove_outdated_auto(remote, |local| library.contains(local)) {
+        log::info!("Removed the mapping of {remote} to a missing local track");
+    }
+}
+
+/// Updates the local keys of the base after pairing.
+///
+/// The key of a local track changes when its file is relocated. A pair of
+/// the base whose local track no longer exists in the library adopts the
+/// new local key of its remote track. Otherwise it is dropped, because its
+/// absence does not indicate that the track has been removed from the local
+/// playlist. The remote track is then kept as an unpaired track.
+#[must_use]
+pub(crate) fn rekey_base(
+    base: &[PairKey],
+    mappings: &MappingStore,
+    library: &LocalLibrary,
+) -> Vec<PairKey> {
+    let existing_locals = base
+        .iter()
+        .map(|pair| pair.local.as_str())
+        .filter(|local| library.contains(local))
+        .collect::<HashSet<_>>();
+    base.iter()
+        .filter_map(|pair| {
+            if library.contains(&pair.local) {
+                return Some(pair.clone());
+            }
+            let rekeyed = mappings
+                .find_by_remote(&pair.remote)
+                .and_then(Mapping::pair)
+                .filter(|pair| {
+                    library.contains(&pair.local) && !existing_locals.contains(pair.local.as_str())
+                });
+            log::info!(
+                "Local track \"{old}\" is missing in the library, {new}",
+                old = pair.local,
+                new = rekeyed.as_ref().map_or_else(
+                    || "ignoring its previous synchronization".to_owned(),
+                    |pair| format!("replaced by \"{}\"", pair.local)
+                )
+            );
+            rekeyed
+        })
+        .collect()
 }
 
 /// Matches unpaired tracks within both playlists.
@@ -499,6 +556,7 @@ async fn search_local_tracks<K, S>(
     params: &PairingParams<'_, S>,
     mappings: &mut MappingStore,
     entries: &mut Entries<K>,
+    library: &LocalLibrary,
     isrcs: &LocalIsrcs<'_>,
 ) where
     S: RemoteSearch,
@@ -570,7 +628,11 @@ async fn search_local_tracks<K, S>(
                 );
                 let Some((reason, report_candidates)) = resolve_outcome(
                     outcome,
-                    |index, score| mappings.insert_auto(&entry.key, &candidates[index].id, score),
+                    |index, score| {
+                        let id = &candidates[index].id;
+                        remove_outdated_mapping(mappings, library, id);
+                        mappings.insert_auto(&entry.key, id, score)
+                    },
                     |index, score| ReportCandidate {
                         track: candidates[index].report.clone(),
                         score,
@@ -594,11 +656,7 @@ async fn search_local_tracks<K, S>(
 }
 
 /// Unpairs remote tracks whose mapped local track is missing in the library.
-async fn ensure_local_availability<K, S: RemoteSearch>(
-    params: &PairingParams<'_, S>,
-    entries: &mut Entries<K>,
-    library: &mut Option<LocalLibrary>,
-) -> anyhow::Result<()> {
+fn ensure_local_availability<K>(entries: &mut Entries<K>, library: &LocalLibrary) {
     let playlist_keys = entries
         .local
         .iter()
@@ -611,8 +669,7 @@ async fn ensure_local_availability<K, S: RemoteSearch>(
         if playlist_keys.contains(local_key.as_str()) {
             continue;
         }
-        let library = load_library(params, library).await?;
-        if library.track_ref(&local_key).is_none() {
+        if !library.contains(&local_key) {
             entry.status = Status::Unpaired(
                 UnpairedTrack::new(entry.report.clone(), UnpairedReason::NotFound).with_message(
                     format!("the mapped local track \"{local_key}\" is missing in the library"),
@@ -620,25 +677,20 @@ async fn ensure_local_availability<K, S: RemoteSearch>(
             );
         }
     }
-    Ok(())
 }
 
-/// Loads the local library once.
-async fn load_library<'a, S: RemoteSearch>(
+/// Loads the local library.
+async fn load_library<S: RemoteSearch>(
     params: &PairingParams<'_, S>,
-    library: &'a mut Option<LocalLibrary>,
-) -> anyhow::Result<&'a LocalLibrary> {
-    if library.is_none() {
-        log::info!(
-            "Loading local library for matching {remote_name} tracks...",
-            remote_name = S::SERVICE
-        );
-        let tracks = load_local_tracks(params.pool)
-            .await
-            .context("load local library")?;
-        *library = Some(LocalLibrary::new(tracks));
-    }
-    Ok(library.as_ref().expect("loaded"))
+) -> anyhow::Result<LocalLibrary> {
+    log::info!(
+        "Loading local library for matching {remote_name} tracks...",
+        remote_name = S::SERVICE
+    );
+    let tracks = load_local_tracks(params.pool)
+        .await
+        .context("load local library")?;
+    Ok(LocalLibrary::new(tracks))
 }
 
 /// Resolves the outcome of matching a track.
@@ -669,5 +721,222 @@ fn resolve_outcome(
                 .collect(),
         )),
         MatchOutcome::Unmatched => Some((UnpairedReason::NotFound, Vec::new())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future;
+
+    use crate::{
+        DbUuid, FilePath, LibraryPath, TrackId,
+        playlist_sync::{InitialSync, Side, plan_sync, target_keys},
+        test_db::empty_database,
+        tests::root_path,
+    };
+
+    use super::*;
+
+    /// Finds the same tracks for any query.
+    struct FakeSearch(Vec<(&'static str, TrackMetadata)>);
+
+    impl RemoteSearch for FakeSearch {
+        const SERVICE: &'static str = "Fake";
+
+        fn isrc_query(&self, isrc: &str) -> String {
+            isrc.to_owned()
+        }
+
+        fn text_queries(&self, terms: &SearchTerms, _metadata: &TrackMetadata) -> Vec<String> {
+            vec![terms.title.clone()]
+        }
+
+        async fn search(&self, _query: &str) -> anyhow::Result<Vec<RemoteCandidate>> {
+            let candidates = self
+                .0
+                .iter()
+                .map(|(id, metadata)| RemoteCandidate {
+                    id: (*id).to_owned(),
+                    metadata: metadata.clone(),
+                    report: ReportTrack::default(),
+                })
+                .collect();
+            future::ready(Ok(candidates)).await
+        }
+    }
+
+    fn metadata(title: &str) -> TrackMetadata {
+        TrackMetadata::new(title, ["Artist"], None, Some(200.0), None)
+    }
+
+    fn local_track(id: i64, path: &str, title: &str) -> LocalTrack {
+        LocalTrack {
+            key: path.to_owned(),
+            track_ref: OriginTrackRef {
+                id: TrackId::new(id),
+                db_uuid: DbUuid::nil(),
+            },
+            path: Some(path.to_owned()),
+            title: Some(title.to_owned()),
+            artist: Some("Artist".to_owned()),
+            album: None,
+            remixer: None,
+            length: Some(200),
+        }
+    }
+
+    fn entries(local: &[LocalTrack], remote: &[(&str, &str)]) -> Entries<String> {
+        Entries {
+            local: local
+                .iter()
+                .cloned()
+                .map(|track| LocalEntry::new(LocalPlaylistItem::Track(track)))
+                .collect(),
+            remote: remote
+                .iter()
+                .map(|(id, title)| RemoteEntry {
+                    key: (*id).to_owned(),
+                    track: Some(RemoteTrack {
+                        id: (*id).to_owned(),
+                        metadata: metadata(title),
+                    }),
+                    report: ReportTrack::default(),
+                    status: Status::Pending,
+                })
+                .collect(),
+        }
+    }
+
+    async fn pair(
+        library: &[LocalTrack],
+        search: Option<&FakeSearch>,
+        mappings: &mut MappingStore,
+        entries: &mut Entries<String>,
+    ) -> LocalLibrary {
+        let pool = empty_database().await;
+        for track in library {
+            sqlx::query(
+                r#"INSERT INTO "Track" ("originDatabaseUuid","originTrackId","path","title","artist","length") VALUES (?1,?2,?3,?4,?5,?6)"#,
+            )
+            .bind(track.track_ref.db_uuid)
+            .bind(track.track_ref.id)
+            .bind(&track.path)
+            .bind(&track.title)
+            .bind(&track.artist)
+            .bind(track.length.map(|length| i64::try_from(length).unwrap()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let db_file_path = root_path()
+            .join("Engine Library")
+            .join("Database2")
+            .join("m.db");
+        let library_path = LibraryPath::new(&FilePath::import_path(&db_file_path)).unwrap();
+        let params = PairingParams {
+            pool: &pool,
+            resolver: &TrackFileResolver::new(library_path),
+            thresholds: MatchThresholds::default(),
+            search,
+        };
+        pair_entries(&params, mappings, entries).await.unwrap()
+    }
+
+    fn pair_key(local: &str, remote: &str) -> PairKey {
+        PairKey {
+            local: local.to_owned(),
+            remote: remote.to_owned(),
+        }
+    }
+
+    /// Synchronizes with a base of a single pair and returns the new keys of both sides.
+    async fn sync_with_base(
+        library: &[LocalTrack],
+        search: Option<&FakeSearch>,
+        mappings: &mut MappingStore,
+        mut entries: Entries<String>,
+    ) -> (Vec<String>, Vec<String>) {
+        let base = [pair_key("../old/a.mp3", "ra")];
+        let library = pair(library, search, mappings, &mut entries).await;
+        let plan = plan_sync(
+            Some(&rekey_base(&base, mappings, &library)),
+            entries.local_items(),
+            entries.remote_items(),
+            InitialSync::default(),
+            Side::Local,
+        );
+        (
+            target_keys(&plan.local_target, Side::Local),
+            target_keys(&plan.remote_target, Side::Remote),
+        )
+    }
+
+    fn auto_mapping() -> MappingStore {
+        let mut mappings = MappingStore::default();
+        assert!(mappings.insert_auto("../old/a.mp3", "ra", 1.0));
+        mappings
+    }
+
+    #[tokio::test]
+    async fn relocated_track_is_paired_again() {
+        let track = local_track(1, "../new/a.mp3", "Song");
+        let mut mappings = auto_mapping();
+        let (local, remote) = sync_with_base(
+            std::slice::from_ref(&track),
+            None,
+            &mut mappings,
+            entries(std::slice::from_ref(&track), &[("ra", "Song")]),
+        )
+        .await;
+        assert_eq!(local, ["../new/a.mp3"]);
+        assert_eq!(remote, ["ra"]);
+        assert_eq!(
+            mappings.find_by_remote("ra").and_then(Mapping::pair),
+            Some(pair_key("../new/a.mp3", "ra"))
+        );
+    }
+
+    #[tokio::test]
+    async fn removal_of_relocated_track_is_synchronized() {
+        let track = local_track(1, "../new/a.mp3", "Song");
+        // Removed from the local playlist.
+        let (local, remote) = sync_with_base(
+            std::slice::from_ref(&track),
+            None,
+            &mut auto_mapping(),
+            entries(&[], &[("ra", "Song")]),
+        )
+        .await;
+        assert!(local.is_empty(), "{local:?}");
+        assert!(remote.is_empty(), "{remote:?}");
+        // Removed from the remote playlist.
+        let (local, remote) = sync_with_base(
+            std::slice::from_ref(&track),
+            Some(&FakeSearch(vec![("ra", metadata("Song"))])),
+            &mut auto_mapping(),
+            entries(std::slice::from_ref(&track), &[]),
+        )
+        .await;
+        assert!(local.is_empty(), "{local:?}");
+        assert!(remote.is_empty(), "{remote:?}");
+    }
+
+    #[tokio::test]
+    async fn remote_track_is_kept_if_its_local_track_is_missing() {
+        // Neither the automatic nor the manual mapping can be restored.
+        let mut manual_mapping = MappingStore::default();
+        manual_mapping.set_manual("../old/a.mp3", "ra");
+        for mut mappings in [auto_mapping(), manual_mapping] {
+            let track = local_track(1, "../new/a.mp3", "Renamed");
+            let (local, remote) = sync_with_base(
+                std::slice::from_ref(&track),
+                None,
+                &mut mappings,
+                entries(std::slice::from_ref(&track), &[("ra", "Song")]),
+            )
+            .await;
+            assert_eq!(local, ["../new/a.mp3"]);
+            assert_eq!(remote, ["ra"]);
+        }
     }
 }

@@ -54,6 +54,12 @@ impl LocalLibrary {
             .map(|&index| self.tracks[index].track_ref)
     }
 
+    /// Checks if the library contains a track with the given key.
+    #[must_use]
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.by_key.contains_key(key)
+    }
+
     fn index(&self) -> &MetadataIndex {
         self.index.get_or_init(|| {
             MetadataIndex::new(

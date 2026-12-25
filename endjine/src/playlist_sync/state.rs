@@ -179,6 +179,28 @@ impl MappingStore {
         true
     }
 
+    /// Removes an outdated automatic mapping of a remote track.
+    ///
+    /// The mapping is outdated if the local track no longer exists, e.g.
+    /// after its file has been relocated. It would prevent pairing the remote
+    /// track again. Manual mappings are kept.
+    ///
+    /// Returns `true` if the mapping has been removed.
+    pub(crate) fn remove_outdated_auto(
+        &mut self,
+        remote: &str,
+        local_exists: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        let is_outdated = self.find_by_remote(remote).is_some_and(|mapping| {
+            mapping.status == MappingStatus::Auto
+                && mapping
+                    .local
+                    .as_deref()
+                    .is_some_and(|local| !local_exists(local))
+        });
+        is_outdated && self.remove_remote(remote)
+    }
+
     /// Maps two tracks manually.
     ///
     /// Replaces all existing mappings of both keys.
@@ -378,6 +400,22 @@ mod tests {
             Some(MappingStatus::Ignored)
         );
         assert_eq!(store.mappings().len(), 1);
+    }
+
+    #[test]
+    fn remove_outdated_auto() {
+        let mut store = MappingStore::default();
+        store.insert_auto("l1", "r1", 0.9);
+        store.set_manual("l2", "r2");
+        store.ignore_remote("r3");
+        assert!(!store.remove_outdated_auto("r1", |local| local == "l1"));
+        for remote in ["r2", "r3", "r4"] {
+            assert!(!store.remove_outdated_auto(remote, |_| false));
+        }
+        assert_eq!(store.mappings().len(), 3);
+        assert!(store.remove_outdated_auto("r1", |_| false));
+        assert!(store.find_by_local("l1").is_none());
+        assert!(store.find_by_remote("r1").is_none());
     }
 
     #[test]

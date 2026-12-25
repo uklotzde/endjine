@@ -101,6 +101,13 @@ pub use self::temp_file::TEMP_FILE_SUFFIX;
 #[cfg(all(test, any(feature = "batch", feature = "playlist-sync")))]
 mod test_rng;
 
+#[cfg(test)]
+#[cfg_attr(
+    not(feature = "playlist-sync"),
+    allow(dead_code, reason = "only partially used without all features")
+)]
+mod test_db;
+
 mod track;
 pub use self::track::{
     OriginTrackRef, RELATIVE_MUSIC_DIR_PATH, Track, TrackFileResolver, TrackId, TrackRef,

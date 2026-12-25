@@ -1,0 +1,34 @@
+// SPDX-FileCopyrightText: The endjine authors
+// SPDX-License-Identifier: MPL-2.0
+
+//! In-memory databases for tests.
+
+use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
+
+/// The statement that prevents executing the schema dump as is.
+///
+/// The table is created implicitly and its name is reserved.
+const CREATE_SQLITE_SEQUENCE: &str = "CREATE TABLE sqlite_sequence(name,seq);";
+
+/// Creates an empty database with the current schema.
+pub(crate) async fn empty_database() -> SqlitePool {
+    // Each connection would open a separate in-memory database.
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let schema = include_str!("../../schema_v5.3.0.sql").replace(CREATE_SQLITE_SEQUENCE, "");
+    execute(&pool, &schema).await;
+    pool
+}
+
+/// Executes multiple statements.
+pub(crate) async fn execute(pool: &SqlitePool, sql: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(pool)
+        .await
+        .unwrap();
+}
