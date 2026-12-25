@@ -11,6 +11,9 @@ use sqlx::{
 
 crate::db_id!(AlbumArtId);
 
+/// ID of the NULL album art that is referenced by all tracks without album art.
+pub(crate) const NULL_ALBUM_ART_ID: AlbumArtId = AlbumArtId::new(1);
+
 const BINARY_HASH_LEN: usize = 20;
 
 const LEGACY_HEX_HASH_LEN: usize = 40;
@@ -119,11 +122,44 @@ impl AlbumArt {
             .await
     }
 
+    /// Deletes all album art that is not referenced by any track.
+    ///
+    /// The NULL album art is kept, because new tracks without album art
+    /// must reference it.
     pub async fn delete_unused(executor: impl SqliteExecutor<'_>) -> sqlx::Result<u64> {
         let result =
-            sqlx::query(r#"DELETE FROM "AlbumArt" WHERE "id" NOT IN (SELECT "albumArtId" FROM "Track" WHERE "albumArtId" IS NOT NULL)"#)
+            sqlx::query(r#"DELETE FROM "AlbumArt" WHERE "id"<>?1 AND "id" NOT IN (SELECT "albumArtId" FROM "Track" WHERE "albumArtId" IS NOT NULL)"#)
+                .bind(NULL_ALBUM_ART_ID)
                 .execute(executor)
                 .await?;
         Ok(result.rows_affected())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::TryStreamExt as _;
+
+    use crate::test_db::{empty_database, execute, insert_track};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn delete_unused_keeps_null_album_art() {
+        let pool = empty_database().await;
+        insert_track(&pool, 1, "../a.mp3").await;
+        execute(
+            &pool,
+            r#"INSERT INTO "AlbumArt" ("id") VALUES (1),(2),(3);
+            UPDATE "Track" SET "albumArtId"=2"#,
+        )
+        .await;
+        assert_eq!(AlbumArt::delete_unused(&pool).await.unwrap(), 1);
+        let ids = AlbumArt::fetch_all(&pool)
+            .map_ok(|album_art| album_art.id())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(ids, [NULL_ALBUM_ART_ID, AlbumArtId::new(2)]);
     }
 }

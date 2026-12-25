@@ -3,8 +3,7 @@
 
 use sqlx::SqliteTransaction;
 
-/// ID of the NULL album art that all tracks reference after purging.
-const NULL_ALBUM_ART_ID: i64 = 1;
+use crate::album_art::NULL_ALBUM_ART_ID;
 
 /// Purge album art from all tracks.
 ///
