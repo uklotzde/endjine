@@ -63,6 +63,38 @@ const PROP_AT: &str = "at";
 
 const FLAG_VALUE: &str = "1";
 
+/// Prefix of encoded tags of [`GIGTAG_FACET`].
+const GIGTAG_TOKEN_PREFIX: &str = "enginedj?";
+
+/// Checks if a token of a text is supposed to be a tag of [`GIGTAG_FACET`].
+fn is_gigtag_token(token: &str) -> bool {
+    token.starts_with(GIGTAG_TOKEN_PREFIX)
+}
+
+/// Checks if the tag is the first of a set of tags.
+fn is_main_gigtag(tag: &GigTag) -> bool {
+    is_gigtag(tag)
+        && tag
+            .props()
+            .first()
+            .is_some_and(|prop| prop.name == PROP_MAIN)
+}
+
+/// Removes all tags of [`GIGTAG_FACET`] from a text, wherever they occur.
+fn remove_gigtag_tokens(text: &str) -> String {
+    let mut remaining = String::with_capacity(text.len());
+    // Tokens include the trailing whitespace character.
+    for token in text.split_inclusive(char::is_whitespace) {
+        if !is_gigtag_token(token) {
+            remaining.push_str(token);
+        } else if token.ends_with('\n') && !remaining.is_empty() && !remaining.ends_with('\n') {
+            // Preserve the line break after other text.
+            remaining.push('\n');
+        }
+    }
+    remaining
+}
+
 fn prop(name: &str, value: impl Into<String>) -> GigTagProperty {
     GigTagProperty {
         name: name.to_owned(),
@@ -337,6 +369,7 @@ impl CuesAndLoops {
     /// Replaces all tags of facet [`GIGTAG_FACET`] in a text field, e.g. a comment.
     ///
     /// The remaining text and all other tags are preserved. The new tags are appended.
+    /// Existing tags are also replaced if they are followed by other text.
     ///
     /// See [`Self::to_gigtags()`] for `sample_rate`.
     pub fn update_gigtags_in_text(
@@ -346,16 +379,35 @@ impl CuesAndLoops {
     ) -> anyhow::Result<String> {
         let mut decoded = DecodedTags::<String, String, String, String>::decode_str(text);
         decoded.tags.retain(|tag| !is_gigtag(tag));
+        decoded.undecoded_prefix = remove_gigtag_tokens(&decoded.undecoded_prefix);
         decoded.tags.extend(self.to_gigtags(sample_rate)?);
         Ok(decoded.reencode())
     }
 
     /// Decodes all information from the tags in a text field, e.g. a comment.
     ///
+    /// The tags might be followed by other text, e.g. after editing a comment
+    /// manually. Tags at the end of the text take precedence.
+    ///
     /// Returns `Ok(None)` if there are no tags of facet [`GIGTAG_FACET`].
     pub fn from_gigtags_in_text(text: &str) -> anyhow::Result<Option<Self>> {
-        let decoded = DecodedTags::<String, String, String, String>::decode_str(text);
-        Self::from_gigtags(&decoded.tags)
+        let DecodedTags {
+            tags,
+            undecoded_prefix,
+            ..
+        } = DecodedTags::<String, String, String, String>::decode_str(text);
+        if tags.iter().any(is_main_gigtag) {
+            return Self::from_gigtags(&tags);
+        }
+        let mut all_tags = undecoded_prefix
+            .split_whitespace()
+            .filter(|token| is_gigtag_token(token))
+            .map(|token| {
+                GigTag::decode_str(token).with_context(|| format!("invalid tag \"{token}\""))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        all_tags.extend(tags);
+        Self::from_gigtags(&all_tags)
     }
 }
 
@@ -612,6 +664,42 @@ mod tests {
                 .unwrap(),
             updated
         );
+    }
+
+    #[test]
+    fn tags_followed_by_text() {
+        const TAGS: &str = "enginedj?main=1&default=1 enginedj?cue=1&sample=2";
+        let expected = CuesAndLoops::from_gigtags_in_text(TAGS).unwrap().unwrap();
+        for (text, remaining) in [
+            (format!("{TAGS} great track"), "great track"),
+            (format!("{TAGS}\n"), ""),
+            (format!("{TAGS}\ngreat track"), "great track"),
+            (format!("great {TAGS} track"), "great track"),
+            (format!("great {TAGS}\ntrack"), "great \ntrack"),
+            (format!("great\n{TAGS}\ntrack"), "great\ntrack"),
+            (
+                "enginedj?main=1&default=1 great track enginedj?cue=1&sample=2".to_owned(),
+                "great track",
+            ),
+            // Tags at the end replace outdated tags.
+            (
+                format!("enginedj?main=5&default=5 enginedj?cue=3&sample=1 great track {TAGS}"),
+                "great track",
+            ),
+            (format!("{TAGS} great #Tag"), "great #Tag"),
+        ] {
+            let decoded = CuesAndLoops::from_gigtags_in_text(&text).unwrap().unwrap();
+            assert_eq!(decoded, expected, "{text}");
+            let separator = if remaining.is_empty() { "" } else { " " };
+            assert_eq!(
+                expected.update_gigtags_in_text(&text, None).unwrap(),
+                format!("{remaining}{separator}{TAGS}"),
+                "{text}"
+            );
+        }
+        // Truncated tag.
+        let text = format!("{TAGS} enginedj?cue=2&sample=3&label=%F0%9F");
+        assert!(CuesAndLoops::from_gigtags_in_text(&text).is_err());
     }
 
     #[test]
