@@ -12,6 +12,8 @@
 
 # Temporary SQL files that are only used during development.
 *.sql
+# Database schema for tests.
+!/endjine/test-data/*.sql
 
 # M3U example files
 *.m3u

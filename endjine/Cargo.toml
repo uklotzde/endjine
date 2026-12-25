@@ -12,7 +12,8 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["engine", "dj", "database", "music", "library"]
 categories = ["database", "multimedia"]
-include = ["README.md", "LICENSES/", "src/"]
+# The license of the test data is excluded, because the test data is not published.
+include = ["README.md", "LICENSES/", "!LICENSES/LicenseRef-*", "src/"]
 
 [package.metadata.docs.rs]
 all-features = true

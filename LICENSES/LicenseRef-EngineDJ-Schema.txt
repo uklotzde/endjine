@@ -1,0 +1,17 @@
+Engine DJ database schema
+
+Files marked with this identifier contain the database schema (table, view,
+index, and trigger definitions) extracted from a library database that has been
+created by the Engine DJ software. They do not contain any user data.
+
+The schema is third-party material. It has not been written by the endjine
+authors, who claim no copyright in it. Any rights in it remain with their
+respective owners.
+
+The endjine authors do not grant, and are not able to grant, a license for these
+files. In particular, they are not covered by the licenses that apply to the
+rest of this project.
+
+The files are included solely for testing the interoperability with databases
+created by Engine DJ. They are neither part of the compiled software nor of the
+published crates.
