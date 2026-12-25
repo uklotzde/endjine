@@ -887,6 +887,12 @@ fn read_track_file_paths_from_m3u_file(
     Ok(track_file_paths)
 }
 
+/// The name of the M3U file without extension.
+fn default_playlist_path(m3u_file: &Path) -> Option<&str> {
+    // The name might contain additional dots, which are not part of the extension.
+    m3u_file.file_stem()?.to_str()
+}
+
 async fn import_playlist(
     pool: &SqlitePool,
     local_db_uuid: DbUuid,
@@ -904,8 +910,8 @@ async fn import_playlist(
     let Some(playlist_path) = playlist_path.map(Cow::Owned).or_else(|| {
         m3u_file
             .as_deref()
-            .and_then(Path::file_prefix)
-            .and_then(|file_name| file_name.to_str().map(Cow::Borrowed))
+            .and_then(default_playlist_path)
+            .map(Cow::Borrowed)
     }) else {
         bail!("Missing playlist path");
     };
@@ -1097,6 +1103,22 @@ async fn optimize_database(pool: &SqlitePool) {
         }
         Err(err) => {
             log::warn!("Failed to optimize database: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_playlist_path_without_extension() {
+        for (m3u_file, expected) in [
+            ("Vol. 1.m3u", "Vol. 1"),
+            ("dir.d/Parent;Child.m3u8", "Parent;Child"),
+            ("Playlist", "Playlist"),
+        ] {
+            assert_eq!(default_playlist_path(Path::new(m3u_file)), Some(expected));
         }
     }
 }
