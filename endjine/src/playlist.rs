@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: The endjine authors
 // SPDX-License-Identifier: MPL-2.0
 
-use std::borrow::{Borrow, Cow};
+use std::{
+    borrow::{Borrow, Cow},
+    collections::HashSet,
+};
 
 use anyhow::{Context as _, anyhow, bail};
 use futures_util::{
@@ -253,7 +256,8 @@ impl Playlist {
     /// Replaces all tracks in a playlist.
     ///
     /// This method replaces all existing tracks in the playlist.
-    /// It reuses existing entries where possible.
+    /// It reuses existing entries where possible. Entries that are not
+    /// reachable due to a broken linked list are deleted.
     ///
     /// Returns all duplicate tracks that have been ignored.
     ///
@@ -263,9 +267,22 @@ impl Playlist {
         id: PlaylistId,
         track_refs: impl IntoIterator<Item = OriginTrackRef>,
     ) -> anyhow::Result<Vec<OriginTrackRef>> {
+        // Delete invalid entries first, which must not be reused and would
+        // violate the uniqueness constraint below.
+        PlaylistEntity::delete_invalid(connection, id).await?;
         let existing_entries = PlaylistEntity::load_list(&mut *connection, id).await?;
+        // Only reuse entries that are linked consecutively. The linked list
+        // might be broken, i.e. contain cycles or multiple first entries.
+        let mut seen_entry_ids = HashSet::new();
+        let mut next_entry_id = None;
         let mut reusable_entry_ids = existing_entries
             .into_iter()
+            .take_while(|entry| {
+                next_entry_id
+                    .replace(entry.next_entity_id)
+                    .is_none_or(|next_entry_id| next_entry_id == entry.id)
+                    && seen_entry_ids.insert(entry.id)
+            })
             .map(|entry| entry.id)
             .peekable();
         let mut track_refs = track_refs.into_iter();
@@ -322,15 +339,6 @@ impl Playlist {
             last_reused_entry_id = Some(entry_id);
         }
 
-        if reusable_entry_ids.peek().is_none() {
-            // All existing entries have been reused.
-            // The remaining tracks need to be added as new entries.
-            let remaining_ignored_tracks_refs =
-                Self::append_tracks(connection, id, track_refs).await?;
-            ignored_track_refs.extend(remaining_ignored_tracks_refs);
-            return Ok(ignored_track_refs);
-        }
-
         if let Some(last_reused_entry_id) = last_reused_entry_id {
             // Terminate linked list.
             sqlx::query(
@@ -344,15 +352,13 @@ impl Playlist {
             .await?;
         }
 
-        // Delete the remaining unused entries.
-        let _query_result = sqlx::query(
-            r#"DELETE FROM "PlaylistEntity"
-            WHERE "listId"=?1 AND "trackId"<0"#,
-        )
-        .bind(id)
-        .execute(&mut *connection)
-        .await?;
+        // Delete all entries that have not been reused.
+        PlaylistEntity::delete_invalid(connection, id).await?;
 
+        // The remaining tracks need to be added as new entries,
+        // if all existing entries have been reused.
+        let remaining_ignored_tracks_refs = Self::append_tracks(connection, id, track_refs).await?;
+        ignored_track_refs.extend(remaining_ignored_tracks_refs);
         Ok(ignored_track_refs)
     }
 }
@@ -476,6 +482,21 @@ impl PlaylistEntity {
             .bind(list_id)
             .execute(executor)
             .await
+    }
+
+    /// Deletes all entries of a [`Playlist`] without a valid track id.
+    async fn delete_invalid(
+        connection: &mut SqliteConnection,
+        list_id: PlaylistId,
+    ) -> sqlx::Result<()> {
+        sqlx::query(
+            r#"DELETE FROM "PlaylistEntity"
+            WHERE "listId"=?1 AND ("trackId" IS NULL OR "trackId"<=0)"#,
+        )
+        .bind(list_id)
+        .execute(connection)
+        .await?;
+        Ok(())
     }
 
     pub async fn count_list(
@@ -625,7 +646,77 @@ mod tests {
 
     use crate::test_db::{empty_database, execute};
 
-    use super::{Playlist, PlaylistId};
+    use super::{Playlist, PlaylistEntity, PlaylistId};
+    use crate::{DbUuid, OriginTrackRef, TrackId};
+
+    #[tokio::test]
+    async fn replace_tracks_of_broken_lists() {
+        const LIST_ID: PlaylistId = PlaylistId::new(1);
+        // Tuples of (id, trackId, nextEntityId).
+        for entries in [
+            &[][..],
+            &[(1, 11, 2), (2, 12, 3), (3, 13, 0)],
+            // Cycle without a first entry.
+            &[(1, 11, 2), (2, 12, 1)],
+            // Cycle after the first entry.
+            &[(1, 11, 2), (2, 12, 3), (3, 13, 2)],
+            // Multiple lists.
+            &[(1, 11, 2), (2, 12, 0), (3, 13, 4), (4, 14, 0)],
+            // Valid list with an unreachable cycle.
+            &[(1, 11, 0), (2, 12, 3), (3, 13, 2)],
+            // Leftovers of replaced entries.
+            &[(1, 11, 2), (2, 12, 0), (3, -11, 4), (4, -12, 3)],
+            &[(1, -11, 2), (2, 12, 3), (3, 0, 4), (4, 13, 0)],
+        ] {
+            for track_ids in [&[][..], &[12], &[21, 12, 11], &[21, 22, 23, 24, 25, 26]] {
+                let pool = empty_database().await;
+                let mut connection = pool.acquire().await.unwrap();
+                sqlx::query(r#"INSERT INTO "Playlist" ("id") VALUES (?1)"#)
+                    .bind(LIST_ID)
+                    .execute(&mut *connection)
+                    .await
+                    .unwrap();
+                for (id, track_id, next_entity_id) in entries {
+                    sqlx::query(
+                        r#"INSERT INTO "PlaylistEntity" ("id","listId","trackId","databaseUuid","nextEntityId","membershipReference") VALUES (?1,?2,?3,?4,?5,0)"#,
+                    )
+                    .bind(id)
+                    .bind(LIST_ID)
+                    .bind(track_id)
+                    .bind(DbUuid::nil())
+                    .bind(next_entity_id)
+                    .execute(&mut *connection)
+                    .await
+                    .unwrap();
+                }
+                let track_refs = track_ids
+                    .iter()
+                    .map(|id| OriginTrackRef {
+                        id: TrackId::new(*id),
+                        db_uuid: DbUuid::nil(),
+                    })
+                    .collect::<Vec<_>>();
+
+                let ignored =
+                    Playlist::replace_tracks(&mut connection, LIST_ID, track_refs.clone())
+                        .await
+                        .unwrap();
+
+                assert_eq!(ignored, []);
+                let replaced = PlaylistEntity::load_list(&mut *connection, LIST_ID)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(PlaylistEntity::track_ref)
+                    .collect::<Vec<_>>();
+                assert_eq!(replaced, track_refs, "{entries:?}");
+                let count = PlaylistEntity::count_list(&mut *connection, LIST_ID)
+                    .await
+                    .unwrap();
+                assert_eq!(count, track_refs.len() as u64, "{entries:?}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn keep_parents_of_smartlists() {
