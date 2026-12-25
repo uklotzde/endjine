@@ -3,10 +3,7 @@
 
 //! Planning of edit operations for transforming a list into a target list.
 
-use std::{
-    collections::{HashMap, HashSet},
-    hash::Hash,
-};
+use std::{collections::HashSet, hash::Hash};
 
 use itertools::Itertools as _;
 
@@ -143,17 +140,16 @@ where
     );
 
     // Moves of the remaining items into the target order.
-    let target_index = target
-        .iter()
-        .enumerate()
-        .map(|(index, item)| (item, index))
-        .collect::<HashMap<_, _>>();
+    let working_set = working.iter().cloned().collect::<HashSet<_>>();
     let stable = stable_items(target, &working)
         .into_iter()
         .cloned()
         .collect::<HashSet<_>>();
-    let mut ordered = working.clone();
-    ordered.sort_by_key(|item| target_index[item]);
+    let ordered = target
+        .iter()
+        .filter(|item| working_set.contains(*item))
+        .cloned()
+        .collect::<Vec<_>>();
     let mut ordered_index = 0;
     while ordered_index < ordered.len() {
         let item = &ordered[ordered_index];
@@ -200,7 +196,6 @@ where
     debug_assert!(working == ordered);
 
     // Inserts of missing items in ascending target order.
-    let working_set = working.iter().cloned().collect::<HashSet<_>>();
     for (position, item) in target.iter().enumerate() {
         if working_set.contains(item) {
             continue;

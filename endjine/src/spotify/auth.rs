@@ -186,39 +186,45 @@ pub async fn login(
         .await
         .context("timed out waiting for authorization")??;
 
-    let response = http
-        .post(TOKEN_URL)
-        .form(&[
+    let response = request_token(
+        &http,
+        &[
             ("grant_type", "authorization_code"),
             ("code", code.as_str()),
             ("redirect_uri", redirect_uri.as_str()),
             ("client_id", client_id),
             ("code_verifier", code_verifier.as_str()),
-        ])
-        .send()
-        .await
-        .context("request token")?;
-    let response = parse_token_response(response).await?;
+        ],
+    )
+    .await?;
     Token::from_response(client_id, response, None)
 }
 
 /// Refreshes the access token.
 pub(crate) async fn refresh_token(http: &reqwest::Client, token: &Token) -> anyhow::Result<Token> {
-    let response = http
-        .post(TOKEN_URL)
-        .form(&[
+    let response = request_token(
+        http,
+        &[
             ("grant_type", "refresh_token"),
             ("refresh_token", token.refresh_token.as_str()),
             ("client_id", token.client_id.as_str()),
-        ])
-        .send()
-        .await
-        .context("refresh token")?;
-    let response = parse_token_response(response).await?;
+        ],
+    )
+    .await
+    .context("refresh token")?;
     Token::from_response(&token.client_id, response, Some(token))
 }
 
-async fn parse_token_response(response: reqwest::Response) -> anyhow::Result<TokenResponse> {
+async fn request_token(
+    http: &reqwest::Client,
+    form: &[(&str, &str)],
+) -> anyhow::Result<TokenResponse> {
+    let response = http
+        .post(TOKEN_URL)
+        .form(form)
+        .send()
+        .await
+        .context("request token")?;
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();

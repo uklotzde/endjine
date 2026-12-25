@@ -206,7 +206,7 @@ pub struct CuesAndLoops {
 }
 
 #[must_use]
-fn is_sample_offset_set(sample_offset: f64) -> bool {
+pub(super) fn is_sample_offset_set(sample_offset: f64) -> bool {
     sample_offset != UNSET_SAMPLE_OFFSET
 }
 

@@ -3,7 +3,7 @@
 
 use std::borrow::{Borrow, Cow};
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, anyhow, bail};
 use futures_util::{
     TryStreamExt as _,
     stream::{BoxStream, FuturesOrdered},
@@ -451,15 +451,17 @@ impl PlaylistEntity {
         connection: &mut SqliteConnection,
         list_id: PlaylistId,
     ) -> anyhow::Result<Option<DbUuid>> {
-        let mut uuids = sqlx::query_scalar(
+        let uuid = sqlx::query_scalar(
             r#"SELECT DISTINCT "databaseUuid" FROM "PlaylistEntity" WHERE "listId"=?1 LIMIT 2"#,
         )
         .bind(list_id)
         .fetch_all(&mut *connection)
         .await?
-        .into_iter();
+        .into_iter()
+        .at_most_one()
+        .map_err(|_| anyhow!("playlist entries reference multiple database UUIDs"))?;
 
-        let Some(uuid) = uuids.next() else {
+        let Some(uuid) = uuid else {
             // Playlist is empty.
             debug_assert_eq!(
                 PlaylistEntity::count_list(&mut *connection, list_id)
@@ -469,9 +471,6 @@ impl PlaylistEntity {
             );
             return Ok(None);
         };
-        if uuids.next().is_some() {
-            bail!("playlist entries reference multiple database UUIDs");
-        }
         Ok(Some(uuid))
     }
 
@@ -483,7 +482,7 @@ impl PlaylistEntity {
         connection: &mut SqliteConnection,
         list_id: PlaylistId,
     ) -> anyhow::Result<Option<Self>> {
-        let mut last_entities = sqlx::query_as::<_, Self>(
+        let last_entity = sqlx::query_as::<_, Self>(
             r#"SELECT * FROM "PlaylistEntity"
                WHERE "nextEntityId"=0 AND "listId"=?1
                LIMIT 2"#,
@@ -491,9 +490,11 @@ impl PlaylistEntity {
         .bind(list_id)
         .fetch_all(&mut *connection)
         .await?
-        .into_iter();
+        .into_iter()
+        .at_most_one()
+        .map_err(|_| anyhow!("playlist with multiple last entries"))?;
 
-        let Some(last_entity) = last_entities.next() else {
+        let Some(last_entity) = last_entity else {
             // Playlist is empty.
             debug_assert_eq!(
                 PlaylistEntity::count_list(&mut *connection, list_id)
@@ -503,9 +504,6 @@ impl PlaylistEntity {
             );
             return Ok(None);
         };
-        if last_entities.next().is_some() {
-            bail!("playlist with multiple last entries");
-        }
         Ok(Some(last_entity))
     }
 

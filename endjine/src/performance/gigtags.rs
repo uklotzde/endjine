@@ -37,6 +37,7 @@ use gigtag::DecodedTags;
 
 use super::cues_and_loops::{
     Color, CuesAndLoops, Loop, MainCue, QuickCue, SLOT_COUNT, UNSET_SAMPLE_OFFSET,
+    is_sample_offset_set,
 };
 
 /// The facet of all tags.
@@ -211,7 +212,7 @@ impl CuesAndLoops {
                 } else {
                     // Only the sentinel value could be restored.
                     ensure!(
-                        sample_offset.to_bits() == UNSET_SAMPLE_OFFSET.to_bits(),
+                        !is_sample_offset_set(sample_offset),
                         "unset {name} of loop {slot} has unexpected sample offset {sample_offset}",
                         slot = index + 1
                     );
@@ -362,7 +363,7 @@ fn main_cue_tag(main_cue: &MainCue, sample_rate: Option<f64>) -> anyhow::Result<
         PROP_MAIN,
         format_sample_offset(*adjusted_sample_offset)?,
     )];
-    let is_main_cue_set = adjusted_sample_offset.to_bits() != UNSET_SAMPLE_OFFSET.to_bits();
+    let is_main_cue_set = is_sample_offset_set(*adjusted_sample_offset);
     push_at(
         &mut props,
         sample_rate,

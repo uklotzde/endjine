@@ -13,7 +13,7 @@ use crate::{
     Track, TrackFileResolver, TrackId,
     batch::{
         MissingTrack, find_missing_track_ids,
-        find_track_file_issues::{is_track_file_missing, try_load_missing_track},
+        find_track_file_issues::{TrackFileChecker, try_load_missing_track},
     },
     database::begin_exclusive,
 };
@@ -62,13 +62,14 @@ pub async fn delete_missing_tracks(
     let mut deleted = Vec::with_capacity(missing_ids.len());
     // Tracks that would have been deleted in a dry run.
     let mut dry_run_deleted_ids = HashSet::new();
+    let file_checker = TrackFileChecker::new(resolver);
     for id in missing_ids {
         let Some((missing, track)) = try_load_missing_track(&mut *tx, id).await? else {
             continue;
         };
         let path = &missing.path;
         // The file might have reappeared in the meantime.
-        if !block_in_place(|| is_track_file_missing(resolver, path)) {
+        if !block_in_place(|| file_checker.is_missing(path)) {
             log::info!("Keeping track {id}, its file \"{path}\" is no longer missing");
             continue;
         }

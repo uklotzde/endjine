@@ -75,8 +75,9 @@ impl TrackMetadata {
             artists,
             album: album.map(normalize_text).filter(|album| !album.is_empty()),
             duration_secs: duration_secs.filter(|secs| *secs > 0.0),
-            isrcs: isrc.map_or_else(Vec::new, parse_isrcs),
+            isrcs: Vec::new(),
         }
+        .with_isrc(isrc)
     }
 
     /// Checks if the metadata is sufficient for matching.

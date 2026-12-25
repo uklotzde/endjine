@@ -17,7 +17,11 @@ pub(crate) fn normalize_text(text: &str) -> String {
     for c in text.nfkd().filter(|c| !is_combining_mark(*c)) {
         if c == '&' {
             // Keep the semantics, e.g. for "Simon & Garfunkel".
-            push_word(&mut normalized, &mut pending_space, "and");
+            if !normalized.is_empty() {
+                normalized.push(' ');
+            }
+            normalized.push_str("and");
+            pending_space = true;
             continue;
         }
         if c.is_alphanumeric() {
@@ -33,14 +37,6 @@ pub(crate) fn normalize_text(text: &str) -> String {
         }
     }
     normalized
-}
-
-fn push_word(normalized: &mut String, pending_space: &mut bool, word: &str) {
-    if !normalized.is_empty() {
-        normalized.push(' ');
-    }
-    normalized.push_str(word);
-    *pending_space = true;
 }
 
 /// Separators between multiple artists, all lowercase.

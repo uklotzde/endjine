@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::{
+    cell::OnceCell,
     collections::HashMap,
     future, io,
     path::{Path, PathBuf},
@@ -51,32 +52,12 @@ pub fn find_track_file_issues<'a>(
     .try_filter_map({
         // Many tracks share the same parent directory.
         let mut canonical_parent_paths = HashMap::new();
-        let mut canonical_root_dir_cell = None;
+        let checker = TrackFileChecker::new(resolver);
         move |(db_id, db_path)| {
             log::debug!("Checking path \"{db_path}\" of track {db_id}");
-            let mut file_path = match resolver.resolve(&db_path) {
-                Ok(file_path) => file_path,
-                Err(err) => {
-                    return future::ready(Ok(Some(TrackFileIssueItem {
-                        db_id,
-                        db_path,
-                        file_issue: TrackFileIssue::PathUnresolved(err),
-                    })));
-                }
-            };
-            let file_issue = block_in_place(||
-                // Blocking file I/O operations.
-                match check_file_exists(
-                    &mut canonical_parent_paths,
-                    canonical_root_dir_cell
-                        .get_or_insert_with(|| canonical_root_dir(resolver))
-                        .as_deref(),
-                    &mut file_path,
-                ) {
-                    Ok(true) => None,
-                    Ok(false) => Some(TrackFileIssue::FileMissing { file_path }),
-                    Err(err) => Some(TrackFileIssue::FileError { file_path, err }),
-                });
+            // Blocking file I/O operations.
+            let file_issue =
+                block_in_place(|| checker.find_issue(&mut canonical_parent_paths, &db_path));
             future::ready(Ok(file_issue.map(|file_issue| TrackFileIssueItem {
                 db_id,
                 db_path,
@@ -144,22 +125,58 @@ pub(crate) async fn try_load_missing_track(
     Ok(Some((missing, track)))
 }
 
-/// Checks if the file of a track is missing.
-///
-/// Same semantics as [`find_missing_track_ids()`]. Blocking file I/O.
-pub(crate) fn is_track_file_missing(resolver: &TrackFileResolver, db_path: &str) -> bool {
-    let Ok(mut file_path) = resolver.resolve(db_path) else {
-        return false;
-    };
-    let canonical_root_dir = canonical_root_dir(resolver);
-    matches!(
-        check_file_exists(
-            &mut HashMap::new(),
+/// Checks the files of tracks.
+pub(crate) struct TrackFileChecker<'a> {
+    resolver: &'a TrackFileResolver,
+
+    /// Initialized on first use, `None` if inaccessible.
+    canonical_root_dir: OnceCell<Option<PathBuf>>,
+}
+
+impl<'a> TrackFileChecker<'a> {
+    pub(crate) const fn new(resolver: &'a TrackFileResolver) -> Self {
+        Self {
+            resolver,
+            canonical_root_dir: OnceCell::new(),
+        }
+    }
+
+    /// Checks if the file of a track is missing.
+    ///
+    /// Same semantics as [`find_missing_track_ids()`]. Blocking file I/O.
+    ///
+    /// Parent directories are always checked again, because their volume
+    /// might have been unmounted in the meantime.
+    pub(crate) fn is_missing(&self, db_path: &str) -> bool {
+        matches!(
+            self.find_issue(&mut HashMap::new(), db_path),
+            Some(TrackFileIssue::FileMissing { .. })
+        )
+    }
+
+    /// Blocking file I/O.
+    fn find_issue(
+        &self,
+        canonical_parent_paths: &mut HashMap<PathBuf, PathBuf>,
+        db_path: &str,
+    ) -> Option<TrackFileIssue> {
+        let mut file_path = match self.resolver.resolve(db_path) {
+            Ok(file_path) => file_path,
+            Err(err) => return Some(TrackFileIssue::PathUnresolved(err)),
+        };
+        let canonical_root_dir = self
+            .canonical_root_dir
+            .get_or_init(|| canonical_root_dir(self.resolver));
+        match check_file_exists(
+            canonical_parent_paths,
             canonical_root_dir.as_deref(),
-            &mut file_path
-        ),
-        Ok(false)
-    )
+            &mut file_path,
+        ) {
+            Ok(true) => None,
+            Ok(false) => Some(TrackFileIssue::FileMissing { file_path }),
+            Err(err) => Some(TrackFileIssue::FileError { file_path, err }),
+        }
+    }
 }
 
 fn check_file_exists(

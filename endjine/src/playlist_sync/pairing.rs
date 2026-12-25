@@ -27,6 +27,10 @@ const MAX_CONCURRENT_SEARCHES: usize = 4;
 /// Maximum number of audio files that are read concurrently.
 const MAX_CONCURRENT_ISRC_READS: usize = 8;
 
+/// Maximum number of remote tracks that are matched with the local library
+/// concurrently. Each of them reads the ISRCs of multiple candidates.
+const MAX_CONCURRENT_LIBRARY_MATCHES: usize = 2;
+
 /// Pairing status of a playlist entry.
 pub(crate) enum Status {
     /// Not paired yet.
@@ -341,6 +345,9 @@ where
     let mut library = None;
 
     entries.apply_mappings(mappings);
+    // Read all ISRCs concurrently in advance. Almost all of them are needed
+    // eventually, either for matching or for searching.
+    read_open_isrcs(&entries.local, isrcs).await;
     match_within_playlists(mappings, entries, isrcs, &params.thresholds).await;
     entries.apply_mappings(mappings);
     if entries
@@ -359,8 +366,6 @@ where
 }
 
 /// Matches unpaired tracks within both playlists.
-///
-/// The ISRC of a local track is only read if it is similar to any candidate.
 async fn match_within_playlists<K>(
     mappings: &mut MappingStore,
     entries: &Entries<K>,
@@ -425,14 +430,23 @@ async fn match_with_library<K>(
     isrcs: &LocalIsrcs<'_>,
     thresholds: &MatchThresholds,
 ) {
-    for entry in &mut entries.remote {
-        if !entry.status.is_open() {
-            continue;
-        }
-        let Some(RemoteTrack { id, metadata }) = &entry.track else {
+    // `None` if the entry is not open or has no track.
+    let outcomes = stream::iter(&entries.remote)
+        .map(|entry| async move {
+            match &entry.track {
+                Some(track) if entry.status.is_open() => {
+                    Some(library.find(&track.metadata, thresholds, isrcs).await)
+                }
+                _ => None,
+            }
+        })
+        .buffered(MAX_CONCURRENT_LIBRARY_MATCHES)
+        .collect::<Vec<_>>()
+        .await;
+    for (entry, outcome) in entries.remote.iter_mut().zip(outcomes) {
+        let (Some(RemoteTrack { id, .. }), Some(outcome)) = (&entry.track, outcome) else {
             continue;
         };
-        let outcome = library.find(metadata, thresholds, isrcs).await;
         let report_candidate = |index: usize, score: f64| {
             let track = &library.tracks()[index];
             ReportCandidate {

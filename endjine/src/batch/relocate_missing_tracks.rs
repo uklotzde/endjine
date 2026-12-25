@@ -9,8 +9,6 @@ use std::{
     fs::{self, File},
     io::{self, BufReader},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
-    thread,
 };
 
 use anyhow::{Context as _, bail, ensure};
@@ -25,6 +23,7 @@ use sqlx::SqlitePool;
 use tokio::task::block_in_place;
 use unicode_normalization::UnicodeNormalization as _;
 
+use super::read_files_concurrently;
 use crate::{
     TEMP_FILE_SUFFIX, TrackFileResolver, TrackId,
     audio_file_comment::relaxed_parse_options,
@@ -32,9 +31,6 @@ use crate::{
     database::begin_exclusive,
     track_matching::{MatchOutcome, MatchThresholds, MetadataIndex, TrackMetadata, track_metadata},
 };
-
-/// Maximum number of audio files that are read concurrently.
-const MAX_CONCURRENT_FILE_READS: usize = 8;
 
 /// File extensions of audio files, lowercase.
 const AUDIO_FILE_EXTENSIONS: &[&str] = &[
@@ -372,7 +368,10 @@ fn scan_unreferenced_files(
             unreferenced.push((file_path, track_path));
         }
     }
-    let results = read_files(&unreferenced);
+    let results = read_files_concurrently(&unreferenced, |(file_path, _)| {
+        log::debug!("Reading tags of file \"{}\"", file_path.display());
+        read_file(file_path)
+    });
     for ((file_path, track_path), result) in unreferenced.into_iter().zip(results) {
         let (file_bytes, metadata) = match result {
             Ok(ok) => ok,
@@ -393,35 +392,6 @@ fn scan_unreferenced_files(
         scan.metadata.push(metadata);
     }
     Ok(scan)
-}
-
-/// Reads multiple audio files concurrently.
-///
-/// Returns the results in the order of the files.
-fn read_files(files: &[(PathBuf, String)]) -> Vec<anyhow::Result<(u64, TrackMetadata)>> {
-    let next_index = AtomicUsize::new(0);
-    let read_next_files = || {
-        let mut results = Vec::new();
-        loop {
-            let index = next_index.fetch_add(1, Ordering::Relaxed);
-            let Some((file_path, _)) = files.get(index) else {
-                return results;
-            };
-            log::debug!("Reading tags of file \"{}\"", file_path.display());
-            results.push((index, read_file(file_path)));
-        }
-    };
-    let mut results = thread::scope(|scope| {
-        let threads = (0..files.len().min(MAX_CONCURRENT_FILE_READS))
-            .map(|_| scope.spawn(read_next_files))
-            .collect::<Vec<_>>();
-        threads
-            .into_iter()
-            .flat_map(|thread| thread.join().expect("no panic"))
-            .collect::<Vec<_>>()
-    });
-    results.sort_unstable_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
 }
 
 /// Collects the paths of all audio files in a directory recursively.

@@ -145,12 +145,21 @@ impl SpotifyClient {
         }
     }
 
-    async fn get<T: DeserializeOwned>(&self, url: &str) -> anyhow::Result<T> {
-        self.send(true, |http| http.get(url))
+    /// Sends a request with retries and parses the JSON response.
+    async fn send_json<T: DeserializeOwned>(
+        &self,
+        idempotent: bool,
+        build: impl Fn(&reqwest::Client) -> RequestBuilder,
+    ) -> anyhow::Result<T> {
+        self.send(idempotent, build)
             .await?
             .json()
             .await
             .context("parse response")
+    }
+
+    async fn get<T: DeserializeOwned>(&self, url: &str) -> anyhow::Result<T> {
+        self.send_json(true, |http| http.get(url)).await
     }
 
     /// Modifies the items of a playlist.
@@ -167,13 +176,10 @@ impl SpotifyClient {
     ) -> anyhow::Result<String> {
         let url = format!("{API_BASE_URL}/playlists/{playlist_id}/items");
         let response: SnapshotResponse = self
-            .send(idempotent, |http| {
+            .send_json(idempotent, |http| {
                 http.request(method.clone(), &url).json(body)
             })
-            .await?
-            .json()
-            .await
-            .context("parse response")?;
+            .await?;
         Ok(response.snapshot_id)
     }
 
@@ -206,7 +212,7 @@ impl SpotifyClient {
     pub(crate) async fn search_tracks(&self, query: &str) -> anyhow::Result<Vec<Track>> {
         let limit = MAX_SEARCH_LIMIT.to_string();
         let response: SearchResponse = self
-            .send(true, |http| {
+            .send_json(true, |http| {
                 http.get(format!("{API_BASE_URL}/search")).query(&[
                     ("q", query),
                     ("type", "track"),
@@ -215,10 +221,7 @@ impl SpotifyClient {
                 ])
             })
             .await
-            .context("search tracks")?
-            .json()
-            .await
-            .context("parse search response")?;
+            .context("search tracks")?;
         Ok(response.tracks.items.into_iter().flatten().collect())
     }
 

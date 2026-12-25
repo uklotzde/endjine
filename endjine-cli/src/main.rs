@@ -15,7 +15,7 @@ use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::{StreamExt as _, stream::BoxStream};
 use log::LevelFilter;
-use sqlx::{SqliteExecutor, SqlitePool};
+use sqlx::{Sqlite, SqlitePool, Transaction};
 
 use endjine::{
     AlbumArt, DbUuid, FilePath, Historylist, HistorylistEntity, LibraryPath, MatchThresholds,
@@ -688,9 +688,34 @@ fn artist_title(track: &batch::MissingTrack) -> String {
 /// Failed steps are logged and skipped.
 async fn housekeeping(pool: &SqlitePool, dry_run: bool) -> anyhow::Result<()> {
     let mut tx = pool.begin().await.context("begin transaction")?;
-    performance_data_delete_orphaned(&mut *tx, dry_run).await;
-    track_reset_unused_default_album_art(&mut *tx, dry_run).await;
-    album_art_delete_unused(&mut *tx, dry_run).await;
+    let deleted = modified_label(dry_run, "Deleted", "Would delete");
+    log::info!("PerformanceData: Deleting orphaned...");
+    log_rows_affected(
+        PerformanceData::delete_orphaned(&mut *tx).await,
+        |count| format!("PerformanceData: {deleted} {count} orphaned row(s)"),
+        "PerformanceData: No orphaned rows found",
+        "PerformanceData: Failed to delete orphaned",
+    );
+    log::info!("Track: Resetting unused default album art...");
+    log_rows_affected(
+        Track::reset_unused_default_album_art(&mut *tx).await,
+        |count| {
+            let reset = modified_label(dry_run, "Reset", "Would reset");
+            format!(
+                "Track: {reset} {count} row(s) with unused default album art \"{}\"",
+                Track::DEFAULT_ALBUM_ART
+            )
+        },
+        "Track: No unused default album art found",
+        "Track: Failed to reset unused default album art",
+    );
+    log::info!("AlbumArt: Deleting unused...");
+    log_rows_affected(
+        AlbumArt::delete_unused(&mut *tx).await,
+        |count| format!("AlbumArt: {deleted} {count} unused row(s)"),
+        "AlbumArt: No unused found",
+        "AlbumArt: Failed to delete unused",
+    );
     finish_transaction(tx, dry_run)
         .await
         .context("finish transaction")?;
@@ -725,63 +750,35 @@ const fn modified_label(
     if dry_run { conditional } else { past }
 }
 
-async fn performance_data_delete_orphaned(executor: impl SqliteExecutor<'_>, dry_run: bool) {
-    log::info!("PerformanceData: Deleting orphaned...");
-    match PerformanceData::delete_orphaned(executor).await {
-        Ok(rows_affected) => {
-            if rows_affected > 0 {
-                let deleted = modified_label(dry_run, "Deleted", "Would delete");
-                log::info!("PerformanceData: {deleted} {rows_affected} orphaned row(s)");
-            } else {
-                log::info!("PerformanceData: No orphaned rows found");
-            }
-        }
-        Err(err) => {
-            log::warn!("PerformanceData: Failed to delete orphaned: {err}");
-        }
+/// Logs the result of a housekeeping step.
+fn log_rows_affected(
+    result: sqlx::Result<u64>,
+    modified: impl FnOnce(u64) -> String,
+    none: &str,
+    failed: &str,
+) {
+    match result {
+        Ok(0) => log::info!("{none}"),
+        Ok(rows_affected) => log::info!("{}", modified(rows_affected)),
+        Err(err) => log::warn!("{failed}: {err}"),
     }
 }
 
-async fn track_reset_unused_default_album_art(executor: impl SqliteExecutor<'_>, dry_run: bool) {
-    log::info!("Track: Resetting unused default album art...");
-    match Track::reset_unused_default_album_art(executor).await {
-        Ok(rows_affected) => {
-            if rows_affected > 0 {
-                let reset = modified_label(dry_run, "Reset", "Would reset");
-                log::info!(
-                    "Track: {reset} {rows_affected} row(s) with unused default album art \"{}\"",
-                    Track::DEFAULT_ALBUM_ART
-                );
-            } else {
-                log::info!("Track: No unused default album art found");
-            }
-        }
-        Err(err) => {
-            log::warn!("Track: Failed to reset unused default album art: {err}");
-        }
-    }
-}
-
-async fn album_art_delete_unused(executor: impl SqliteExecutor<'_>, dry_run: bool) {
-    log::info!("AlbumArt: Deleting unused...");
-    match AlbumArt::delete_unused(executor).await {
-        Ok(rows_affected) => {
-            if rows_affected > 0 {
-                let deleted = modified_label(dry_run, "Deleted", "Would delete");
-                log::info!("AlbumArt: {deleted} {rows_affected} unused row(s)");
-            } else {
-                log::info!("AlbumArt: No unused found");
-            }
-        }
-        Err(err) => {
-            log::warn!("AlbumArt: Failed to delete unused: {err}");
-        }
-    }
+/// Runs an operation within a single transaction.
+async fn in_transaction(
+    pool: &SqlitePool,
+    dry_run: bool,
+    run: impl AsyncFnOnce(&mut Transaction<'static, Sqlite>) -> sqlx::Result<u64>,
+) -> sqlx::Result<u64> {
+    let mut tx = pool.begin().await?;
+    let count = run(&mut tx).await?;
+    finish_transaction(tx, dry_run).await?;
+    Ok(count)
 }
 
 async fn album_art_purge_images(pool: &SqlitePool, dry_run: bool) {
     log::info!("AlbumArt: Purging images...");
-    match purge_album_art_in_transaction(pool, dry_run).await {
+    match in_transaction(pool, dry_run, batch::purge_album_art).await {
         Ok(purged_count) => {
             let purged = modified_label(dry_run, "Purged", "Would purge");
             log::info!("AlbumArt: {purged} {purged_count} image(s)");
@@ -793,16 +790,13 @@ async fn album_art_purge_images(pool: &SqlitePool, dry_run: bool) {
     }
 }
 
-async fn purge_album_art_in_transaction(pool: &SqlitePool, dry_run: bool) -> sqlx::Result<u64> {
-    let mut tx = pool.begin().await?;
-    let purged_count = batch::purge_album_art(&mut tx).await?;
-    finish_transaction(tx, dry_run).await?;
-    Ok(purged_count)
-}
-
 async fn playlist_delete_empty(pool: &SqlitePool, dry_run: bool) {
     log::info!("Playlist: Deleting empty...");
-    match delete_empty_playlists_in_transaction(pool, dry_run).await {
+    match in_transaction(pool, dry_run, async |tx| {
+        Playlist::delete_all_empty(tx).await
+    })
+    .await
+    {
         Ok(deleted_count) => {
             let deleted = modified_label(dry_run, "Deleted", "Would delete");
             log::info!("Playlist: {deleted} {deleted_count} empty");
@@ -812,16 +806,6 @@ async fn playlist_delete_empty(pool: &SqlitePool, dry_run: bool) {
             log::warn!("Playlist: Failed to delete empty: {err}");
         }
     }
-}
-
-async fn delete_empty_playlists_in_transaction(
-    pool: &SqlitePool,
-    dry_run: bool,
-) -> sqlx::Result<u64> {
-    let mut tx = pool.begin().await?;
-    let deleted_count = Playlist::delete_all_empty(&mut tx).await?;
-    finish_transaction(tx, dry_run).await?;
-    Ok(deleted_count)
 }
 
 fn import_track_file_paths_from_m3u_file(

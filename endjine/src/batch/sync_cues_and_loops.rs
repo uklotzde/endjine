@@ -12,10 +12,16 @@ use anyhow::{Context as _, ensure};
 use sqlx::{FromRow, SqliteConnection, SqliteExecutor, SqlitePool};
 use tokio::task::block_in_place;
 
+use super::read_files_concurrently;
 use crate::{
     CuesAndLoops, FileWriteMode, PerformanceData, TrackFileResolver, TrackId,
     decode_track_data_sample_rate, read_audio_file_comment, update_audio_file_comment,
 };
+
+/// Number of files that are read concurrently in advance when restoring.
+///
+/// Limits the delay for aborting the operation.
+const RESTORE_CHUNK_SIZE: usize = 64;
 
 /// Summary of a batch operation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -251,9 +257,9 @@ fn export_track(
 /// All tracks are restored in a single transaction. With `dry_run` the
 /// database is not modified.
 ///
-/// Setting `abort` stops the operation before the next track. The database
-/// is not modified if the returned summary indicates that the operation
-/// has been aborted.
+/// Setting `abort` stops the operation before the next track, but only after
+/// pending file reads have finished. The database is not modified if the
+/// returned summary indicates that the operation has been aborted.
 pub async fn restore_cues_and_loops_from_file_tags(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
@@ -264,21 +270,32 @@ pub async fn restore_cues_and_loops_from_file_tags(
     // All rows must be fetched in advance before modifying the database.
     let rows = TrackRow::fetch_all(&mut *tx).await?;
     let mut summary = SyncCuesAndLoopsSummary::default();
-    for row in rows {
+    'chunks: for rows in rows.chunks(RESTORE_CHUNK_SIZE) {
         if is_aborted(abort, &mut summary) {
             break;
         }
-        let Some(file_path) = summary.resolve_file_path(resolver, &row) else {
-            continue;
-        };
-        let result = match block_in_place(|| prepare_restore_track(&row, &file_path)) {
-            Ok(Some(cues_and_loops)) => {
-                restore_track(&mut tx, &row, &cues_and_loops, dry_run).await
+        let files = rows
+            .iter()
+            .filter_map(|row| Some((row, summary.resolve_file_path(resolver, row)?)))
+            .collect::<Vec<_>>();
+        let prepared = block_in_place(|| {
+            read_files_concurrently(&files, |(row, file_path)| {
+                prepare_restore_track(row, file_path)
+            })
+        });
+        for ((row, file_path), prepared) in files.into_iter().zip(prepared) {
+            if is_aborted(abort, &mut summary) {
+                break 'chunks;
             }
-            Ok(None) => Ok(Outcome::Skipped),
-            Err(err) => Err(err),
-        };
-        summary.add(row.id, &file_path, result);
+            let result = match prepared {
+                Ok(Some(cues_and_loops)) => {
+                    restore_track(&mut tx, row, &cues_and_loops, dry_run).await
+                }
+                Ok(None) => Ok(Outcome::Skipped),
+                Err(err) => Err(err),
+            };
+            summary.add(row.id, &file_path, result);
+        }
     }
     if dry_run || summary.aborted {
         tx.rollback().await?;
