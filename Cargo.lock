@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "endjine"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "data-encoding",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "endjine-cli"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "clap",
