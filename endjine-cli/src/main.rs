@@ -240,8 +240,7 @@ struct ImportPlaylistArgs {
     /// Base path for resolving relative M3U file paths.
     ///
     /// Optional. Defaults to the parent directory of the M3U file. A relative
-    /// base path refers to the parent directory of "Engine Library", not to
-    /// the current directory.
+    /// base path refers to the current directory.
     #[arg(long)]
     m3u_base_path: Option<PathBuf>,
 
@@ -868,14 +867,25 @@ fn file_url_to_path(url: &m3u::Url) -> anyhow::Result<PathBuf> {
     Ok(file_path)
 }
 
-/// The absolute path of the directory that contains the M3U file.
+/// The absolute base path for resolving relative M3U file paths.
 ///
-/// Relative track file paths would refer to the library directory
-/// instead of the current directory.
-fn default_m3u_base_path(m3u_file_path: &Path) -> anyhow::Result<PathBuf> {
+/// Defaults to the directory that contains the M3U file. Relative track file
+/// paths would refer to the library directory instead of the current directory.
+fn absolute_m3u_base_path(
+    m3u_file_path: Option<&Path>,
+    m3u_base_path: Option<&Path>,
+) -> anyhow::Result<Option<PathBuf>> {
+    if let Some(m3u_base_path) = m3u_base_path {
+        return path::absolute(m3u_base_path)
+            .context("M3U base path")
+            .map(Some);
+    }
+    let Some(m3u_file_path) = m3u_file_path else {
+        return Ok(None);
+    };
     let mut path = path::absolute(m3u_file_path).context("M3U file path")?;
     path.pop();
-    Ok(path)
+    Ok(Some(path))
 }
 
 /// Reads the track file paths from an M3U file or stdin.
@@ -883,13 +893,7 @@ fn read_track_file_paths_from_m3u_file(
     m3u_file_path: Option<&Path>,
     m3u_base_path: Option<&Path>,
 ) -> anyhow::Result<Vec<FilePath<'static>>> {
-    let m3u_base_path = match (m3u_base_path, m3u_file_path) {
-        (Some(m3u_base_path), _) => Some(Cow::Borrowed(m3u_base_path)),
-        (None, Some(m3u_file_path)) => {
-            default_m3u_base_path(m3u_file_path).map(|path| Some(Cow::Owned(path)))?
-        }
-        (None, None) => None,
-    };
+    let m3u_base_path = absolute_m3u_base_path(m3u_file_path, m3u_base_path)?;
     if let Some(m3u_base_path) = &m3u_base_path {
         log::info!(
             "M3U base path: {m3u_base_path}",
@@ -1157,15 +1161,27 @@ mod tests {
     }
 
     #[test]
-    fn default_m3u_base_path_is_absolute() {
+    fn m3u_base_path_is_absolute() {
         let current_dir = std::env::current_dir().unwrap();
         for (m3u_file, expected) in [
             (PathBuf::from("set.m3u"), current_dir.clone()),
             (Path::new("dir").join("set.m3u"), current_dir.join("dir")),
             (current_dir.join("set.m3u"), current_dir.clone()),
         ] {
-            assert_eq!(default_m3u_base_path(&m3u_file).unwrap(), expected);
+            assert_eq!(
+                absolute_m3u_base_path(Some(&m3u_file), None).unwrap(),
+                Some(expected)
+            );
         }
+        for m3u_file in [None, Some(Path::new("dir/set.m3u"))] {
+            for base_path in [PathBuf::from("base"), current_dir.join("base")] {
+                assert_eq!(
+                    absolute_m3u_base_path(m3u_file, Some(&base_path)).unwrap(),
+                    Some(current_dir.join("base"))
+                );
+            }
+        }
+        assert_eq!(absolute_m3u_base_path(None, None).unwrap(), None);
     }
 
     #[test]
