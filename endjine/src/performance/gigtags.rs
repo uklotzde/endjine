@@ -230,6 +230,12 @@ impl CuesAndLoops {
             "active on load loops {active_on_load_loops:#b} refer to missing loops"
         );
 
+        // Covers everything that is not checked above, e.g. the number of slots.
+        let restored = Self::from_gigtags(&tags)
+            .context("decode tags")?
+            .context("no tags")?;
+        ensure!(restored == *self, "mismatching data after decoding tags");
+
         Ok(tags)
     }
 
@@ -666,5 +672,19 @@ mod tests {
         cues_and_loops.loops[1].is_end_set = false;
         cues_and_loops.loops[1].end_sample_offset = 1.0;
         assert!(cues_and_loops.to_gigtags(None).is_err());
+
+        // Missing or additional empty slots.
+        for slot_count in [SLOT_COUNT - 1, SLOT_COUNT + 1] {
+            let mut cues_and_loops = sample();
+            cues_and_loops
+                .quick_cues
+                .resize(slot_count, QuickCue::EMPTY);
+            assert!(cues_and_loops.to_gigtags(None).is_err());
+            assert!(cues_and_loops.update_gigtags_in_text("", None).is_err());
+
+            let mut cues_and_loops = sample();
+            cues_and_loops.loops.resize(slot_count, Loop::EMPTY);
+            assert!(cues_and_loops.to_gigtags(None).is_err());
+        }
     }
 }

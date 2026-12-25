@@ -152,25 +152,18 @@ impl SyncCuesAndLoopsSummary {
     }
 }
 
-/// Ensures that the data could be restored losslessly from the tags.
-fn verify_restorable(
-    cues_and_loops: &CuesAndLoops,
-    sample_rate: Option<f64>,
-) -> anyhow::Result<()> {
-    let tags = cues_and_loops.to_gigtags(sample_rate)?;
-    let restored = CuesAndLoops::from_gigtags(&tags)?.context("no tags")?;
-    ensure!(
-        restored == *cues_and_loops,
-        "mismatching data after decoding tags"
-    );
-    let columns = restored.encode()?;
+/// Ensures that the data could be written back losslessly into the database.
+///
+/// Restoring from the tags is verified by [`CuesAndLoops::to_gigtags()`].
+fn verify_columns(cues_and_loops: &CuesAndLoops) -> anyhow::Result<()> {
+    let columns = cues_and_loops.encode()?;
     let decoded = CuesAndLoops::decode(
         &columns.quick_cues,
         &columns.loops,
         Some(columns.active_on_load_loops),
     )?;
     ensure!(
-        decoded == restored,
+        decoded == *cues_and_loops,
         "mismatching data after re-encoding columns"
     );
     Ok(())
@@ -222,7 +215,7 @@ fn export_track(
         return Ok(Outcome::Skipped);
     };
     let sample_rate = row.sample_rate();
-    verify_restorable(&cues_and_loops, sample_rate)?;
+    verify_columns(&cues_and_loops)?;
     let update_comment = |comment: Option<&str>| {
         cues_and_loops.update_gigtags_in_text(comment.unwrap_or_default(), sample_rate)
     };
