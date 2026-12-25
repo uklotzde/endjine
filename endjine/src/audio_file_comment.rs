@@ -109,7 +109,6 @@ fn save_copy_and_replace(tag: &CommentTag, path: &Path) -> anyhow::Result<()> {
     }
     let temp_file = TempFile::copy_from(path)?;
     tag.save(temp_file.path())?;
-    sync_file(temp_file.path())?;
     temp_file.replace(path)
 }
 
@@ -419,8 +418,8 @@ pub(crate) mod tests {
 
     #[test]
     fn preserve_other_vorbis_comments_in_file() {
-        let path =
-            std::env::temp_dir().join(format!("endjine-test-comment-{}.flac", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("comment");
+        let path = dir.join("file.flac");
         for write_mode in [FileWriteMode::CopyAndReplace, FileWriteMode::InPlace] {
             fs::write(&path, flac_file(&["TITLE=t", "Comment=a", "COMMENT=b"])).unwrap();
             let updated = update_audio_file_comment(&path, write_mode, |comment| {
@@ -437,6 +436,5 @@ pub(crate) mod tests {
                 [("TITLE", "t"), ("Comment", "new"), ("COMMENT", "b")]
             );
         }
-        fs::remove_file(&path).unwrap();
     }
 }

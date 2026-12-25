@@ -113,68 +113,33 @@ fn join_values<'a>(values: impl IntoIterator<Item = &'a str>) -> Option<String> 
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::fs;
+
+    use crate::{audio_file_comment::tests::flac_file, test_dir::TestDir};
 
     use super::*;
 
-    /// Writes a FLAC file without audio frames, but with Vorbis comments.
-    fn write_flac(name: &str, comments: &[&str]) -> PathBuf {
-        fn block_header(block_type: u8, is_last: bool, len: usize) -> [u8; 4] {
-            let len = u32::try_from(len).unwrap().to_be_bytes();
-            [
-                block_type | if is_last { 0x80 } else { 0 },
-                len[1],
-                len[2],
-                len[3],
-            ]
-        }
-        let mut bytes = b"fLaC".to_vec();
-        // STREAMINFO: block sizes 4096, 44.1 kHz, 2 channels, 16 bits, 0 samples.
-        let mut stream_info = vec![0x10, 0x00, 0x10, 0x00, 0, 0, 0, 0, 0, 0];
-        stream_info.extend([0x0A, 0xC4, 0x42, 0xF0, 0, 0, 0, 0]);
-        stream_info.extend([0; 16]);
-        bytes.extend(block_header(0, false, stream_info.len()));
-        bytes.extend(stream_info);
-        let mut vorbis_comment = Vec::new();
-        let vendor = b"endjine";
-        vorbis_comment.extend(u32::try_from(vendor.len()).unwrap().to_le_bytes());
-        vorbis_comment.extend(vendor);
-        vorbis_comment.extend(u32::try_from(comments.len()).unwrap().to_le_bytes());
-        for comment in comments {
-            vorbis_comment.extend(u32::try_from(comment.len()).unwrap().to_le_bytes());
-            vorbis_comment.extend(comment.as_bytes());
-        }
-        bytes.extend(block_header(4, true, vorbis_comment.len()));
-        bytes.extend(vorbis_comment);
-        let path = std::env::temp_dir().join(format!(
-            "endjine-isrc-{pid}-{name}.flac",
-            pid = std::process::id()
-        ));
-        fs::write(&path, bytes).unwrap();
-        path
-    }
-
-    fn read_flac_isrc(name: &str, comments: &[&str]) -> Option<String> {
-        let path = write_flac(name, comments);
-        let isrc = read_audio_file_isrc(&path);
-        fs::remove_file(&path).unwrap();
-        isrc.unwrap()
+    fn read_flac_isrc(comments: &[&str]) -> Option<String> {
+        let dir = TestDir::new("isrc");
+        let path = dir.join("file.flac");
+        fs::write(&path, flac_file(comments)).unwrap();
+        read_audio_file_isrc(&path).unwrap()
     }
 
     #[test]
     fn flac_vorbis_comments() {
         assert_eq!(
-            read_flac_isrc("upper", &["TITLE=Song", "ISRC=USRC17607839"]).as_deref(),
+            read_flac_isrc(&["TITLE=Song", "ISRC=USRC17607839"]).as_deref(),
             Some("USRC17607839")
         );
         assert_eq!(
-            read_flac_isrc("lower", &["title=Song", "isrc=USRC17607839"]).as_deref(),
+            read_flac_isrc(&["title=Song", "isrc=USRC17607839"]).as_deref(),
             Some("USRC17607839")
         );
         assert_eq!(
-            read_flac_isrc("multiple", &["ISRC=USRC17607839", "ISRC=DEC229200600"]).as_deref(),
+            read_flac_isrc(&["ISRC=USRC17607839", "ISRC=DEC229200600"]).as_deref(),
             Some("USRC17607839;DEC229200600")
         );
-        assert_eq!(read_flac_isrc("none", &["TITLE=Song"]), None);
+        assert_eq!(read_flac_isrc(&["TITLE=Song"]), None);
     }
 }

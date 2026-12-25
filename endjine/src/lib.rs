@@ -108,6 +108,9 @@ mod test_rng;
 )]
 mod test_db;
 
+#[cfg(test)]
+mod test_dir;
+
 mod track;
 pub use self::track::{
     OriginTrackRef, RELATIVE_MUSIC_DIR_PATH, Track, TrackFileResolver, TrackId, TrackRef,
@@ -385,7 +388,7 @@ mod tests {
 
     use relative_path::RelativePath;
 
-    use crate::FilePath;
+    use crate::{FilePath, LIBRARY_DIRECTORY_NAME, LibraryPath};
 
     /// Platform-specific, absolute root path.
     pub(crate) fn root_path() -> &'static Path {
@@ -394,6 +397,15 @@ mod tests {
         } else {
             "/"
         })
+    }
+
+    /// The path of the library in the given directory.
+    pub(crate) fn library_path(parent_dir: &Path) -> LibraryPath {
+        let db_file_path = parent_dir
+            .join(LIBRARY_DIRECTORY_NAME)
+            .join("Database2")
+            .join("m.db");
+        LibraryPath::new(&FilePath::import_path(&db_file_path)).unwrap()
     }
 
     #[test]

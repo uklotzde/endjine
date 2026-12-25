@@ -24,7 +24,7 @@ use sqlx::SqlitePool;
 use tokio::task::block_in_place;
 use unicode_normalization::UnicodeNormalization as _;
 
-use super::read_files_concurrently;
+use super::map_concurrently;
 use crate::{
     TEMP_FILE_SUFFIX, TrackFileResolver, TrackId,
     audio_file_comment::relaxed_parse_options,
@@ -188,14 +188,17 @@ pub async fn relocate_missing_tracks(
     );
     let index = MetadataIndex::new(metadata);
     // `None` if the metadata is insufficient for matching.
+    let outcomes = block_in_place(|| {
+        map_concurrently(&missing, |(_, _, metadata)| {
+            metadata
+                .is_matchable()
+                .then(|| index.find(metadata, thresholds))
+        })
+    });
     let matched = missing
         .into_iter()
-        .map(|(track, file_bytes, metadata)| {
-            let outcome = metadata
-                .is_matchable()
-                .then(|| index.find(&metadata, thresholds));
-            (track, file_bytes, outcome)
-        })
+        .zip(outcomes)
+        .map(|((track, file_bytes, _), outcome)| (track, file_bytes, outcome))
         .collect::<Vec<_>>();
     let tracks = relocation_outcomes(matched, &files);
     let summary = RelocateMissingTracksSummary {
@@ -299,7 +302,6 @@ async fn find_missing_tracks(
         let metadata = track_metadata(
             title.as_deref(),
             track.artist.as_deref(),
-            track.album.as_deref(),
             track.remixer.as_deref(),
             track.length.map(|length| length as f64),
         );
@@ -380,7 +382,7 @@ fn scan_unreferenced_files(
             unreferenced.push((file_path, track_path));
         }
     }
-    let results = read_files_concurrently(&unreferenced, |(file_path, _)| {
+    let results = map_concurrently(&unreferenced, |(file_path, _)| {
         log::debug!("Reading tags of file \"{}\"", file_path.display());
         read_file(file_path)
     });
@@ -514,14 +516,12 @@ fn read_file(file_path: &Path) -> anyhow::Result<(u64, TrackMetadata)> {
         // Engine DJ uses the file name as title if the file has no title.
         .or_else(|| Some(file_stem(file_path)));
     let artist = tag.and_then(|tag| tag_string(tag.artist().as_deref()));
-    let album = tag.and_then(|tag| tag_string(tag.album().as_deref()));
     let remixer = tag.and_then(|tag| tag_string(tag.get_string(ItemKey::Remixer)));
     let duration_secs =
         Some(tagged_file.properties().duration().as_secs_f64()).filter(|secs| *secs > 0.0);
     let metadata = track_metadata(
         title.as_deref(),
         artist.as_deref(),
-        album.as_deref(),
         remixer.as_deref(),
         duration_secs,
     );
@@ -595,9 +595,11 @@ mod tests {
         collect_audio_files, relocate_missing_tracks, relocation_outcomes, track_path_key,
     };
     use crate::{
-        FilePath, LibraryPath, TrackFileResolver, TrackId,
+        TrackFileResolver, TrackId,
         audio_file_comment::tests::flac_file,
         test_db::{empty_database, execute, insert_track},
+        test_dir::TestDir,
+        tests::library_path,
         track_matching::{MatchOutcome, MatchScore},
     };
 
@@ -700,7 +702,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn relocate_file_with_different_letter_case() {
-        let dir = std::env::temp_dir().join(format!("endjine-test-case-{}", std::process::id()));
+        let dir = TestDir::new("case");
         let artist_dir = dir.join("Music").join("Artist");
         fs::create_dir_all(&artist_dir).unwrap();
         let is_case_sensitive = !dir.join("Music").join("artist").exists();
@@ -719,12 +721,10 @@ mod tests {
             r#"UPDATE "Track" SET "title"='a',"artist"='Artist' WHERE "id"=1"#,
         )
         .await;
-        let db_file_path = dir.join("Engine Library").join("Database2").join("m.db");
-        let library_path = LibraryPath::new(&FilePath::import_path(&db_file_path)).unwrap();
 
         let summary = relocate_missing_tracks(
             &pool,
-            &TrackFileResolver::new(library_path),
+            &TrackFileResolver::new(library_path(&dir)),
             &dir,
             &RELOCATION_MATCH_THRESHOLDS,
             None,
@@ -732,7 +732,6 @@ mod tests {
         )
         .await
         .unwrap();
-        fs::remove_dir_all(&dir).unwrap();
 
         // The file is not missing if the file system ignores the letter case.
         if is_case_sensitive {
@@ -748,7 +747,7 @@ mod tests {
 
     #[test]
     fn collect_audio_files_with_leading_ellipsis() {
-        let dir = std::env::temp_dir().join(format!("endjine-test-dots-{}", std::process::id()));
+        let dir = TestDir::new("dots");
         let mut expected = Vec::new();
         for (sub_dir, file_name, is_collected) in [
             ("...And Justice for All", "One.mp3", true),
@@ -770,7 +769,6 @@ mod tests {
         let mut file_paths = Vec::new();
         let mut unreadable_count = 0;
         collect_audio_files(&dir, &mut file_paths, &mut unreadable_count).unwrap();
-        fs::remove_dir_all(&dir).unwrap();
         file_paths.sort();
         expected.sort();
         assert_eq!(file_paths, expected);

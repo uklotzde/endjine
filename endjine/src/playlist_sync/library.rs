@@ -107,7 +107,10 @@ impl LocalLibrary {
 mod tests {
     use futures_util::FutureExt as _;
 
-    use crate::{DbUuid, FilePath, LibraryPath, TrackFileResolver, TrackId, tests::root_path};
+    use crate::{
+        DbUuid, TrackFileResolver, TrackId,
+        tests::{library_path, root_path},
+    };
 
     use super::*;
 
@@ -128,12 +131,7 @@ mod tests {
             remixer: None,
             length: Some(200),
         }]);
-        let db_file_path = root_path()
-            .join("Engine Library")
-            .join("Database2")
-            .join("m.db");
-        let library_path = LibraryPath::new(&FilePath::import_path(&db_file_path)).unwrap();
-        let resolver = TrackFileResolver::new(library_path);
+        let resolver = TrackFileResolver::new(library_path(root_path()));
         let isrcs = LocalIsrcs::new(&resolver);
         let find = |wanted: &TrackMetadata, thresholds: &MatchThresholds| {
             library
@@ -142,7 +140,7 @@ mod tests {
                 .expect("no pending file access")
         };
         // Same title by a different artist.
-        let wanted = TrackMetadata::new("Song", ["Unknown"], None, Some(200.0), None);
+        let wanted = TrackMetadata::new("Song", ["Unknown"], Some(200.0), None);
 
         let defaults = MatchThresholds::default();
         assert_eq!(find(&wanted, &defaults), MatchOutcome::Unmatched);

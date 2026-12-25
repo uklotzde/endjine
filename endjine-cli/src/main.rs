@@ -12,7 +12,10 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{
+    Parser, Subcommand, ValueEnum,
+    builder::{PathBufValueParser, TypedValueParser},
+};
 use futures_util::{StreamExt as _, stream::BoxStream};
 use log::LevelFilter;
 use sqlx::{Sqlite, SqlitePool, Transaction};
@@ -127,7 +130,7 @@ struct RelocateMissingTracksArgs {
     /// Required. Missing tracks are only relocated to audio files in this
     /// directory and its subdirectories. Must be inside the music directory
     /// if --music-dir is given.
-    #[arg(long)]
+    #[arg(long, value_parser = absolute_path_parser())]
     base_dir: PathBuf,
 
     /// Minimum score in the range [0, 1] for accepting a match automatically.
@@ -167,7 +170,7 @@ struct MusicDirArgs {
     /// directory, e.g. the track path "../Music/a/b.mp3" in the database
     /// becomes the file "a/b.mp3" in this directory. Tracks outside of
     /// "../Music" fail. See also --music-dir-prefix.
-    #[arg(long)]
+    #[arg(long, value_parser = absolute_path_parser())]
     music_dir: Option<PathBuf>,
 
     /// Prefix of track paths that is replaced by the music directory.
@@ -193,7 +196,6 @@ impl MusicDirArgs {
         } else {
             resolver
         };
-        let music_dir = path::absolute(music_dir).context("music directory")?;
         if !music_dir.is_dir() {
             bail!(
                 "music directory \"{music_dir}\" not found",
@@ -205,7 +207,7 @@ impl MusicDirArgs {
             music_dir = music_dir.display(),
             music_dir_prefix = resolver.music_dir_prefix()
         );
-        Ok(resolver.with_music_dir(music_dir))
+        Ok(resolver.with_music_dir(music_dir.clone()))
     }
 }
 
@@ -234,14 +236,14 @@ struct ImportPlaylistArgs {
     /// M3U file path.
     ///
     /// Optional. Defaults to reading from stdin instead of a file.
-    #[arg(long)]
+    #[arg(long, value_parser = absolute_path_parser())]
     m3u_file: Option<PathBuf>,
 
     /// Base path for resolving relative M3U file paths.
     ///
     /// Optional. Defaults to the parent directory of the M3U file. A relative
     /// base path refers to the current directory.
-    #[arg(long)]
+    #[arg(long, value_parser = absolute_path_parser())]
     m3u_base_path: Option<PathBuf>,
 
     /// Path in the playlist hierarchy.
@@ -263,10 +265,18 @@ struct ImportPlaylistArgs {
     mode: Option<ImportPlaylistMode>,
 }
 
+/// Parses paths that are relative to the current directory.
+///
+/// The library considers relative paths as relative to the library directory.
+fn absolute_path_parser() -> impl TypedValueParser<Value = PathBuf> {
+    PathBufValueParser::new().try_map(path::absolute::<PathBuf>)
+}
+
 #[derive(Debug, Parser)]
 struct Args {
-    #[arg(long)]
-    db_file: Option<PathBuf>,
+    /// Database file path.
+    #[arg(long, default_value = DEFAULT_DB_FILE, value_parser = absolute_path_parser())]
+    db_file: PathBuf,
 
     #[clap(subcommand)]
     command: Command,
@@ -280,7 +290,10 @@ async fn main() -> anyhow::Result<()> {
         .parse_default_env()
         .init();
 
-    let Args { db_file, command } = Args::parse();
+    let Args {
+        db_file: db_file_path,
+        command,
+    } = Args::parse();
 
     #[cfg(feature = "spotify")]
     if let Command::Spotify(args) = &command
@@ -288,8 +301,6 @@ async fn main() -> anyhow::Result<()> {
     {
         return spotify::login(args, login_args).await;
     }
-
-    let db_file_path = path::absolute(db_file.as_deref().unwrap_or(Path::new(DEFAULT_DB_FILE)))?;
 
     let (pool, info) = match open_database(&db_file_path, None).await {
         Ok(pool) => {
@@ -308,10 +319,13 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let db_file_path = FilePath::import_path(&db_file_path);
-    let library_path = LibraryPath::new(&db_file_path).with_context(|| {
-        format!("determine library directory from database file path \"{db_file_path}\"")
-    })?;
+    let library_path =
+        LibraryPath::new(&FilePath::import_path(&db_file_path)).with_context(|| {
+            format!(
+                "determine library directory from database file path \"{db_file_path}\"",
+                db_file_path = db_file_path.display()
+            )
+        })?;
     log::info!("Library directory: {library_path}");
 
     log::info!("Database UUID: {uuid}", uuid = info.uuid());
@@ -323,7 +337,7 @@ async fn main() -> anyhow::Result<()> {
             find_track_file_issues(&pool, &resolver).await;
         }
         Command::RelocateMissingTracks(args) => {
-            relocate_missing_tracks(&pool, &db_file_path.to_path(), library_path, args).await?;
+            relocate_missing_tracks(&pool, &db_file_path, library_path, args).await?;
         }
         Command::DeleteMissingTracks(DeleteMissingTracksArgs {
             dry_run,
@@ -331,7 +345,7 @@ async fn main() -> anyhow::Result<()> {
             music_dir,
         }) => {
             let resolver = music_dir.track_file_resolver(library_path)?;
-            let backup_file_path = backup_file_path(&db_file_path.to_path(), dry_run, no_backup)?;
+            let backup_file_path = backup_file_path(&db_file_path, dry_run, no_backup)?;
             delete_missing_tracks(&pool, &resolver, backup_file_path.as_deref(), dry_run).await?;
         }
         Command::DeleteEmptyPlaylists(DryRunArgs { dry_run }) => {
@@ -354,7 +368,7 @@ async fn main() -> anyhow::Result<()> {
         }
         #[cfg(feature = "spotify")]
         Command::Spotify(args) => {
-            spotify::run(&pool, &db_file_path.to_path(), library_path, &args).await?;
+            spotify::run(&pool, &db_file_path, library_path, &args).await?;
         }
         Command::RestoreCuesAndLoops(args) => {
             restore_cues_and_loops(&pool, library_path, &args).await?;
@@ -489,7 +503,6 @@ async fn relocate_missing_tracks(
         music_dir,
     } = args;
     let resolver = music_dir.track_file_resolver(library_path)?;
-    let base_dir = path::absolute(&base_dir).context("base directory")?;
     let thresholds = batch::RELOCATION_MATCH_THRESHOLDS.with_accept(min_score);
     let backup_file_path = backup_file_path(db_file_path, dry_run, no_backup)?;
     log::info!("Track: Relocating missing files with minimum score {min_score:.2}...");
@@ -659,9 +672,7 @@ async fn delete_missing_tracks(
         .map(|track| track.playlist_entry_count)
         .sum::<u64>();
     log::info!("Track: {verb} {count} track(s) and {playlist_entry_count} playlist entr(y/ies)");
-    if dry_run {
-        log::info!("Dry run: nothing has been modified");
-    }
+    log_dry_run(dry_run);
     Ok(())
 }
 
@@ -685,52 +696,40 @@ fn artist_title(track: &batch::MissingTrack) -> String {
 ///
 /// Nothing is modified if any step fails.
 async fn housekeeping(pool: &SqlitePool, dry_run: bool) -> anyhow::Result<()> {
-    let mut tx = pool.begin().await.context("begin transaction")?;
-    let deleted = modified_label(dry_run, "Deleted", "Would delete");
-    log::info!("PerformanceData: Deleting orphaned...");
-    log_rows_affected(
-        PerformanceData::delete_orphaned(&mut *tx).await,
-        |count| format!("PerformanceData: {deleted} {count} orphaned row(s)"),
-        "PerformanceData: No orphaned rows found",
-    )
-    .context("delete orphaned performance data")?;
-    log::info!("Track: Resetting unused default album art...");
-    log_rows_affected(
-        Track::reset_unused_default_album_art(&mut *tx).await,
-        |count| {
-            let reset = modified_label(dry_run, "Reset", "Would reset");
-            format!(
-                "Track: {reset} {count} row(s) with unused default album art \"{}\"",
-                Track::DEFAULT_ALBUM_ART
-            )
-        },
-        "Track: No unused default album art found",
-    )
-    .context("reset unused default album art")?;
-    log::info!("AlbumArt: Deleting unused...");
-    log_rows_affected(
-        AlbumArt::delete_unused(&mut *tx).await,
-        |count| format!("AlbumArt: {deleted} {count} unused row(s)"),
-        "AlbumArt: No unused found",
-    )
-    .context("delete unused album art")?;
-    finish_transaction(tx, dry_run)
-        .await
-        .context("finish transaction")?;
+    in_transaction(pool, dry_run, async |tx| {
+        let deleted = modified_label(dry_run, "Deleted", "Would delete");
+        log::info!("PerformanceData: Deleting orphaned...");
+        log_rows_affected(
+            PerformanceData::delete_orphaned(&mut **tx).await,
+            |count| format!("PerformanceData: {deleted} {count} orphaned row(s)"),
+            "PerformanceData: No orphaned rows found",
+        )
+        .context("delete orphaned performance data")?;
+        log::info!("Track: Resetting unused default album art...");
+        log_rows_affected(
+            Track::reset_unused_default_album_art(&mut **tx).await,
+            |count| {
+                let reset = modified_label(dry_run, "Reset", "Would reset");
+                format!(
+                    "Track: {reset} {count} row(s) with unused default album art \"{}\"",
+                    Track::DEFAULT_ALBUM_ART
+                )
+            },
+            "Track: No unused default album art found",
+        )
+        .context("reset unused default album art")?;
+        log::info!("AlbumArt: Deleting unused...");
+        log_rows_affected(
+            AlbumArt::delete_unused(&mut **tx).await,
+            |count| format!("AlbumArt: {deleted} {count} unused row(s)"),
+            "AlbumArt: No unused found",
+        )
+        .context("delete unused album art")?;
+        anyhow::Ok(())
+    })
+    .await?;
     log_dry_run(dry_run);
     Ok(())
-}
-
-/// Commits the transaction, or rolls it back in a dry run.
-async fn finish_transaction(
-    tx: sqlx::Transaction<'_, sqlx::Sqlite>,
-    dry_run: bool,
-) -> sqlx::Result<()> {
-    if dry_run {
-        tx.rollback().await
-    } else {
-        tx.commit().await
-    }
 }
 
 fn log_dry_run(dry_run: bool) {
@@ -762,15 +761,25 @@ fn log_rows_affected(
 }
 
 /// Runs an operation within a single transaction.
-async fn in_transaction(
+///
+/// The transaction is rolled back if the operation fails and in a dry run.
+async fn in_transaction<T, E>(
     pool: &SqlitePool,
     dry_run: bool,
-    run: impl AsyncFnOnce(&mut Transaction<'static, Sqlite>) -> sqlx::Result<u64>,
-) -> sqlx::Result<u64> {
-    let mut tx = pool.begin().await?;
-    let count = run(&mut tx).await?;
-    finish_transaction(tx, dry_run).await?;
-    Ok(count)
+    run: impl AsyncFnOnce(&mut Transaction<'static, Sqlite>) -> Result<T, E>,
+) -> anyhow::Result<T>
+where
+    E: Into<anyhow::Error>,
+{
+    let mut tx = pool.begin().await.context("begin transaction")?;
+    let result = run(&mut tx).await.map_err(Into::into)?;
+    if dry_run {
+        tx.rollback().await
+    } else {
+        tx.commit().await
+    }
+    .context("finish transaction")?;
+    Ok(result)
 }
 
 async fn album_art_purge_images(pool: &SqlitePool, dry_run: bool) -> anyhow::Result<()> {
@@ -867,43 +876,22 @@ fn file_url_to_path(url: &m3u::Url) -> anyhow::Result<PathBuf> {
     Ok(file_path)
 }
 
-/// The absolute base path for resolving relative M3U file paths.
-///
-/// Defaults to the directory that contains the M3U file. Relative track file
-/// paths would refer to the library directory instead of the current directory.
-fn absolute_m3u_base_path(
-    m3u_file_path: Option<&Path>,
-    m3u_base_path: Option<&Path>,
-) -> anyhow::Result<Option<PathBuf>> {
-    if let Some(m3u_base_path) = m3u_base_path {
-        return path::absolute(m3u_base_path)
-            .context("M3U base path")
-            .map(Some);
-    }
-    let Some(m3u_file_path) = m3u_file_path else {
-        return Ok(None);
-    };
-    let mut path = path::absolute(m3u_file_path).context("M3U file path")?;
-    path.pop();
-    Ok(Some(path))
-}
-
 /// Reads the track file paths from an M3U file or stdin.
 fn read_track_file_paths_from_m3u_file(
     m3u_file_path: Option<&Path>,
     m3u_base_path: Option<&Path>,
 ) -> anyhow::Result<Vec<FilePath<'static>>> {
-    let m3u_base_path = absolute_m3u_base_path(m3u_file_path, m3u_base_path)?;
-    if let Some(m3u_base_path) = &m3u_base_path {
+    // Defaults to the directory that contains the M3U file.
+    let m3u_base_path = m3u_base_path.or_else(|| m3u_file_path?.parent());
+    if let Some(m3u_base_path) = m3u_base_path {
         log::info!(
             "M3U base path: {m3u_base_path}",
             m3u_base_path = m3u_base_path.display()
         );
     }
 
-    let track_file_paths =
-        import_track_file_paths_from_m3u_file(m3u_file_path, m3u_base_path.as_deref())
-            .context("import track file paths")?;
+    let track_file_paths = import_track_file_paths_from_m3u_file(m3u_file_path, m3u_base_path)
+        .context("import track file paths")?;
     log::info!(
         "Imported {count} track file path(s) from M3U playlist",
         count = track_file_paths.len()
@@ -989,34 +977,35 @@ async fn import_playlist_from_track_file_paths(
     let playlist_id = Playlist::load_id_by_path(pool, playlist_path).await?;
 
     // Modify playlist within a transaction.
-    let mut tx = pool.begin().await?;
-    let ignored_track_refs = match mode {
-        ImportPlaylistMode::Append => {
-            log::info!(
-                "Appending {track_count} track(s) to playlist \"{playlist_path}\"",
-                track_count = track_refs.len()
-            );
-            Playlist::append_tracks(&mut tx, playlist_id, track_refs)
-                .await
-                .context("append tracks to playlist")?
-        }
-        ImportPlaylistMode::Replace => {
-            log::info!(
-                "Replacing playlist \"{playlist_path}\" with {track_count} track(s)",
-                track_count = track_refs.len()
-            );
-            Playlist::replace_tracks(&mut tx, playlist_id, track_refs)
-                .await
-                .context("replace tracks of playlist")?
-        }
-    };
+    let ignored_track_refs = in_transaction(pool, dry_run, async |tx| {
+        anyhow::Ok(match mode {
+            ImportPlaylistMode::Append => {
+                log::info!(
+                    "Appending {track_count} track(s) to playlist \"{playlist_path}\"",
+                    track_count = track_refs.len()
+                );
+                Playlist::append_tracks(tx, playlist_id, track_refs)
+                    .await
+                    .context("append tracks to playlist")?
+            }
+            ImportPlaylistMode::Replace => {
+                log::info!(
+                    "Replacing playlist \"{playlist_path}\" with {track_count} track(s)",
+                    track_count = track_refs.len()
+                );
+                Playlist::replace_tracks(tx, playlist_id, track_refs)
+                    .await
+                    .context("replace tracks of playlist")?
+            }
+        })
+    })
+    .await?;
     if !ignored_track_refs.is_empty() {
         log::warn!(
             "Ignored {ignored_count} duplicate track(s) in playlist \"{playlist_path}\"",
             ignored_count = ignored_track_refs.len()
         );
     }
-    finish_transaction(tx, dry_run).await?;
     log_dry_run(dry_run);
     Ok(())
 }
@@ -1161,27 +1150,39 @@ mod tests {
     }
 
     #[test]
-    fn m3u_base_path_is_absolute() {
+    fn path_args_are_absolute() {
         let current_dir = std::env::current_dir().unwrap();
-        for (m3u_file, expected) in [
-            (PathBuf::from("set.m3u"), current_dir.clone()),
-            (Path::new("dir").join("set.m3u"), current_dir.join("dir")),
-            (current_dir.join("set.m3u"), current_dir.clone()),
-        ] {
-            assert_eq!(
-                absolute_m3u_base_path(Some(&m3u_file), None).unwrap(),
-                Some(expected)
-            );
-        }
-        for m3u_file in [None, Some(Path::new("dir/set.m3u"))] {
-            for base_path in [PathBuf::from("base"), current_dir.join("base")] {
-                assert_eq!(
-                    absolute_m3u_base_path(m3u_file, Some(&base_path)).unwrap(),
-                    Some(current_dir.join("base"))
-                );
-            }
-        }
-        assert_eq!(absolute_m3u_base_path(None, None).unwrap(), None);
+        let args = Args::parse_from([
+            "endjine",
+            "import-playlist",
+            "--m3u-file",
+            "dir/set.m3u",
+            "--m3u-base-path",
+            "base",
+        ]);
+        assert_eq!(args.db_file, current_dir.join(DEFAULT_DB_FILE));
+        let Command::ImportPlaylist(args) = args.command else {
+            unreachable!();
+        };
+        assert_eq!(args.m3u_file, Some(current_dir.join("dir").join("set.m3u")));
+        assert_eq!(args.m3u_base_path, Some(current_dir.join("base")));
+
+        let args = Args::parse_from([
+            "endjine",
+            "--db-file",
+            "a/m.db",
+            "relocate-missing-tracks",
+            "--base-dir",
+            "new",
+            "--music-dir",
+            "music",
+        ]);
+        assert_eq!(args.db_file, current_dir.join("a").join("m.db"));
+        let Command::RelocateMissingTracks(args) = args.command else {
+            unreachable!();
+        };
+        assert_eq!(args.base_dir, current_dir.join("new"));
+        assert_eq!(args.music_dir.music_dir, Some(current_dir.join("music")));
     }
 
     #[test]

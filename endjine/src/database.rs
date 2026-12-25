@@ -121,14 +121,14 @@ mod tests {
     use crate::{
         SCHEMA_VERSION_MAJOR, SCHEMA_VERSION_MINOR, SCHEMA_VERSION_PATCH,
         test_db::{create_schema, execute},
+        test_dir::TestDir,
     };
 
     use super::*;
 
     #[tokio::test]
     async fn open_database_with_special_characters_in_path() {
-        let dir = std::env::temp_dir().join(format!("endjine-test-open-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("open");
         let options = SqliteConnectOptions::new()
             .filename(dir.join("source.db"))
             .create_if_missing(true);
@@ -159,6 +159,5 @@ mod tests {
             opened.close().await;
         }
         pool.close().await;
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

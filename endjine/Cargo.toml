@@ -59,6 +59,7 @@ playlist-sync = [
   "dep:tokio",
   "dep:unicode-normalization",
   "tokio/rt",
+  "tokio/sync",
 ]
 # Synchronize playlists with Spotify playlists.
 spotify = [

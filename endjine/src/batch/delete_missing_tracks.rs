@@ -14,7 +14,7 @@ use crate::{
     Track, TrackFileResolver, TrackId,
     batch::{
         MissingTrack, TrackFileIssue, find_track_file_issues,
-        find_track_file_issues::{TrackFileChecker, try_load_missing_track},
+        find_track_file_issues::{TrackFileChecker, is_nearest_dir_empty, try_load_missing_track},
     },
     database::begin_exclusive,
 };
@@ -91,11 +91,11 @@ pub async fn delete_missing_tracks(
         };
         let path = &missing.path;
         // The file might have reappeared in the meantime.
-        if !block_in_place(|| file_checker.is_missing(path)) {
+        let Some(file_path) = block_in_place(|| file_checker.find_missing_file(path)) else {
             log::info!("Keeping track {id}, its file \"{path}\" is no longer missing");
             continue;
-        }
-        if block_in_place(|| file_checker.is_nearest_dir_empty(path)) {
+        };
+        if block_in_place(|| is_nearest_dir_empty(&file_path)) {
             log::warn!(
                 "Keeping track {id}, its file \"{path}\" is missing in an empty directory that might be an unmounted volume"
             );
@@ -129,7 +129,8 @@ pub async fn delete_missing_tracks(
 /// Returns the number of deleted playlist entries.
 async fn delete_track(tx: &mut SqliteConnection, track: &Track, path: &str) -> anyhow::Result<u64> {
     let id = track.id;
-    let playlist_entry_count = sqlx::query(r#"DELETE FROM "PlaylistEntity" WHERE "databaseUuid"=?1 AND "trackId"=?2 AND NOT EXISTS (SELECT 1 FROM "Track" WHERE "originDatabaseUuid"=?1 AND "originTrackId"=?2 AND "id"<>?3)"#)
+    // Restricting the playlist allows to use the index instead of scanning all entries.
+    let playlist_entry_count = sqlx::query(r#"DELETE FROM "PlaylistEntity" WHERE "listId" IN (SELECT "id" FROM "Playlist") AND "databaseUuid"=?1 AND "trackId"=?2 AND NOT EXISTS (SELECT 1 FROM "Track" WHERE "originDatabaseUuid"=?1 AND "originTrackId"=?2 AND "id"<>?3)"#)
         .bind(track.origin_database_uuid)
         .bind(track.origin_track_id)
         .bind(id)
@@ -176,7 +177,7 @@ async fn count_playlist_entries_dry_run(
         return Ok(0);
     }
     sqlx::query_scalar::<_, u64>(
-        r#"SELECT COUNT(*) FROM "PlaylistEntity" WHERE "databaseUuid"=?1 AND "trackId"=?2"#,
+        r#"SELECT COUNT(*) FROM "PlaylistEntity" WHERE "listId" IN (SELECT "id" FROM "Playlist") AND "databaseUuid"=?1 AND "trackId"=?2"#,
     )
     .bind(track.origin_database_uuid)
     .bind(track.origin_track_id)
@@ -187,23 +188,15 @@ async fn count_playlist_entries_dry_run(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::fs;
 
     use crate::{
-        FilePath, LibraryPath,
         test_db::{empty_database, insert_track},
+        test_dir::TestDir,
+        tests::library_path,
     };
 
     use super::*;
-
-    /// Creates a directory with a resolver for its library.
-    fn test_dir(name: &str) -> (PathBuf, TrackFileResolver) {
-        let dir = std::env::temp_dir().join(format!("endjine-test-{name}-{}", std::process::id()));
-        let db_dir = dir.join("Engine Library").join("Database2");
-        fs::create_dir_all(&db_dir).unwrap();
-        let library_path = LibraryPath::new(&FilePath::import_path(&db_dir.join("m.db"))).unwrap();
-        (dir, TrackFileResolver::new(library_path))
-    }
 
     async fn delete(
         pool: &SqlitePool,
@@ -227,7 +220,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn keep_tracks_of_unmounted_volumes() {
-        let (dir, resolver) = test_dir("delete-missing");
+        let dir = TestDir::new("delete-missing");
+        fs::create_dir_all(dir.join("Engine Library").join("Database2")).unwrap();
+        let resolver = TrackFileResolver::new(library_path(&dir));
         let pool = empty_database().await;
         for (id, path) in [
             (1, "../Music/Album/a.mp3"),
@@ -259,7 +254,5 @@ mod tests {
             delete(&pool, &resolver).await.unwrap(),
             [3, 4].map(TrackId::new)
         );
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

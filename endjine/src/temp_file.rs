@@ -76,9 +76,8 @@ impl TempFile {
 
     /// Creates a file with the given contents next to the given file.
     ///
-    /// The contents are flushed to the storage device. A `private` file is
-    /// only accessible by the owner from the start, i.e. before any contents
-    /// have been written.
+    /// A `private` file is only accessible by the owner from the start,
+    /// i.e. before any contents have been written.
     #[cfg(feature = "playlist-sync")]
     pub(crate) fn write_beside(
         path: &Path,
@@ -99,7 +98,6 @@ impl TempFile {
         let _ = private;
         let mut file = options.open(temp_file.path()).context("create file")?;
         file.write_all(contents).context("write file")?;
-        file.sync_all().context("sync file")?;
         Ok(temp_file)
     }
 
@@ -108,7 +106,10 @@ impl TempFile {
     }
 
     /// Atomically replaces the given file with this file.
+    ///
+    /// The contents are flushed to the storage device before.
     pub(crate) fn replace(mut self, path: &Path) -> anyhow::Result<()> {
+        sync_file(self.path())?;
         fs::rename(self.path(), path).context("replace file")?;
         // Nothing left to delete when dropped.
         self.path = None;
@@ -148,7 +149,8 @@ mod tests {
 
     #[test]
     fn sync_file_preserves_contents() {
-        let path = std::env::temp_dir().join(format!("endjine-test-sync-{}", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("sync");
+        let path = dir.join("file");
         fs::write(&path, b"contents").unwrap();
         sync_file(&path).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"contents");

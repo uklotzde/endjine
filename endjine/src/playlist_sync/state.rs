@@ -374,8 +374,6 @@ impl SyncState {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::*;
 
     #[test]
@@ -420,7 +418,7 @@ mod tests {
 
     #[test]
     fn save_and_load() {
-        let dir = std::env::temp_dir().join(format!("endjine-test-{}", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("state");
         let path = dir.join("nested").join("mappings.json");
         let mut store = MappingStore::default();
         store.insert_auto("l1", "r1", 0.9);
@@ -434,6 +432,5 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 }

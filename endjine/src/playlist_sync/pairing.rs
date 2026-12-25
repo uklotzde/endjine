@@ -16,9 +16,9 @@ use crate::{OriginTrackRef, TrackFileResolver};
 
 use super::{
     LocalLibrary, LocalPlaylistItem, LocalTrack, Mapping, MappingStatus, MappingStore,
-    MatchOutcome, MatchThresholds, MergeConflict, PairKey, ReportCandidate, ReportTrack, SideItem,
-    SideKey, SyncReport, TrackMetadata, UnpairedReason, UnpairedTrack, isrc::LocalIsrcs,
-    load_local_tracks, select_best_match,
+    MatchOutcome, MatchThresholds, PairKey, ReportCandidate, ReportTrack, SideItem, SideKey,
+    SyncReport, TrackMetadata, UnpairedReason, UnpairedTrack, isrc::LocalIsrcs, load_local_tracks,
+    select_best_match,
 };
 
 /// Maximum number of concurrent searches of the remote service.
@@ -181,13 +181,8 @@ impl<K> Entries<K> {
             .collect()
     }
 
-    /// Adds the unpaired and ignored entries and the conflicts to the report.
-    pub(crate) fn fill_report(
-        self,
-        report: &mut SyncReport,
-        conflicts: Vec<MergeConflict<PairKey>>,
-    ) {
-        report.conflicts = conflicts;
+    /// Adds the unpaired and ignored entries to the report.
+    pub(crate) fn fill_report(self, report: &mut SyncReport) {
         for entry in self.local {
             match entry.status {
                 Status::Ignored => report.local_ignored += 1,
@@ -354,18 +349,13 @@ where
     }
     entries.apply_mappings(mappings);
     // Read all ISRCs concurrently in advance. Almost all of them are needed
-    // eventually, either for matching or for searching.
+    // eventually. Both matching within the playlists and searching rely on
+    // the cached ISRCs of open local tracks.
     read_open_isrcs(&entries.local, isrcs).await;
-    match_within_playlists(mappings, entries, isrcs, &params.thresholds).await;
+    match_within_playlists(mappings, entries, isrcs, &params.thresholds);
     entries.apply_mappings(mappings);
-    if entries
-        .remote
-        .iter()
-        .any(|entry| entry.status.is_open() && entry.track.is_some())
-    {
-        match_with_library(mappings, entries, &library, isrcs, &params.thresholds).await;
-        entries.apply_mappings(mappings);
-    }
+    match_with_library(mappings, entries, &library, isrcs, &params.thresholds).await;
+    entries.apply_mappings(mappings);
     search_local_tracks(params, mappings, entries, &library, isrcs).await;
     entries.apply_mappings(mappings);
     ensure_local_availability(entries, &library);
@@ -427,7 +417,9 @@ pub(crate) fn rekey_base(
 /// The best matches are paired first, regardless of the order of the tracks.
 /// Otherwise a track could be paired with a similar track although another
 /// track matches exactly. The remaining tracks are then matched again.
-async fn match_within_playlists<K>(
+///
+/// The ISRCs of all open local tracks must have been read before.
+fn match_within_playlists<K>(
     mappings: &mut MappingStore,
     entries: &Entries<K>,
     isrcs: &LocalIsrcs<'_>,
@@ -460,7 +452,7 @@ async fn match_within_playlists<K>(
         {
             continue;
         }
-        let isrc = isrcs.get(track).await;
+        let isrc = isrcs.cached(track);
         let metadata = metadata.clone().with_isrc(isrc.as_deref());
         unpaired.push((entry.key.as_str(), metadata));
     }
@@ -554,18 +546,17 @@ async fn match_with_library<K>(
     }
 }
 
-/// Reads the ISRCs of all open local tracks concurrently, in order.
-async fn read_open_isrcs(entries: &[LocalEntry], isrcs: &LocalIsrcs<'_>) -> Vec<Option<String>> {
-    stream::iter(entries)
-        .map(|entry| async move {
-            match entry.track() {
-                Some(track) if entry.status.is_open() => isrcs.get(track).await,
-                _ => None,
-            }
+/// Reads and caches the ISRCs of all open local tracks concurrently.
+async fn read_open_isrcs(entries: &[LocalEntry], isrcs: &LocalIsrcs<'_>) {
+    let open_tracks = entries
+        .iter()
+        .filter(|entry| entry.status.is_open())
+        .filter_map(LocalEntry::track);
+    stream::iter(open_tracks)
+        .for_each_concurrent(MAX_CONCURRENT_ISRC_READS, |track| async move {
+            isrcs.get(track).await;
         })
-        .buffered(MAX_CONCURRENT_ISRC_READS)
-        .collect()
-        .await
+        .await;
 }
 
 /// An unpaired local track that is searched for.
@@ -608,6 +599,8 @@ fn match_search_results(
 /// Searches the remote service for unpaired local tracks.
 ///
 /// The searches run concurrently. The best matches are paired first.
+///
+/// The ISRCs of all open local tracks must have been read before.
 async fn search_local_tracks<K, S>(
     params: &PairingParams<'_, S>,
     mappings: &mut MappingStore,
@@ -621,9 +614,8 @@ async fn search_local_tracks<K, S>(
         thresholds, search, ..
     } = *params;
     let remote_name = S::SERVICE;
-    let open_isrcs = read_open_isrcs(&entries.local, isrcs).await;
     let mut searched = Vec::new();
-    for ((position, entry), isrc) in entries.local.iter_mut().enumerate().zip(open_isrcs) {
+    for (position, entry) in entries.local.iter_mut().enumerate() {
         if !entry.status.is_open() {
             continue;
         }
@@ -636,6 +628,7 @@ async fn search_local_tracks<K, S>(
             entry.status = Status::Unpaired(UnpairedTrack::new(report, UnpairedReason::Missing));
             continue;
         };
+        let isrc = isrcs.cached(track);
         let report = track.report_track(Some(position), isrc.as_deref());
         let metadata = metadata.clone().with_isrc(isrc.as_deref());
         let unpaired = if !metadata.is_matchable() {
@@ -778,10 +771,10 @@ mod tests {
     use std::future;
 
     use crate::{
-        DbUuid, FilePath, LibraryPath, TrackId,
+        DbUuid, TrackId,
         playlist_sync::{InitialSync, Side, plan_sync, target_keys},
         test_db::empty_database,
-        tests::root_path,
+        tests::{library_path, root_path},
     };
 
     use super::*;
@@ -815,7 +808,7 @@ mod tests {
     }
 
     fn metadata(title: &str) -> TrackMetadata {
-        TrackMetadata::new(title, ["Artist"], None, Some(200.0), None)
+        TrackMetadata::new(title, ["Artist"], Some(200.0), None)
     }
 
     fn local_track(id: i64, path: &str, title: &str) -> LocalTrack {
@@ -877,14 +870,9 @@ mod tests {
             .await
             .unwrap();
         }
-        let db_file_path = root_path()
-            .join("Engine Library")
-            .join("Database2")
-            .join("m.db");
-        let library_path = LibraryPath::new(&FilePath::import_path(&db_file_path)).unwrap();
         let params = PairingParams {
             pool: &pool,
-            resolver: &TrackFileResolver::new(library_path),
+            resolver: &TrackFileResolver::new(library_path(root_path())),
             thresholds: MatchThresholds::default(),
             search,
         };

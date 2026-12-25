@@ -49,7 +49,7 @@ pub(crate) use self::pairing::{
 
 mod plan;
 pub use self::plan::InitialSync;
-pub(crate) use self::plan::{SideItem, SideKey, SyncPlan, plan_sync, target_keys};
+pub(crate) use self::plan::{SideItem, SideKey, plan_sync, target_keys};
 
 mod report;
 pub use self::report::{

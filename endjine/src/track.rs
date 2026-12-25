@@ -360,26 +360,18 @@ mod tests {
 
     use relative_path::RelativePath;
 
-    use crate::{FilePath, LIBRARY_DIRECTORY_NAME, LibraryPath, tests::root_path};
+    use crate::{
+        FilePath,
+        tests::{library_path, root_path},
+    };
 
     use super::{RELATIVE_TRACK_PATH_PREFIX, TrackFileResolver};
-
-    fn library_path(root_path: &Path) -> LibraryPath {
-        let db_file_path = FilePath::import_path(
-            &root_path
-                .join("DJ")
-                .join(LIBRARY_DIRECTORY_NAME)
-                .join("Database2")
-                .join("m.db"),
-        );
-        LibraryPath::new(&db_file_path).unwrap()
-    }
 
     #[test]
     fn resolve_track_file_path() {
         let root_path = root_path();
 
-        let resolver = TrackFileResolver::new(library_path(root_path));
+        let resolver = TrackFileResolver::new(library_path(&root_path.join("DJ")));
         assert_eq!(
             resolver.resolve("../Music/a/b.mp3").unwrap(),
             root_path.join("DJ").join("Music").join("a").join("b.mp3")
@@ -429,7 +421,7 @@ mod tests {
 
         for invalid in ["", ".", "a/.."] {
             assert!(
-                TrackFileResolver::new(library_path(root_path))
+                TrackFileResolver::new(library_path(&root_path.join("DJ")))
                     .with_music_dir_prefix(invalid)
                     .is_err(),
                 "{invalid}"
@@ -441,7 +433,7 @@ mod tests {
     fn track_path_of_file_path() {
         let root_path = root_path();
 
-        let resolver = TrackFileResolver::new(library_path(root_path));
+        let resolver = TrackFileResolver::new(library_path(&root_path.join("DJ")));
         let file_path = root_path.join("DJ").join("Music").join("a").join("b.mp3");
         assert_eq!(resolver.track_path(&file_path).unwrap(), "../Music/a/b.mp3");
         assert_eq!(
@@ -454,7 +446,7 @@ mod tests {
         assert!(resolver.track_path(Path::new("b.mp3")).is_err());
 
         let music_dir = root_path.join("Other");
-        let resolver = TrackFileResolver::new(library_path(root_path))
+        let resolver = TrackFileResolver::new(library_path(&root_path.join("DJ")))
             .with_music_dir(music_dir.clone())
             .with_music_dir_prefix("../Music/Tracks")
             .unwrap();
@@ -485,13 +477,7 @@ mod tests {
         let base_path = RelativePath::new("foo/bar").to_relative_path_buf();
         let abs_base_path = base_path.to_path(root_path);
 
-        let db_file_path = FilePath::import_path(
-            &abs_base_path
-                .join(LIBRARY_DIRECTORY_NAME)
-                .join("Database2")
-                .join("m.db"),
-        );
-        let library_path = LibraryPath::new(&db_file_path).unwrap();
+        let library_path = library_path(&abs_base_path);
 
         // Valid paths.
         assert_eq!(

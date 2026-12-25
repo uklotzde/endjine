@@ -141,33 +141,17 @@ impl<'a> TrackFileChecker<'a> {
         }
     }
 
-    /// Checks if the file of a track is missing.
+    /// Returns the file path of a track if the file is missing.
     ///
     /// Same semantics as [`find_missing_track_ids()`]. Blocking file I/O.
     ///
     /// Parent directories are always checked again, because their volume
     /// might have been unmounted in the meantime.
-    pub(crate) fn is_missing(&self, db_path: &str) -> bool {
-        matches!(
-            self.find_issue(&mut HashMap::new(), db_path),
-            Some(TrackFileIssue::FileMissing { .. })
-        )
-    }
-
-    /// Checks if the nearest existing directory of a missing file is empty.
-    ///
-    /// The directory might be the mount point of an unmounted volume. Also
-    /// returns `true` if the directory cannot be read. Blocking file I/O.
-    pub(crate) fn is_nearest_dir_empty(&self, db_path: &str) -> bool {
-        let Ok(file_path) = self.resolver.resolve(db_path) else {
-            return true;
-        };
-        file_path
-            .ancestors()
-            .skip(1)
-            .find(|ancestor| ancestor.is_dir())
-            .and_then(|dir| fs::read_dir(dir).ok())
-            .is_none_or(|mut entries| entries.next().is_none())
+    pub(crate) fn find_missing_file(&self, db_path: &str) -> Option<PathBuf> {
+        match self.find_issue(&mut HashMap::new(), db_path) {
+            Some(TrackFileIssue::FileMissing { file_path }) => Some(file_path),
+            _ => None,
+        }
     }
 
     /// Blocking file I/O.
@@ -193,6 +177,19 @@ impl<'a> TrackFileChecker<'a> {
             Err(err) => Some(TrackFileIssue::FileError { file_path, err }),
         }
     }
+}
+
+/// Checks if the nearest existing directory of a missing file is empty.
+///
+/// The directory might be the mount point of an unmounted volume. Also
+/// returns `true` if the directory cannot be read. Blocking file I/O.
+pub(crate) fn is_nearest_dir_empty(file_path: &Path) -> bool {
+    file_path
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| ancestor.is_dir())
+        .and_then(|dir| fs::read_dir(dir).ok())
+        .is_none_or(|mut entries| entries.next().is_none())
 }
 
 fn check_file_exists(
@@ -263,12 +260,13 @@ fn canonicalize_cached<'a>(
 mod tests {
     use std::{collections::HashMap, fs, path::PathBuf};
 
+    use crate::test_dir::TestDir;
+
     use super::check_file_exists;
 
     #[test]
     fn file_in_missing_directory() {
-        let root_dir =
-            std::env::temp_dir().join(format!("endjine-test-missing-dir-{}", std::process::id()));
+        let root_dir = TestDir::new("missing-dir");
         fs::create_dir_all(root_dir.join("Album")).unwrap();
         fs::write(root_dir.join("Album/track.mp3"), b"").unwrap();
         let canonical_root_dir = root_dir.canonicalize().unwrap();
@@ -300,7 +298,5 @@ mod tests {
         assert!(check(root_dir.join("Renamed/track.mp3"), None).is_err());
         let other_root_dir = canonical_root_dir.join("Album");
         assert!(check(root_dir.join("Renamed/track.mp3"), Some(&other_root_dir)).is_err());
-
-        fs::remove_dir_all(&root_dir).unwrap();
     }
 }

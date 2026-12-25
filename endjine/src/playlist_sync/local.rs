@@ -87,7 +87,6 @@ impl LocalTrack {
         track_metadata(
             self.title.as_deref(),
             self.artist.as_deref(),
-            self.album.as_deref(),
             self.remixer.as_deref(),
             self.duration_secs(),
         )
@@ -286,7 +285,10 @@ pub(crate) async fn load_local_playlist_keys(
 
 #[cfg(test)]
 mod tests {
-    use crate::test_db::{empty_database, insert_track};
+    use crate::{
+        test_db::{empty_database, insert_track},
+        tests::library_path,
+    };
 
     use super::*;
 
@@ -295,11 +297,7 @@ mod tests {
         // The library is located next to the current directory.
         let current_dir = std::env::current_dir().unwrap();
         let dir_name = current_dir.file_name().unwrap().to_str().unwrap();
-        let db_file_path = current_dir
-            .with_file_name("Engine Library")
-            .join("Database2")
-            .join("m.db");
-        let library_path = LibraryPath::new(&FilePath::import_path(&db_file_path)).unwrap();
+        let library_path = library_path(current_dir.parent().unwrap());
         let file_key = format!("../{dir_name}/a.mp3");
         let pool = empty_database().await;
         insert_track(&pool, 1, &file_key).await;

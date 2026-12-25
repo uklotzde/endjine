@@ -25,17 +25,10 @@ use self::normalize::normalize_text;
 pub(crate) fn track_metadata(
     title: Option<&str>,
     artist: Option<&str>,
-    album: Option<&str>,
     remixer: Option<&str>,
     duration_secs: Option<f64>,
 ) -> TrackMetadata {
-    TrackMetadata::new(
-        &full_title(title, remixer),
-        artist,
-        album,
-        duration_secs,
-        None,
-    )
+    TrackMetadata::new(&full_title(title, remixer), artist, duration_secs, None)
 }
 
 /// The title including the remixer, if not already mentioned.

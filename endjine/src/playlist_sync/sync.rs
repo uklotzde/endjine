@@ -13,7 +13,7 @@ use crate::{OriginTrackRef, Playlist, PlaylistId, TrackFileResolver, database::b
 use super::{
     Entries, InitialSync, ListEdit, LocalEntry, MappingStore, MatchThresholds, PairingParams,
     RemoteEntry, RemoteSearch, RemoteTrack, ReportTrack, Side, SideChanges, SideKey, Status,
-    SyncPlan, SyncReport, SyncState, UnpairedReason, UnpairedTrack, load_local_playlist,
+    SyncReport, SyncState, UnpairedReason, UnpairedTrack, load_local_playlist,
     load_local_playlist_keys, pair_entries, plan_list_edits, plan_sync, rekey_base, target_keys,
 };
 
@@ -207,7 +207,8 @@ async fn sync<R: RemotePlaylist>(
 
     report.local_changes = SideChanges::between(&local_current_keys, &local_target_keys);
     report.remote_changes = SideChanges::between(&remote_unique_keys, &remote_target_keys);
-    entries.fill_report(&mut report, plan.conflicts);
+    report.conflicts = plan.conflicts;
+    entries.fill_report(&mut report);
 
     if dry_run {
         return Ok(report);
@@ -224,12 +225,11 @@ async fn sync<R: RemotePlaylist>(
     let version = apply_changes(pool, remote, params, version, changes).await?;
     report.applied = true;
 
-    let SyncPlan { merged, .. } = plan;
     SyncState::new(
         local_playlist_path.to_owned(),
         remote_playlist_id.to_owned(),
         Some(version),
-        merged,
+        plan.merged,
     )
     .save(state_file)
     .context("save sync state")?;

@@ -98,10 +98,9 @@ impl SpotifyClient {
         let mut retries = 0;
         // Only one refresh after a rejected token, a proactive refresh
         // before the expiry must not prevent a refresh after a 401.
-        let mut rejected = None;
-        let mut refreshed_after_unauthorized = false;
+        let mut rejected = None::<String>;
         loop {
-            let access_token = self.access_token(rejected.take().as_deref()).await?;
+            let access_token = self.access_token(rejected.as_deref()).await?;
             let response = build(&self.http).bearer_auth(&access_token).send().await;
             let response = match response {
                 Ok(response) => response,
@@ -121,9 +120,8 @@ impl SpotifyClient {
             if status.is_success() {
                 return Ok(response);
             }
-            if status == StatusCode::UNAUTHORIZED && !refreshed_after_unauthorized {
+            if status == StatusCode::UNAUTHORIZED && rejected.is_none() {
                 rejected = Some(access_token);
-                refreshed_after_unauthorized = true;
                 continue;
             }
             if retries < MAX_RETRIES

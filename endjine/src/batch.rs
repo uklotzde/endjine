@@ -30,31 +30,32 @@ pub use self::relocate_missing_tracks::{
     RelocationOutcome, relocate_missing_tracks,
 };
 
-/// Maximum number of files that are read concurrently.
-const MAX_CONCURRENT_FILE_READS: usize = 8;
+/// Maximum number of threads for blocking operations.
+const MAX_THREADS: usize = 8;
 
-/// Reads multiple files concurrently.
+/// Applies a function to multiple items concurrently.
 ///
-/// Returns the results in the order of the files. Blocking file I/O.
-fn read_files_concurrently<T, R>(files: &[T], read_file: impl Fn(&T) -> R + Sync) -> Vec<R>
+/// For reading files or expensive computations. Returns the results in the
+/// order of the items. Blocks the current thread.
+fn map_concurrently<T, R>(items: &[T], map_item: impl Fn(&T) -> R + Sync) -> Vec<R>
 where
     T: Sync,
     R: Send,
 {
     let next_index = AtomicUsize::new(0);
-    let read_next_files = || {
+    let map_next_items = || {
         let mut results = Vec::new();
         loop {
             let index = next_index.fetch_add(1, Ordering::Relaxed);
-            let Some(file) = files.get(index) else {
+            let Some(item) = items.get(index) else {
                 return results;
             };
-            results.push((index, read_file(file)));
+            results.push((index, map_item(item)));
         }
     };
     let mut results = thread::scope(|scope| {
-        let threads = (0..files.len().min(MAX_CONCURRENT_FILE_READS))
-            .map(|_| scope.spawn(read_next_files))
+        let threads = (0..items.len().min(MAX_THREADS))
+            .map(|_| scope.spawn(map_next_items))
             .collect::<Vec<_>>();
         threads
             .into_iter()
@@ -71,9 +72,9 @@ mod tests {
 
     #[test]
     fn concurrent_results_are_in_order() {
-        for count in [0, 1, MAX_CONCURRENT_FILE_READS, 1000] {
-            let files = (0..count).collect::<Vec<_>>();
-            assert_eq!(files, read_files_concurrently(&files, |file| *file));
+        for count in [0, 1, MAX_THREADS, 1000] {
+            let items = (0..count).collect::<Vec<_>>();
+            assert_eq!(items, map_concurrently(&items, |item| *item));
         }
     }
 }

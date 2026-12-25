@@ -53,6 +53,25 @@ macro_rules! without_smartlists {
     };
 }
 
+/// SQL for all empty playlists without children.
+///
+/// Older databases do not contain smartlists.
+macro_rules! empty_playlists_sql {
+    ($connection:expr, $prefix:literal, $suffix:literal) => {
+        if Smartlist::is_available(&mut *$connection).await? {
+            concat!(
+                $prefix,
+                empty_without_children!(),
+                " AND ",
+                without_smartlists!(),
+                $suffix
+            )
+        } else {
+            concat!($prefix, empty_without_children!(), $suffix)
+        }
+    };
+}
+
 #[derive(Debug, Clone, FromRow)]
 #[sqlx(rename_all = "camelCase")]
 pub struct Playlist {
@@ -84,21 +103,11 @@ impl Playlist {
     pub async fn fetch_all_empty_without_children(
         connection: &mut SqliteConnection,
     ) -> sqlx::Result<BoxStream<'_, sqlx::Result<Self>>> {
-        let query = if Smartlist::is_available(&mut *connection).await? {
-            concat!(
-                r#"SELECT * FROM "Playlist" WHERE "#,
-                empty_without_children!(),
-                " AND ",
-                without_smartlists!(),
-                r#" ORDER BY "id""#
-            )
-        } else {
-            concat!(
-                r#"SELECT * FROM "Playlist" WHERE "#,
-                empty_without_children!(),
-                r#" ORDER BY "id""#
-            )
-        };
+        let query = empty_playlists_sql!(
+            connection,
+            r#"SELECT * FROM "Playlist" WHERE "#,
+            r#" ORDER BY "id""#
+        );
         Ok(sqlx::query_as(query).fetch(connection))
     }
 
@@ -123,19 +132,7 @@ impl Playlist {
     ///
     /// Should run within a transaction.
     pub async fn delete_all_empty(connection: &mut SqliteConnection) -> sqlx::Result<u64> {
-        let query = if Smartlist::is_available(&mut *connection).await? {
-            concat!(
-                r#"DELETE FROM "Playlist" WHERE "#,
-                empty_without_children!(),
-                " AND ",
-                without_smartlists!()
-            )
-        } else {
-            concat!(
-                r#"DELETE FROM "Playlist" WHERE "#,
-                empty_without_children!()
-            )
-        };
+        let query = empty_playlists_sql!(connection, r#"DELETE FROM "Playlist" WHERE "#, "");
         let mut deleted_count = 0;
         loop {
             // Deleting empty leaves might turn their parents into empty leaves.

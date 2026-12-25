@@ -8,7 +8,7 @@ use std::{cmp::Ordering, collections::HashSet};
 use itertools::Itertools as _;
 use strsim::sorensen_dice;
 
-use super::normalize::{normalize_text, normalize_title, parse_isrcs, split_artists};
+use super::normalize::{normalize_title, parse_isrcs, split_artists};
 
 /// Metadata of a track for matching.
 ///
@@ -20,9 +20,6 @@ pub(crate) struct TrackMetadata {
 
     /// Normalized artist names, including featured artists from the title.
     pub artists: Vec<String>,
-
-    /// Normalized album title.
-    pub album: Option<String>,
 
     /// Duration in seconds.
     pub duration_secs: Option<f64>,
@@ -59,7 +56,6 @@ impl TrackMetadata {
     pub(crate) fn new<'a>(
         title: &str,
         artists: impl IntoIterator<Item = &'a str>,
-        album: Option<&str>,
         duration_secs: Option<f64>,
         isrc: Option<&str>,
     ) -> Self {
@@ -73,7 +69,6 @@ impl TrackMetadata {
         Self {
             title: title.title,
             artists,
-            album: album.map(normalize_text).filter(|album| !album.is_empty()),
             duration_secs: duration_secs.filter(|secs| *secs > 0.0),
             isrcs: Vec::new(),
         }
@@ -510,7 +505,7 @@ mod tests {
     use crate::test_rng::TestRng;
 
     fn track(title: &str, artist: &str, duration_secs: Option<f64>) -> TrackMetadata {
-        TrackMetadata::new(title, [artist], None, duration_secs, None)
+        TrackMetadata::new(title, [artist], duration_secs, None)
     }
 
     #[test]
@@ -555,13 +550,7 @@ mod tests {
     #[test]
     fn ignoring_irrelevant_candidates_keeps_the_outcome() {
         let with_isrc = |title: &str, artist: &str, duration_secs: f64| {
-            TrackMetadata::new(
-                title,
-                [artist],
-                None,
-                Some(duration_secs),
-                Some("USRC17607839"),
-            )
+            TrackMetadata::new(title, [artist], Some(duration_secs), Some("USRC17607839"))
         };
         let tracks = [
             track("Song", "Artist", Some(200.0)),
@@ -620,7 +609,7 @@ mod tests {
     #[test]
     fn featured_artists_in_title_are_artists() {
         let lhs = track("Song (feat. B)", "A", Some(200.0));
-        let rhs = TrackMetadata::new("Song", ["A", "B"], None, Some(200.0), None);
+        let rhs = TrackMetadata::new("Song", ["A", "B"], Some(200.0), None);
         assert_eq!(lhs.artists, rhs.artists);
         assert!(match_score(&lhs, &rhs).score > 0.99);
     }
@@ -666,8 +655,8 @@ mod tests {
 
     #[test]
     fn isrc_match_wins() {
-        let lhs = TrackMetadata::new("A", ["B"], None, Some(100.0), Some("USRC17607839"));
-        let rhs = TrackMetadata::new("Other", ["Other"], None, Some(300.0), Some("usrc17607839"));
+        let lhs = TrackMetadata::new("A", ["B"], Some(100.0), Some("USRC17607839"));
+        let rhs = TrackMetadata::new("Other", ["Other"], Some(300.0), Some("usrc17607839"));
         let score = match_score(&lhs, &rhs);
         assert!(score.isrc_match);
         assert!((score.score - 1.0).abs() < 1e-9);
@@ -678,7 +667,6 @@ mod tests {
         let remote = TrackMetadata::new(
             "One Night in Bangkok",
             ["Murray Head"],
-            None,
             Some(236.0),
             Some("SEAYD8403110"),
         );
@@ -767,11 +755,11 @@ mod tests {
 
     #[test]
     fn select_prefers_isrc_with_closest_duration() {
-        let wanted = TrackMetadata::new("A", ["B"], None, Some(100.0), Some("USRC17607839"));
+        let wanted = TrackMetadata::new("A", ["B"], Some(100.0), Some("USRC17607839"));
         let candidates = [
             track("A", "B", Some(100.0)),
-            TrackMetadata::new("A", ["B"], None, Some(110.0), Some("USRC17607839")),
-            TrackMetadata::new("A", ["B"], None, Some(101.0), Some("USRC17607839")),
+            TrackMetadata::new("A", ["B"], Some(110.0), Some("USRC17607839")),
+            TrackMetadata::new("A", ["B"], Some(101.0), Some("USRC17607839")),
         ];
         assert!(matches!(
             select_best_match(&wanted, &candidates, &MatchThresholds::default()),

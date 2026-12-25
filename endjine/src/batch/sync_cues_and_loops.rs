@@ -12,16 +12,16 @@ use anyhow::{Context as _, ensure};
 use sqlx::{FromRow, SqliteConnection, SqliteExecutor, SqlitePool};
 use tokio::task::block_in_place;
 
-use super::read_files_concurrently;
+use super::map_concurrently;
 use crate::{
     CuesAndLoops, FileWriteMode, PerformanceData, TrackFileResolver, TrackId,
     decode_track_data_sample_rate, read_audio_file_comment, update_audio_file_comment,
 };
 
-/// Number of files that are read concurrently in advance when restoring.
+/// Number of files that are read concurrently in advance.
 ///
 /// Limits the delay for aborting the operation.
-const RESTORE_CHUNK_SIZE: usize = 64;
+const CHUNK_SIZE: usize = 64;
 
 /// Summary of a batch operation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -180,8 +180,9 @@ fn verify_columns(cues_and_loops: &CuesAndLoops) -> anyhow::Result<()> {
 /// With `dry_run` no files are modified. Otherwise files are modified
 /// according to `write_mode`.
 ///
-/// Setting `abort` stops the operation before the next track. Files that
-/// have already been modified remain modified.
+/// Setting `abort` stops the operation before the next track, but only after
+/// pending file reads have finished. Files that have already been modified
+/// remain modified.
 pub async fn export_cues_and_loops_to_file_tags(
     executor: impl SqliteExecutor<'_>,
     resolver: &TrackFileResolver,
@@ -191,50 +192,90 @@ pub async fn export_cues_and_loops_to_file_tags(
 ) -> sqlx::Result<SyncCuesAndLoopsSummary> {
     let rows = TrackRow::fetch_all(executor).await?;
     let mut summary = SyncCuesAndLoopsSummary::default();
-    for row in rows {
+    'chunks: for rows in rows.chunks(CHUNK_SIZE) {
         if is_aborted(abort, &mut summary) {
             break;
         }
-        let Some(file_path) = summary.resolve_file_path(resolver, &row) else {
-            continue;
-        };
-        let result = block_in_place(|| export_track(&row, &file_path, dry_run, write_mode));
-        summary.add(row.id, &file_path, result);
+        let files = rows
+            .iter()
+            .filter_map(|row| Some((row, summary.resolve_file_path(resolver, row)?)))
+            .collect::<Vec<_>>();
+        // Most files are usually up to date and only need to be read.
+        let prepared = block_in_place(|| {
+            map_concurrently(&files, |(row, file_path)| prepare_export(row, file_path))
+        });
+        for ((row, file_path), prepared) in files.iter().zip(prepared) {
+            if is_aborted(abort, &mut summary) {
+                break 'chunks;
+            }
+            let result = prepared.and_then(|prepared| match prepared {
+                PreparedExport::Finished(outcome) => Ok(outcome),
+                PreparedExport::Update(_) if dry_run => Ok(Outcome::Updated),
+                PreparedExport::Update(update) => {
+                    block_in_place(|| update.write(file_path, write_mode))
+                }
+            });
+            if matches!(result, Ok(Outcome::Updated)) {
+                log::debug!(
+                    "Exported to file \"{file_path}\" of track {track_id}",
+                    file_path = file_path.display(),
+                    track_id = row.id
+                );
+            }
+            summary.add(row.id, file_path, result);
+        }
     }
     Ok(summary)
 }
 
-fn export_track(
-    row: &TrackRow,
-    file_path: &Path,
-    dry_run: bool,
-    write_mode: FileWriteMode,
-) -> anyhow::Result<Outcome> {
+/// Pending update of the comment of an audio file.
+struct CommentUpdate {
+    cues_and_loops: CuesAndLoops,
+    sample_rate: Option<f64>,
+}
+
+impl CommentUpdate {
+    fn new_comment(&self, old_comment: Option<&str>) -> anyhow::Result<String> {
+        self.cues_and_loops
+            .update_gigtags_in_text(old_comment.unwrap_or_default(), self.sample_rate)
+    }
+
+    fn write(&self, file_path: &Path, write_mode: FileWriteMode) -> anyhow::Result<Outcome> {
+        let updated =
+            update_audio_file_comment(file_path, write_mode, |comment| self.new_comment(comment))?;
+        Ok(if updated {
+            Outcome::Updated
+        } else {
+            Outcome::Unchanged
+        })
+    }
+}
+
+enum PreparedExport {
+    /// The file does not need to be modified.
+    Finished(Outcome),
+    Update(CommentUpdate),
+}
+
+/// Checks if the comment of an audio file needs to be updated.
+///
+/// Only reads the file.
+fn prepare_export(row: &TrackRow, file_path: &Path) -> anyhow::Result<PreparedExport> {
     let Some(cues_and_loops) = row.decode().context("decode database")? else {
         log::debug!("Skipping track {track_id}: Not analyzed", track_id = row.id);
-        return Ok(Outcome::Skipped);
+        return Ok(PreparedExport::Finished(Outcome::Skipped));
     };
-    let sample_rate = row.sample_rate();
     verify_columns(&cues_and_loops)?;
-    let update_comment = |comment: Option<&str>| {
-        cues_and_loops.update_gigtags_in_text(comment.unwrap_or_default(), sample_rate)
+    let update = CommentUpdate {
+        cues_and_loops,
+        sample_rate: row.sample_rate(),
     };
-    let updated = if dry_run {
-        let old_comment = read_audio_file_comment(file_path)?;
-        let new_comment = update_comment(old_comment.as_deref())?;
-        old_comment.as_deref() != Some(new_comment.as_str())
+    let old_comment = read_audio_file_comment(file_path)?;
+    let new_comment = update.new_comment(old_comment.as_deref())?;
+    if old_comment.as_deref() == Some(new_comment.as_str()) {
+        Ok(PreparedExport::Finished(Outcome::Unchanged))
     } else {
-        update_audio_file_comment(file_path, write_mode, update_comment)?
-    };
-    if updated {
-        log::debug!(
-            "Exported to file \"{file_path}\" of track {track_id}",
-            file_path = file_path.display(),
-            track_id = row.id
-        );
-        Ok(Outcome::Updated)
-    } else {
-        Ok(Outcome::Unchanged)
+        Ok(PreparedExport::Update(update))
     }
 }
 
@@ -263,7 +304,7 @@ pub async fn restore_cues_and_loops_from_file_tags(
     // All rows must be fetched in advance before modifying the database.
     let rows = TrackRow::fetch_all(&mut *tx).await?;
     let mut summary = SyncCuesAndLoopsSummary::default();
-    'chunks: for rows in rows.chunks(RESTORE_CHUNK_SIZE) {
+    'chunks: for rows in rows.chunks(CHUNK_SIZE) {
         if is_aborted(abort, &mut summary) {
             break;
         }
@@ -272,7 +313,7 @@ pub async fn restore_cues_and_loops_from_file_tags(
             .filter_map(|row| Some((row, summary.resolve_file_path(resolver, row)?)))
             .collect::<Vec<_>>();
         let prepared = block_in_place(|| {
-            read_files_concurrently(&files, |(row, file_path)| {
+            map_concurrently(&files, |(row, file_path)| {
                 prepare_restore_track(row, file_path)
             })
         });
@@ -343,4 +384,93 @@ async fn restore_track(
     }
     log::debug!("Restored track {track_id}", track_id = row.id);
     Ok(Outcome::Updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use crate::{
+        Loop, MainCue, QuickCue, SLOT_COUNT,
+        audio_file_comment::tests::flac_file,
+        test_db::{empty_database, insert_track},
+        test_dir::TestDir,
+        tests::library_path,
+    };
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn export_only_outdated_files() {
+        let dir = TestDir::new("export");
+        fs::create_dir_all(dir.join("Music")).unwrap();
+        let file_path = dir.join("Music").join("a.flac");
+        fs::write(&file_path, flac_file(&["COMMENT=text"])).unwrap();
+        let resolver = TrackFileResolver::new(library_path(&dir));
+        let pool = empty_database().await;
+        let cues_and_loops = CuesAndLoops {
+            quick_cues: vec![QuickCue::EMPTY; SLOT_COUNT],
+            main_cue: MainCue {
+                adjusted_sample_offset: 1000.0,
+                is_adjusted: true,
+                default_sample_offset: 0.0,
+            },
+            loops: vec![Loop::EMPTY; SLOT_COUNT],
+            active_on_load_loops: 0,
+        };
+        let columns = cues_and_loops.encode().unwrap();
+        // Up to date after the first export, missing file, not analyzed.
+        for (id, path, is_analyzed) in [
+            (1, "../Music/a.flac", true),
+            (2, "../Music/missing.flac", true),
+            (3, "../Music/b.flac", false),
+        ] {
+            insert_track(&pool, id, path).await;
+            sqlx::query(
+                r#"INSERT OR REPLACE INTO "PerformanceData" ("trackId","trackData","quickCues","loops","activeOnLoadLoops") VALUES (?1,?2,?3,?4,?5)"#,
+            )
+            .bind(id)
+            .bind(is_analyzed.then_some([0_u8].as_slice()))
+            .bind(&columns.quick_cues)
+            .bind(&columns.loops)
+            .bind(columns.active_on_load_loops)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let export = async |dry_run, abort| {
+            export_cues_and_loops_to_file_tags(
+                &pool,
+                &resolver,
+                dry_run,
+                FileWriteMode::default(),
+                &AtomicBool::new(abort),
+            )
+            .await
+            .unwrap()
+        };
+        let read_comment = || read_audio_file_comment(&file_path).unwrap().unwrap();
+        let outdated = SyncCuesAndLoopsSummary {
+            updated: 1,
+            skipped: 1,
+            failed: 1,
+            ..Default::default()
+        };
+
+        assert!(export(false, true).await.aborted);
+        assert_eq!(export(true, false).await, outdated);
+        assert_eq!(read_comment(), "text");
+
+        assert_eq!(export(false, false).await, outdated);
+        let comment = read_comment();
+        assert_ne!(comment, "text");
+
+        let up_to_date = SyncCuesAndLoopsSummary {
+            updated: 0,
+            unchanged: 1,
+            ..outdated
+        };
+        assert_eq!(export(false, false).await, up_to_date);
+        assert_eq!(read_comment(), comment);
+    }
 }

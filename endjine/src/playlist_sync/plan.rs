@@ -148,16 +148,9 @@ where
     let (merged, conflicts) = match (base, initial) {
         (None, InitialSync::Local) => (paired_items(&local), Vec::new()),
         (None, InitialSync::Remote) => (paired_items(&remote), Vec::new()),
-        (None, InitialSync::Union) => {
-            let outcome = merge(
-                &[],
-                &paired_items(&local),
-                &paired_items(&remote),
-                preferred,
-            );
-            (outcome.merged, outcome.conflicts)
-        }
-        (Some(base), _) => {
+        (base, _) => {
+            // The union is a merge with an empty base.
+            let base = base.unwrap_or_default();
             remove_superseded_items(base, &mut local, &mut remote);
             protect_base_pairs(base, &mut local, &mut remote);
             local_unknown = unknown_pairs(base, &local, Side::Local);
@@ -384,8 +377,8 @@ where
 {
     let merged_set = merged.iter().collect::<HashSet<_>>();
     // Other items, grouped by their nearest predecessor that remains.
-    let mut leading = Vec::new();
-    let mut anchored = HashMap::<&PairKey, Vec<&SideItem<K>>>::new();
+    // Leading items have no predecessor.
+    let mut anchored = HashMap::<Option<&PairKey>, Vec<&SideItem<K>>>::new();
     let mut anchor = None;
     let mut seen = HashSet::new();
     for item in current {
@@ -399,23 +392,25 @@ where
                 }
             }
             SideItem::Unpaired(_) | SideItem::Unknown(_) => {
-                if let Some(anchor) = anchor {
-                    anchored.entry(anchor).or_default().push(item);
-                } else {
-                    leading.push(item);
-                }
+                anchored.entry(anchor).or_default().push(item);
             }
         }
     }
     let mut target = Vec::with_capacity(merged.len() + seen.len());
-    target.extend(leading.into_iter().cloned());
+    let anchored_items = |anchor| {
+        anchored
+            .get(&anchor)
+            .into_iter()
+            .flatten()
+            .copied()
+            .cloned()
+    };
+    target.extend(anchored_items(None));
     for pair in merged {
         if !unknown.contains(pair) {
             target.push(SideItem::Paired(pair.clone()));
         }
-        if let Some(items) = anchored.get(pair) {
-            target.extend(items.iter().copied().cloned());
-        }
+        target.extend(anchored_items(Some(pair)));
     }
     target
 }

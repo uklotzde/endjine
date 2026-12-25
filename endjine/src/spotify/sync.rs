@@ -251,7 +251,6 @@ fn spotify_metadata(track: &Track) -> TrackMetadata {
     TrackMetadata::new(
         &track.name,
         track.artists.iter().map(|artist| artist.name.as_str()),
-        track.album_name(),
         track.duration_secs(),
         track.isrc(),
     )
@@ -441,7 +440,7 @@ mod tests {
             title: title.to_owned(),
             artist: artist.map(ToOwned::to_owned),
         };
-        let metadata = TrackMetadata::new(title, artist, None, None, None);
+        let metadata = TrackMetadata::new(title, artist, None, None);
         (terms, metadata)
     }
 

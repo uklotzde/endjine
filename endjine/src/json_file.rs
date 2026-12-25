@@ -46,10 +46,7 @@ pub(crate) fn write_private_json_file<T: Serialize>(path: &Path, value: &T) -> a
 ///
 /// Creates missing parent directories.
 fn write_file_atomically(path: &Path, contents: &[u8], private: bool) -> anyhow::Result<()> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create directory \"{}\"", parent.display()))?;
     }
