@@ -20,7 +20,10 @@ pub const TEMP_FILE_SUFFIX: &str = ".endjine-tmp";
 
 /// Flushes all data of a file to the storage device.
 pub(crate) fn sync_file(path: &Path) -> anyhow::Result<()> {
-    File::open(path)
+    // Windows requires write access for flushing a file.
+    File::options()
+        .write(true)
+        .open(path)
         .and_then(|file| file.sync_all())
         .context("sync file")
 }
@@ -136,5 +139,22 @@ impl Drop for TempFile {
                 path = path.display()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_file_preserves_contents() {
+        let path = std::env::temp_dir().join(format!("endjine-test-sync-{}", std::process::id()));
+        fs::write(&path, b"contents").unwrap();
+        sync_file(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"contents");
+        fs::remove_file(&path).unwrap();
+        // Must not create a missing file.
+        assert!(sync_file(&path).is_err());
+        assert!(!path.exists());
     }
 }
