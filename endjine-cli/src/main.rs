@@ -310,15 +310,9 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let db_file_path = FilePath::import_path(&db_file_path);
-    let library_path = match LibraryPath::new(&db_file_path) {
-        Ok(library_path) => library_path,
-        Err(err) => {
-            log::warn!(
-                "Failed to determine library directory from database file path \"{db_file_path}\": {err:#}"
-            );
-            return Ok(());
-        }
-    };
+    let library_path = LibraryPath::new(&db_file_path).with_context(|| {
+        format!("determine library directory from database file path \"{db_file_path}\"")
+    })?;
     log::info!("Library directory: {library_path}");
 
     log::info!("Database UUID: {uuid}", uuid = info.uuid());
@@ -342,10 +336,10 @@ async fn main() -> anyhow::Result<()> {
             delete_missing_tracks(&pool, &resolver, backup_file_path.as_deref(), dry_run).await?;
         }
         Command::DeleteEmptyPlaylists(DryRunArgs { dry_run }) => {
-            playlist_delete_empty(&pool, dry_run).await;
+            playlist_delete_empty(&pool, dry_run).await?;
         }
         Command::PurgeAlbumArt(DryRunArgs { dry_run }) => {
-            album_art_purge_images(&pool, dry_run).await;
+            album_art_purge_images(&pool, dry_run).await?;
         }
         Command::ImportPlaylist(args) => {
             import_playlist(&pool, *info.uuid(), &library_path, args).await?;
@@ -354,7 +348,7 @@ async fn main() -> anyhow::Result<()> {
             housekeeping(&pool, dry_run).await?;
         }
         Command::Optimize => {
-            optimize_database(&pool).await;
+            optimize_database(&pool).await?;
         }
         Command::ExportCuesAndLoops(args) => {
             export_cues_and_loops(&pool, library_path, args).await?;
@@ -690,7 +684,7 @@ fn artist_title(track: &batch::MissingTrack) -> String {
 
 /// Purges cruft from the database within a single transaction.
 ///
-/// Failed steps are logged and skipped.
+/// Nothing is modified if any step fails.
 async fn housekeeping(pool: &SqlitePool, dry_run: bool) -> anyhow::Result<()> {
     let mut tx = pool.begin().await.context("begin transaction")?;
     let deleted = modified_label(dry_run, "Deleted", "Would delete");
@@ -699,8 +693,8 @@ async fn housekeeping(pool: &SqlitePool, dry_run: bool) -> anyhow::Result<()> {
         PerformanceData::delete_orphaned(&mut *tx).await,
         |count| format!("PerformanceData: {deleted} {count} orphaned row(s)"),
         "PerformanceData: No orphaned rows found",
-        "PerformanceData: Failed to delete orphaned",
-    );
+    )
+    .context("delete orphaned performance data")?;
     log::info!("Track: Resetting unused default album art...");
     log_rows_affected(
         Track::reset_unused_default_album_art(&mut *tx).await,
@@ -712,15 +706,15 @@ async fn housekeeping(pool: &SqlitePool, dry_run: bool) -> anyhow::Result<()> {
             )
         },
         "Track: No unused default album art found",
-        "Track: Failed to reset unused default album art",
-    );
+    )
+    .context("reset unused default album art")?;
     log::info!("AlbumArt: Deleting unused...");
     log_rows_affected(
         AlbumArt::delete_unused(&mut *tx).await,
         |count| format!("AlbumArt: {deleted} {count} unused row(s)"),
         "AlbumArt: No unused found",
-        "AlbumArt: Failed to delete unused",
-    );
+    )
+    .context("delete unused album art")?;
     finish_transaction(tx, dry_run)
         .await
         .context("finish transaction")?;
@@ -760,13 +754,12 @@ fn log_rows_affected(
     result: sqlx::Result<u64>,
     modified: impl FnOnce(u64) -> String,
     none: &str,
-    failed: &str,
-) {
-    match result {
-        Ok(0) => log::info!("{none}"),
-        Ok(rows_affected) => log::info!("{}", modified(rows_affected)),
-        Err(err) => log::warn!("{failed}: {err}"),
+) -> sqlx::Result<()> {
+    match result? {
+        0 => log::info!("{none}"),
+        rows_affected => log::info!("{}", modified(rows_affected)),
     }
+    Ok(())
 }
 
 /// Runs an operation within a single transaction.
@@ -781,36 +774,28 @@ async fn in_transaction(
     Ok(count)
 }
 
-async fn album_art_purge_images(pool: &SqlitePool, dry_run: bool) {
+async fn album_art_purge_images(pool: &SqlitePool, dry_run: bool) -> anyhow::Result<()> {
     log::info!("AlbumArt: Purging images...");
-    match in_transaction(pool, dry_run, batch::purge_album_art).await {
-        Ok(purged_count) => {
-            let purged = modified_label(dry_run, "Purged", "Would purge");
-            log::info!("AlbumArt: {purged} {purged_count} image(s)");
-            log_dry_run(dry_run);
-        }
-        Err(err) => {
-            log::warn!("AlbumArt: Purging of images aborted with error: {err}");
-        }
-    }
+    let purged_count = in_transaction(pool, dry_run, batch::purge_album_art)
+        .await
+        .context("purge album art")?;
+    let purged = modified_label(dry_run, "Purged", "Would purge");
+    log::info!("AlbumArt: {purged} {purged_count} image(s)");
+    log_dry_run(dry_run);
+    Ok(())
 }
 
-async fn playlist_delete_empty(pool: &SqlitePool, dry_run: bool) {
+async fn playlist_delete_empty(pool: &SqlitePool, dry_run: bool) -> anyhow::Result<()> {
     log::info!("Playlist: Deleting empty...");
-    match in_transaction(pool, dry_run, async |tx| {
+    let deleted_count = in_transaction(pool, dry_run, async |tx| {
         Playlist::delete_all_empty(tx).await
     })
     .await
-    {
-        Ok(deleted_count) => {
-            let deleted = modified_label(dry_run, "Deleted", "Would delete");
-            log::info!("Playlist: {deleted} {deleted_count} empty");
-            log_dry_run(dry_run);
-        }
-        Err(err) => {
-            log::warn!("Playlist: Failed to delete empty: {err}");
-        }
-    }
+    .context("delete empty playlists")?;
+    let deleted = modified_label(dry_run, "Deleted", "Would delete");
+    log::info!("Playlist: {deleted} {deleted_count} empty");
+    log_dry_run(dry_run);
+    Ok(())
 }
 
 fn import_track_file_paths_from_m3u_file(
@@ -1130,16 +1115,13 @@ fn install_abort_handler() -> Arc<AtomicBool> {
     abort
 }
 
-async fn optimize_database(pool: &SqlitePool) {
+async fn optimize_database(pool: &SqlitePool) -> anyhow::Result<()> {
     log::info!("Optimizing database...");
-    match endjine::optimize_database(pool).await {
-        Ok(()) => {
-            log::info!("Optimized database");
-        }
-        Err(err) => {
-            log::warn!("Failed to optimize database: {err}");
-        }
-    }
+    endjine::optimize_database(pool)
+        .await
+        .context("optimize database")?;
+    log::info!("Optimized database");
+    Ok(())
 }
 
 #[cfg(test)]
