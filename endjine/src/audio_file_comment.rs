@@ -12,6 +12,9 @@
 //! | MP4/M4A               | `ilst` (`©cmt`)              |
 //! | FLAC, Ogg Vorbis/Opus | Vorbis comments (`COMMENT`)  |
 //!
+//! If the tag contains multiple comments, only the first one without a
+//! description is read and written. All others are preserved.
+//!
 //! See [`FileWriteMode`] for how files are modified.
 
 use std::{fs, path::Path};
@@ -25,7 +28,7 @@ use lofty::{
     flac::FlacFile,
     id3::v2::{Frame, Id3v2Tag, Id3v2Version},
     iff::{aiff::AiffFile, wav::WavFile},
-    mp4::Mp4File,
+    mp4::{Atom, AtomData, AtomIdent, Mp4File},
     mpeg::MpegFile,
     ogg::{OggPictureStorage as _, OpusFile, VorbisFile, tag::VorbisComments},
     prelude::{Accessor as _, TagExt},
@@ -210,11 +213,11 @@ impl CommentTag {
     fn set_comment(&mut self, comment: String) {
         match self {
             Self::Id3v2(tag) => {
-                tag.set_comment(comment);
+                set_id3v2_comment(tag, comment);
                 fix_invalid_languages(tag);
             }
-            Self::Ilst(tag) => tag.set_comment(comment),
-            Self::VorbisComments(tag) => tag.set_comment(comment),
+            Self::Ilst(tag) => set_ilst_comment(tag, comment),
+            Self::VorbisComments(tag) => set_vorbis_comment(tag, comment),
         }
     }
 
@@ -232,6 +235,70 @@ impl CommentTag {
             Self::Ilst(tag) => save_tag(tag, path, write_options),
             Self::VorbisComments(tag) => save_tag(tag, path, write_options),
         }
+    }
+}
+
+/// Replaces the first comment without a description.
+///
+/// In contrast to [`Id3v2Tag::set_comment()`] all other comments
+/// are preserved, e.g. in different languages.
+fn set_id3v2_comment(tag: &mut Id3v2Tag, comment: String) {
+    if tag.comment().is_none() {
+        tag.set_comment(comment);
+        return;
+    }
+    let mut comment = Some(comment);
+    tag.retain_mut(|frame| {
+        if let Frame::Comment(frame) = frame
+            && frame.description.is_empty()
+            && let Some(comment) = comment.take()
+        {
+            frame.content = comment.into();
+        }
+        true
+    });
+}
+
+const ILST_COMMENT: AtomIdent<'_> = AtomIdent::Fourcc(*b"\xa9cmt");
+
+/// Replaces the first comment.
+///
+/// In contrast to [`Ilst::set_comment()`] all other comments are preserved.
+///
+/// [`Ilst::set_comment()`]: lofty::mp4::Ilst
+fn set_ilst_comment(tag: &mut lofty::mp4::Ilst, comment: String) {
+    let has_comment = tag.comment().is_some();
+    let other_data = tag
+        .remove(&ILST_COMMENT)
+        .flat_map(Atom::into_data)
+        .skip(usize::from(has_comment))
+        .collect::<Vec<_>>();
+    let mut atom = Atom::new(ILST_COMMENT, AtomData::UTF8(comment));
+    for data in other_data {
+        atom.push_data(data);
+    }
+    tag.replace_atom(atom);
+}
+
+const VORBIS_COMMENT: &str = "COMMENT";
+
+/// Replaces the first comment.
+///
+/// In contrast to [`VorbisComments::set_comment()`] all other comments
+/// are preserved.
+fn set_vorbis_comment(tag: &mut VorbisComments, comment: String) {
+    if tag.comment().is_none() {
+        tag.set_comment(comment);
+        return;
+    }
+    let mut comment = Some(comment);
+    for (key, value) in tag.take_items() {
+        let value = if key.eq_ignore_ascii_case(VORBIS_COMMENT) {
+            comment.take().unwrap_or(value)
+        } else {
+            value
+        };
+        tag.push(key, value);
     }
 }
 
@@ -256,4 +323,120 @@ fn fix_invalid_languages(tag: &mut Id3v2Tag) {
 
 fn save_tag(tag: &impl TagExt, path: &Path, write_options: WriteOptions) -> anyhow::Result<()> {
     tag.save_to_path(path, write_options).context("save tag")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use lofty::{TextEncoding, id3::v2::CommentFrame, mp4::Ilst};
+
+    use super::*;
+
+    #[test]
+    fn preserve_other_id3v2_comments() {
+        let frame = |language: &[u8; 3], description: &'static str, content: &'static str| {
+            Frame::Comment(CommentFrame::new(
+                TextEncoding::UTF8,
+                *language,
+                Cow::Borrowed(description),
+                Cow::Borrowed(content),
+            ))
+        };
+        let mut tag = Id3v2Tag::new();
+        tag.insert(frame(b"eng", "described", "a"));
+        tag.insert(frame(b"eng", "", "b"));
+        tag.insert(frame(b"deu", "", "c"));
+        let mut tag = CommentTag::Id3v2(tag);
+        assert_eq!(tag.comment().as_deref(), Some("b"));
+        tag.set_comment("new".to_owned());
+        assert_eq!(tag.comment().as_deref(), Some("new"));
+        let CommentTag::Id3v2(tag) = tag else {
+            unreachable!();
+        };
+        let contents = (&tag)
+            .into_iter()
+            .filter_map(|frame| match frame {
+                Frame::Comment(frame) => Some(frame.content.as_ref()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(contents, ["a", "new", "c"]);
+    }
+
+    #[test]
+    fn preserve_other_ilst_comments() {
+        let text = |text: &str| AtomData::UTF8(text.to_owned());
+        let mut ilst = Ilst::new();
+        ilst.replace_atom(Atom::from_collection(ILST_COMMENT, vec![text("a"), text("b")]).unwrap());
+        let mut tag = CommentTag::Ilst(ilst);
+        tag.set_comment("new".to_owned());
+        assert_eq!(tag.comment().as_deref(), Some("new"));
+        let CommentTag::Ilst(tag) = tag else {
+            unreachable!();
+        };
+        let data = tag.get(&ILST_COMMENT).unwrap().data().collect::<Vec<_>>();
+        assert_eq!(data, [&text("new"), &text("b")]);
+    }
+
+    #[test]
+    fn set_missing_comment() {
+        for mut tag in [
+            CommentTag::Id3v2(Id3v2Tag::default()),
+            CommentTag::Ilst(Ilst::default()),
+            CommentTag::VorbisComments(VorbisComments::default()),
+        ] {
+            assert_eq!(tag.comment(), None);
+            tag.set_comment("new".to_owned());
+            assert_eq!(tag.comment().as_deref(), Some("new"));
+        }
+    }
+
+    /// A FLAC file without audio data.
+    fn flac_file(comments: &[&str]) -> Vec<u8> {
+        let mut vorbis_comments = Vec::new();
+        let push_len = |bytes: &mut Vec<u8>, len: usize| {
+            bytes.extend(u32::try_from(len).unwrap().to_le_bytes());
+        };
+        push_len(&mut vorbis_comments, 0);
+        push_len(&mut vorbis_comments, comments.len());
+        for comment in comments {
+            push_len(&mut vorbis_comments, comment.len());
+            vorbis_comments.extend(comment.as_bytes());
+        }
+        let mut stream_info = [0; 34];
+        // Block sizes, sample rate (44.1 kHz), channels (2), and bits per sample (16).
+        stream_info[..4].copy_from_slice(&[0x10, 0, 0x10, 0]);
+        stream_info[10..14].copy_from_slice(&[0x0a, 0xc4, 0x42, 0xf0]);
+        let mut file = b"fLaC".to_vec();
+        for (block_type, block) in [(0, stream_info.as_slice()), (0x84, &vorbis_comments)] {
+            file.push(block_type);
+            file.extend(&u32::try_from(block.len()).unwrap().to_be_bytes()[1..]);
+            file.extend(block);
+        }
+        file
+    }
+
+    #[test]
+    fn preserve_other_vorbis_comments_in_file() {
+        let path =
+            std::env::temp_dir().join(format!("endjine-test-comment-{}.flac", std::process::id()));
+        for write_mode in [FileWriteMode::CopyAndReplace, FileWriteMode::InPlace] {
+            fs::write(&path, flac_file(&["TITLE=t", "Comment=a", "COMMENT=b"])).unwrap();
+            let updated = update_audio_file_comment(&path, write_mode, |comment| {
+                assert_eq!(comment, Some("a"));
+                Ok("new".to_owned())
+            })
+            .unwrap();
+            assert!(updated);
+            let CommentTag::VorbisComments(tag) = read_tag(&path).unwrap() else {
+                unreachable!();
+            };
+            assert_eq!(
+                tag.items().collect::<Vec<_>>(),
+                [("TITLE", "t"), ("Comment", "new"), ("COMMENT", "b")]
+            );
+        }
+        fs::remove_file(&path).unwrap();
+    }
 }
