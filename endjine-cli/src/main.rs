@@ -857,14 +857,30 @@ fn import_m3u_entry(
 
 fn m3u_entry_to_file_path(entry: &m3u::Entry) -> anyhow::Result<Cow<'_, Path>> {
     match entry {
-        m3u::Entry::Path(file_path) => Ok(Cow::Borrowed(file_path)),
-        m3u::Entry::Url(url) => match url.to_file_path() {
-            Ok(file_path) => Ok(Cow::Owned(file_path)),
-            Err(()) => {
-                bail!("URL \"{url}\" is not a (local) file path");
+        m3u::Entry::Path(file_path) => {
+            // URLs without a host are not recognized as such.
+            if let Some(url) = file_path.to_str().filter(|path| is_file_url(path)) {
+                let url = m3u::Url::parse(url).with_context(|| format!("invalid URL \"{url}\""))?;
+                return file_url_to_path(&url).map(Cow::Owned);
             }
-        },
+            Ok(Cow::Borrowed(file_path))
+        }
+        m3u::Entry::Url(url) => file_url_to_path(url).map(Cow::Owned),
     }
+}
+
+/// Checks for an absolute file URL, e.g. `file:///path` or `file:/path`.
+fn is_file_url(path: &str) -> bool {
+    const PREFIX: &str = "file:/";
+    path.get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+}
+
+fn file_url_to_path(url: &m3u::Url) -> anyhow::Result<PathBuf> {
+    let Ok(file_path) = url.to_file_path() else {
+        bail!("URL \"{url}\" is not a (local) file path");
+    };
+    Ok(file_path)
 }
 
 /// The absolute path of the directory that contains the M3U file.
@@ -1129,6 +1145,34 @@ async fn optimize_database(pool: &SqlitePool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_m3u_entries_with_file_urls() {
+        let (root, root_url) = if cfg!(windows) {
+            ("C:\\", "C:/")
+        } else {
+            ("/", "")
+        };
+        let song = Path::new(root).join("DJ").join("My Song.mp3");
+        let m3u = format!(
+            "#EXTM3U\nfile:///{root_url}DJ/My%20Song.mp3\nFILE:/{root_url}DJ/My%20Song.mp3\nfile://localhost/{root_url}DJ/My%20Song.mp3\nMy%20Song.mp3\nfile:My Song.mp3\n"
+        );
+        let base_path = Path::new(root).join("Base");
+        let mut reader = m3u::Reader::new(m3u.as_bytes());
+        let file_paths = import_m3u_entries(reader.entries(), Some(&base_path)).unwrap();
+        let expected = [
+            song.clone(),
+            song.clone(),
+            song,
+            base_path.join("My%20Song.mp3"),
+            base_path.join("file:My Song.mp3"),
+        ]
+        .map(|path| FilePath::import_path(&path));
+        assert_eq!(file_paths, expected);
+
+        let mut reader = m3u::Reader::new("https://example.com/a.mp3".as_bytes());
+        assert!(import_m3u_entries(reader.entries(), Some(&base_path)).is_err());
+    }
 
     #[test]
     fn default_m3u_base_path_is_absolute() {
