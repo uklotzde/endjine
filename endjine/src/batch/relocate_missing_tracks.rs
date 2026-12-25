@@ -434,8 +434,8 @@ fn collect_audio_files(
             log::debug!("Skipping non-UTF-8 path \"{}\"", path.display());
             continue;
         };
-        // Hidden files, e.g. AppleDouble files "._*" and temporary files.
-        if file_name.starts_with('.') || file_name.ends_with(TEMP_FILE_SUFFIX) {
+        if is_hidden_or_temp_file(file_name) {
+            log::debug!("Skipping hidden or temporary path \"{}\"", path.display());
             continue;
         }
         let file_type = match entry.file_type() {
@@ -464,6 +464,15 @@ fn collect_audio_files(
         }
     }
     Ok(())
+}
+
+/// Checks for hidden files, e.g. `AppleDouble` files `._*`, and temporary files.
+///
+/// Names with a leading ellipsis are not considered as hidden,
+/// because they are common for titles.
+fn is_hidden_or_temp_file(file_name: &str) -> bool {
+    (file_name.starts_with('.') && !file_name.starts_with(".."))
+        || file_name.ends_with(TEMP_FILE_SUFFIX)
 }
 
 fn is_audio_file(path: &Path) -> bool {
@@ -583,7 +592,7 @@ mod tests {
 
     use super::{
         MissingTrack, RELOCATION_MATCH_THRESHOLDS, RelocationFile, RelocationOutcome,
-        relocate_missing_tracks, relocation_outcomes, track_path_key,
+        collect_audio_files, relocate_missing_tracks, relocation_outcomes, track_path_key,
     };
     use crate::{
         FilePath, LibraryPath, TrackFileResolver, TrackId,
@@ -735,6 +744,37 @@ mod tests {
                     .unwrap();
             assert_eq!(paths, ["../Music/Artist/a.flac", "../Music/Artist/b.flac"]);
         }
+    }
+
+    #[test]
+    fn collect_audio_files_with_leading_ellipsis() {
+        let dir = std::env::temp_dir().join(format!("endjine-test-dots-{}", std::process::id()));
+        let mut expected = Vec::new();
+        for (sub_dir, file_name, is_collected) in [
+            ("...And Justice for All", "One.mp3", true),
+            ("Album", "...Baby One More Time.mp3", true),
+            ("Album", "..Two Dots.mp3", true),
+            ("Album", "._One.mp3", false),
+            ("Album", ".hidden.mp3", false),
+            ("Album", ".One.mp3.endjine-tmp", false),
+            ("Album", "....Baby One More Time.mp3.endjine-tmp", false),
+            (".Trashes", "One.mp3", false),
+        ] {
+            let path = dir.join(sub_dir).join(file_name);
+            fs::create_dir_all(dir.join(sub_dir)).unwrap();
+            fs::write(&path, b"").unwrap();
+            if is_collected {
+                expected.push(path);
+            }
+        }
+        let mut file_paths = Vec::new();
+        let mut unreadable_count = 0;
+        collect_audio_files(&dir, &mut file_paths, &mut unreadable_count).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        file_paths.sort();
+        expected.sort();
+        assert_eq!(file_paths, expected);
+        assert_eq!(unreadable_count, 0);
     }
 
     #[test]
