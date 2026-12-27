@@ -37,9 +37,11 @@ use lofty::{
 
 /// Reads the comment of an audio file.
 ///
-/// Returns `Ok(None)` if the file has no comment.
+/// Returns `Ok(None)` if the file has no comment. Embedded cover art is
+/// ignored, even if it is invalid.
 pub fn read_audio_file_comment(path: &Path) -> anyhow::Result<Option<String>> {
-    let tag = read_tag(path)?;
+    // Cover art might be large and is only needed for writing the tag.
+    let tag = read_tag(path, parse_options().read_cover_art(false))?;
     Ok(tag.comment())
 }
 
@@ -80,7 +82,7 @@ pub fn update_audio_file_comment(
 ) -> anyhow::Result<bool> {
     // Modify the target instead of replacing a symbolic link.
     let path = fs::canonicalize(path).context("resolve path")?;
-    let mut tag = read_tag(&path)?;
+    let mut tag = read_tag(&path, parse_options())?;
     let old_comment = tag.comment();
     let new_comment = update(old_comment.as_deref())?;
     if old_comment.as_deref() == Some(new_comment.as_str()) {
@@ -119,6 +121,7 @@ enum CommentTag {
     VorbisComments(VorbisComments),
 }
 
+/// Options for reading a tag that is modified and written.
 fn parse_options() -> ParseOptions {
     ParseOptions::new()
         .read_properties(false)
@@ -146,18 +149,17 @@ pub(crate) fn relaxed_parse_options() -> ParseOptions {
 /// `ID3v2` language code for an unknown language.
 const UNKNOWN_LANGUAGE: [u8; 3] = *b"XXX";
 
-fn read_tag(path: &Path) -> anyhow::Result<CommentTag> {
+fn read_tag(path: &Path, options: ParseOptions) -> anyhow::Result<CommentTag> {
     // Falls back to the file extension if guessing from the contents fails.
     let probe = Probe::open(path)
         .context("open file")?
-        .options(parse_options())
+        .options(options)
         .guess_file_type()
         .context("guess file type")?;
     let Some(file_type) = probe.file_type() else {
         bail!("unknown file type");
     };
     let mut reader = probe.into_inner();
-    let options = parse_options();
     let tag = match file_type {
         FileType::Mpeg => {
             let mut file = MpegFile::read_from(&mut reader, options)?;
@@ -391,6 +393,29 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn invalid_cover_art_only_prevents_writing() {
+        // Behind the marker and the stream info block.
+        const PICTURE_POSITION: usize = 4 + 4 + 34;
+        // A picture block of 4 bytes that ends after the picture type.
+        const INVALID_PICTURE: [u8; 8] = [6, 0, 0, 4, 0, 0, 0, 3];
+        let dir = crate::test_dir::TestDir::new("invalid-cover-art");
+        let path = dir.join("a.flac");
+        let mut contents = flac_file(&["COMMENT=text"]);
+        contents.splice(PICTURE_POSITION..PICTURE_POSITION, INVALID_PICTURE);
+        fs::write(&path, &contents).unwrap();
+        assert_eq!(
+            read_audio_file_comment(&path).unwrap().as_deref(),
+            Some("text")
+        );
+        for write_mode in [FileWriteMode::CopyAndReplace, FileWriteMode::InPlace] {
+            assert!(
+                update_audio_file_comment(&path, write_mode, |_| Ok("new".to_owned())).is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), contents);
+        }
+    }
+
     /// A FLAC file without audio data.
     pub(crate) fn flac_file(comments: &[&str]) -> Vec<u8> {
         let mut vorbis_comments = Vec::new();
@@ -428,7 +453,7 @@ pub(crate) mod tests {
             })
             .unwrap();
             assert!(updated);
-            let CommentTag::VorbisComments(tag) = read_tag(&path).unwrap() else {
+            let CommentTag::VorbisComments(tag) = read_tag(&path, parse_options()).unwrap() else {
                 unreachable!();
             };
             assert_eq!(
