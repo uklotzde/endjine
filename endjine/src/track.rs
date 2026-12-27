@@ -190,7 +190,7 @@ impl Track {
 }
 
 /// Parent directory of "Engine Library".
-const RELATIVE_TRACK_PATH_PREFIX: &str = "..";
+pub(crate) const RELATIVE_TRACK_PATH_PREFIX: &str = "..";
 
 /// Default directory of the music files, relative to "Engine Library".
 pub const RELATIVE_MUSIC_DIR_PATH: &str = "../Music";

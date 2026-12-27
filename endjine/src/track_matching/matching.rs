@@ -228,22 +228,19 @@ fn text_similarity(lhs: &str, rhs: &str) -> f64 {
 ///
 /// Repeated words are counted as often as they occur in both strings.
 fn word_overlap(lhs: &str, rhs: &str) -> f64 {
-    let lhs_words = lhs.split(' ').collect::<Vec<_>>();
     let mut unmatched_rhs_words = rhs.split(' ').collect::<Vec<_>>();
     let rhs_word_count = unmatched_rhs_words.len();
-    let common = lhs_words
-        .iter()
-        .filter(|word| {
-            if let Some(index) = unmatched_rhs_words.iter().position(|other| other == *word) {
-                unmatched_rhs_words.swap_remove(index);
-                true
-            } else {
-                false
-            }
-        })
-        .count();
+    let mut lhs_word_count = 0;
+    let mut common = 0_usize;
+    for word in lhs.split(' ') {
+        lhs_word_count += 1;
+        if let Some(index) = unmatched_rhs_words.iter().position(|other| *other == word) {
+            unmatched_rhs_words.swap_remove(index);
+            common += 1;
+        }
+    }
     #[expect(clippy::cast_precision_loss, reason = "small numbers")]
-    let overlap = (2 * common) as f64 / (lhs_words.len() + rhs_word_count) as f64;
+    let overlap = (2 * common) as f64 / (lhs_word_count + rhs_word_count) as f64;
     overlap
 }
 
@@ -255,6 +252,9 @@ fn word_overlap(lhs: &str, rhs: &str) -> f64 {
 fn artist_similarity(lhs: &[String], rhs: &[String]) -> f64 {
     if lhs.is_empty() || rhs.is_empty() {
         return 0.0;
+    }
+    if let ([lhs], [rhs]) = (lhs, rhs) {
+        return text_similarity(lhs, rhs);
     }
     let (smaller, larger) = if lhs.len() <= rhs.len() {
         (lhs, rhs)
@@ -397,28 +397,38 @@ pub(crate) fn select_best_match<'a>(
     candidates: impl IntoIterator<Item = &'a TrackMetadata>,
     thresholds: &MatchThresholds,
 ) -> MatchOutcome {
-    select_best_match_at_least(
-        track,
-        candidates,
+    select_best_scored(
+        score_candidates(track, candidates, thresholds.min_relevant_score()),
         thresholds,
-        thresholds.min_relevant_score(),
     )
 }
 
-/// Ignores candidates below a minimum score.
-fn select_best_match_at_least<'a>(
+/// Compares a track with candidates.
+///
+/// Returns the indexes and scores of all candidates that reach the minimum score.
+#[must_use]
+pub(crate) fn score_candidates<'a>(
     track: &TrackMetadata,
     candidates: impl IntoIterator<Item = &'a TrackMetadata>,
-    thresholds: &MatchThresholds,
     min_score: f64,
-) -> MatchOutcome {
-    let mut scored = candidates
+) -> Vec<(usize, MatchScore)> {
+    candidates
         .into_iter()
         .enumerate()
         .filter_map(|(index, candidate)| {
             match_score_at_least(track, candidate, min_score).map(|score| (index, score))
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// Selects the best of the scored candidates, see [`select_best_match()`].
+///
+/// The candidates must be in their original order.
+#[must_use]
+pub(crate) fn select_best_scored(
+    mut scored: Vec<(usize, MatchScore)>,
+    thresholds: &MatchThresholds,
+) -> MatchOutcome {
     if let Some((index, score)) = scored.iter().filter(|(_, score)| score.isrc_match).min_by(
         // Returns the first of equal candidates.
         |(_, lhs), (_, rhs)| compare_duration_diff(lhs.duration_diff_secs, rhs.duration_diff_secs),
@@ -584,11 +594,13 @@ mod tests {
                             .collect::<Vec<_>>();
                         assert_eq!(
                             select_best_match(track, candidates.iter().copied(), &thresholds),
-                            select_best_match_at_least(
-                                track,
-                                candidates.iter().copied(),
-                                &thresholds,
-                                f64::NEG_INFINITY
+                            select_best_scored(
+                                score_candidates(
+                                    track,
+                                    candidates.iter().copied(),
+                                    f64::NEG_INFINITY
+                                ),
+                                &thresholds
                             ),
                             "{track:?} {candidates:?} {thresholds:?}"
                         );

@@ -13,7 +13,7 @@ use anyhow::{Context as _, bail};
 
 use crate::{
     DbUuid, FilePath, LibraryPath, OriginTrackRef, PlaylistEntity, PlaylistId, Track, TrackId,
-    import_track_file_path,
+    import_track_file_path, track::RELATIVE_TRACK_PATH_PREFIX,
 };
 
 use crate::track_matching::{TrackMetadata, full_title, track_metadata};
@@ -203,7 +203,9 @@ pub async fn local_track_key(
         return Ok(path.to_string());
     }
     let db_path = RelativePath::new(track).normalize();
-    if db_path.starts_with("..") && Track::find_ref_by_path(pool, &db_path).await?.is_some() {
+    if db_path.starts_with(RELATIVE_TRACK_PATH_PREFIX)
+        && Track::find_ref_by_path(pool, &db_path).await?.is_some()
+    {
         return Ok(db_path.into_string());
     }
     let path = imported.with_context(context)?;

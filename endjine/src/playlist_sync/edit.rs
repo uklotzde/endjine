@@ -59,6 +59,7 @@ impl<K> ListEdit<K> {
 }
 
 /// Applies an edit operation to a list.
+#[cfg(test)]
 pub(crate) fn apply_list_edit<K>(list: &mut Vec<K>, edit: &ListEdit<K>)
 where
     K: Clone + Eq + Hash,
@@ -185,13 +186,12 @@ where
             // Already in place.
             continue;
         }
-        let edit = ListEdit::Move {
+        move_range(&mut working, from, length, insert_before);
+        edits.push(ListEdit::Move {
             from,
             length,
             insert_before,
-        };
-        apply_list_edit(&mut working, &edit);
-        edits.push(edit);
+        });
     }
     debug_assert!(working == ordered);
 

@@ -12,7 +12,9 @@ mod matching;
 #[cfg(test)]
 pub(crate) use self::matching::MatchScore;
 pub use self::matching::MatchThresholds;
-pub(crate) use self::matching::{MatchOutcome, TrackMetadata, select_best_match};
+pub(crate) use self::matching::{MatchOutcome, TrackMetadata};
+#[cfg(feature = "playlist-sync")]
+pub(crate) use self::matching::{score_candidates, select_best_match, select_best_scored};
 
 mod normalize;
 use self::normalize::normalize_text;

@@ -20,7 +20,7 @@ use super::{
     LocalLibrary, LocalPlaylistItem, LocalTrack, Mapping, MappingStatus, MappingStore,
     MatchOutcome, MatchThresholds, PairKey, ReportCandidate, ReportTrack, SideItem, SideKey,
     SyncReport, TrackMetadata, UnpairedReason, UnpairedTrack, isrc::LocalIsrcs, load_local_tracks,
-    select_best_match,
+    score_candidates, select_best_match, select_best_scored,
 };
 
 /// Maximum number of concurrent searches of the remote service.
@@ -74,7 +74,7 @@ pub(crate) struct LocalEntry {
     pub item: LocalPlaylistItem,
     pub key: String,
     pub status: Status,
-    /// Lazily prepared for matching, without the ISRC.
+    /// Lazily prepared for matching.
     metadata: OnceCell<TrackMetadata>,
 }
 
@@ -96,9 +96,15 @@ impl LocalEntry {
         }
     }
 
-    fn metadata(&self) -> Option<&TrackMetadata> {
+    /// The metadata of a track for matching, including its cached ISRC.
+    ///
+    /// The ISRC must have been read before.
+    fn metadata(&self, isrcs: &LocalIsrcs<'_>) -> Option<&TrackMetadata> {
         let track = self.track()?;
-        Some(self.metadata.get_or_init(|| track.metadata(None)))
+        Some(
+            self.metadata
+                .get_or_init(|| track.metadata(isrcs.cached(track).as_deref())),
+        )
     }
 }
 
@@ -442,7 +448,8 @@ pub(crate) fn rekey_base(
 ///
 /// The best matches are paired first, regardless of the order of the tracks.
 /// Otherwise a track could be paired with a similar track although another
-/// track matches exactly. The remaining tracks are then matched again.
+/// track matches exactly. The remaining tracks are then matched again with
+/// the remaining candidates.
 ///
 /// The ISRCs of all open local tracks must have been read before.
 fn match_within_playlists<K>(
@@ -451,48 +458,42 @@ fn match_within_playlists<K>(
     isrcs: &LocalIsrcs<'_>,
     thresholds: &MatchThresholds,
 ) {
-    let mut candidates = entries
+    let candidates = entries
         .remote
         .iter()
         .filter(|entry| entry.status.is_open())
         .filter_map(|entry| entry.track.as_ref())
         .filter(|track| mappings.find_by_remote(&track.id).is_none())
         .collect::<Vec<_>>();
-    let select = |metadata: &TrackMetadata, candidates: &[&RemoteTrack]| {
-        select_best_match(
-            metadata,
-            candidates.iter().map(|candidate| &candidate.metadata),
-            thresholds,
-        )
-    };
-    let mut unpaired = Vec::new();
-    for entry in &entries.local {
-        if !entry.status.is_open() {
-            continue;
-        }
-        let (Some(track), Some(metadata)) = (entry.track(), entry.metadata()) else {
-            continue;
-        };
-        // A shared ISRC matches regardless of the title and artists.
-        let isrc = isrcs.cached(track);
-        let metadata = metadata.clone().with_isrc(isrc.as_deref());
-        if !metadata.is_matchable()
-            || matches!(select(&metadata, &candidates), MatchOutcome::Unmatched)
-        {
-            continue;
-        }
-        unpaired.push((entry.key.as_str(), metadata));
-    }
+    // Comparing all tracks is expensive and only needed once.
+    let min_score = thresholds.min_relevant_score();
+    let mut unpaired = entries
+        .local
+        .iter()
+        .filter(|entry| entry.status.is_open())
+        .filter_map(|entry| {
+            // A shared ISRC matches regardless of the title and artists.
+            let metadata = entry
+                .metadata(isrcs)
+                .filter(|metadata| metadata.is_matchable())?;
+            let scored = score_candidates(
+                metadata,
+                candidates.iter().map(|candidate| &candidate.metadata),
+                min_score,
+            );
+            (!scored.is_empty()).then_some((entry.key.as_str(), scored))
+        })
+        .collect::<Vec<_>>();
     loop {
         let mut matches = unpaired
             .iter()
             .enumerate()
-            .filter_map(
-                |(local, (_, metadata))| match select(metadata, &candidates) {
+            .filter_map(|(local, (_, scored))| {
+                match select_best_scored(scored.clone(), thresholds) {
                     MatchOutcome::Matched { index, score } => Some((local, index, score)),
                     MatchOutcome::Ambiguous { .. } | MatchOutcome::Unmatched => None,
-                },
-            )
+                }
+            })
             .collect::<Vec<_>>();
         // Stable sort preserves the order of equal matches.
         matches.sort_by(|(_, _, lhs), (_, _, rhs)| lhs.cmp_best_first(rhs));
@@ -510,7 +511,9 @@ fn match_within_playlists<K>(
             return;
         }
         unpaired = without_indexes(unpaired, &paired_locals);
-        candidates = without_indexes(candidates, &paired_candidates);
+        for (_, scored) in &mut unpaired {
+            scored.retain(|(candidate, _)| !paired_candidates.contains(candidate));
+        }
     }
 }
 
@@ -623,10 +626,71 @@ fn match_search_results(
     results
 }
 
+/// Collects the open local tracks that could be searched for.
+///
+/// All other open entries are marked as unpaired.
+fn collect_searchable(entries: &mut [LocalEntry], isrcs: &LocalIsrcs<'_>) -> Vec<SearchedTrack> {
+    let mut searchable = Vec::new();
+    for (position, entry) in entries.iter_mut().enumerate() {
+        if !entry.status.is_open() {
+            continue;
+        }
+        let (Some(track), Some(metadata)) = (entry.track(), entry.metadata(isrcs)) else {
+            let report = ReportTrack {
+                key: entry.key.clone(),
+                position: Some(position),
+                ..Default::default()
+            };
+            entry.status = Status::Unpaired(UnpairedTrack::new(report, UnpairedReason::Missing));
+            continue;
+        };
+        let report = track.report_track(Some(position), isrcs.cached(track).as_deref());
+        if metadata.is_matchable() {
+            searchable.push(SearchedTrack {
+                position,
+                report,
+                terms: SearchTerms::new(track),
+                metadata: metadata.clone(),
+            });
+        } else {
+            entry.status = Status::Unpaired(UnpairedTrack::new(
+                report,
+                UnpairedReason::InsufficientMetadata,
+            ));
+        }
+    }
+    searchable
+}
+
+/// Searches for the candidates of multiple tracks concurrently.
+///
+/// The remaining searches are skipped after the rate limit has been exceeded.
+async fn run_searches<S: RemoteSearch>(
+    search: &S,
+    searched: &[SearchedTrack],
+) -> Vec<SearchResult> {
+    let rate_limit_error = &Cell::new(None::<RateLimitError>);
+    stream::iter(searched)
+        .map(|track| async move {
+            if let Some(err) = rate_limit_error.get() {
+                return Err(err).context("search skipped");
+            }
+            let result = search_candidates(search, &track.terms, &track.metadata).await;
+            if let Err(err) = &result
+                && let Some(err) = err.downcast_ref::<RateLimitError>()
+            {
+                rate_limit_error.set(Some(*err));
+            }
+            result
+        })
+        .buffered(MAX_CONCURRENT_SEARCHES)
+        .collect()
+        .await
+}
+
 /// Searches the remote service for unpaired local tracks.
 ///
-/// The searches run concurrently. The best matches are paired first.
-/// The remaining searches are skipped after the rate limit has been exceeded.
+/// The best matches are paired first.
 ///
 /// The ISRCs of all open local tracks must have been read before.
 async fn search_local_tracks<K, S>(
@@ -642,64 +706,28 @@ async fn search_local_tracks<K, S>(
         thresholds, search, ..
     } = *params;
     let remote_name = S::SERVICE;
-    let mut searched = Vec::new();
-    for (position, entry) in entries.local.iter_mut().enumerate() {
-        if !entry.status.is_open() {
-            continue;
+    let searched = collect_searchable(&mut entries.local, isrcs);
+    let Some(search) = search else {
+        for SearchedTrack {
+            position, report, ..
+        } in searched
+        {
+            entries.local[position].status = Status::Unpaired(
+                UnpairedTrack::new(report, UnpairedReason::NotFound).with_message(format!(
+                    "not found in the {remote_name} playlist, searching is disabled"
+                )),
+            );
         }
-        let (Some(track), Some(metadata)) = (entry.track(), entry.metadata()) else {
-            let report = ReportTrack {
-                key: entry.key.clone(),
-                position: Some(position),
-                ..Default::default()
-            };
-            entry.status = Status::Unpaired(UnpairedTrack::new(report, UnpairedReason::Missing));
-            continue;
-        };
-        let isrc = isrcs.cached(track);
-        let report = track.report_track(Some(position), isrc.as_deref());
-        let metadata = metadata.clone().with_isrc(isrc.as_deref());
-        let unpaired = if !metadata.is_matchable() {
-            UnpairedTrack::new(report, UnpairedReason::InsufficientMetadata)
-        } else if search.is_none() {
-            UnpairedTrack::new(report, UnpairedReason::NotFound).with_message(format!(
-                "not found in the {remote_name} playlist, searching is disabled"
-            ))
-        } else {
-            searched.push(SearchedTrack {
-                position,
-                report,
-                terms: SearchTerms::new(track),
-                metadata,
-            });
-            continue;
-        };
-        entry.status = Status::Unpaired(unpaired);
-    }
-    let Some(search) = search.filter(|_| !searched.is_empty()) else {
         return;
     };
+    if searched.is_empty() {
+        return;
+    }
     log::info!(
         "Searching {remote_name} for {count} local track(s)...",
         count = searched.len()
     );
-    let rate_limit_error = &Cell::new(None::<RateLimitError>);
-    let results = stream::iter(&searched)
-        .map(|track| async move {
-            if let Some(err) = rate_limit_error.get() {
-                return Err(err).context("search skipped");
-            }
-            let result = search_candidates(search, &track.terms, &track.metadata).await;
-            if let Err(err) = &result
-                && let Some(err) = err.downcast_ref::<RateLimitError>()
-            {
-                rate_limit_error.set(Some(*err));
-            }
-            result
-        })
-        .buffered(MAX_CONCURRENT_SEARCHES)
-        .collect::<Vec<_>>()
-        .await;
+    let results = run_searches(search, &searched).await;
     let results = match_search_results(searched, results, &thresholds);
     for (track, result, outcome) in results {
         let SearchedTrack {
@@ -745,17 +773,14 @@ fn ensure_local_availability<K>(entries: &mut Entries<K>, library: &LocalLibrary
         .map(|entry| entry.key.as_str())
         .collect::<HashSet<_>>();
     for entry in &mut entries.remote {
-        let Some(local_key) = entry.status.pair().map(|pair| pair.local.clone()) else {
-            continue;
-        };
-        if playlist_keys.contains(local_key.as_str()) {
-            continue;
-        }
-        if !library.contains(&local_key) {
+        if let Some(PairKey { local, .. }) = entry.status.pair()
+            && !playlist_keys.contains(local.as_str())
+            && !library.contains(local)
+        {
+            let message = format!("the mapped local track \"{local}\" is missing in the library");
             entry.status = Status::Unpaired(
-                UnpairedTrack::new(entry.report.clone(), UnpairedReason::NotFound).with_message(
-                    format!("the mapped local track \"{local_key}\" is missing in the library"),
-                ),
+                UnpairedTrack::new(entry.report.clone(), UnpairedReason::NotFound)
+                    .with_message(message),
             );
         }
     }

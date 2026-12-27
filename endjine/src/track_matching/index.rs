@@ -37,7 +37,11 @@ impl MetadataIndex {
         let mut by_word = HashMap::<String, Vec<usize>>::new();
         for (index, metadata) in metadata.iter().enumerate() {
             for word in metadata_words(metadata) {
-                let indexes = by_word.entry(word.to_owned()).or_default();
+                // Most words are already indexed and don't need to be allocated.
+                let Some(indexes) = by_word.get_mut(word) else {
+                    by_word.insert(word.to_owned(), vec![index]);
+                    continue;
+                };
                 // Words might occur repeatedly in the same track.
                 if indexes.last() != Some(&index) {
                     indexes.push(index);
