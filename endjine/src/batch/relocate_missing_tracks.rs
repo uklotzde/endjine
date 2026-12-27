@@ -5,7 +5,6 @@
 //! audio files that are not referenced by the database yet.
 
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet},
     fs::{self, File},
     future,
@@ -34,7 +33,10 @@ use crate::{
         find_track_file_issues::{MissingTrackRow, fetch_track_paths, find_missing_track_ids},
     },
     database::begin_exclusive,
-    track_matching::{MatchOutcome, MatchThresholds, MetadataIndex, TrackMetadata, track_metadata},
+    track_matching::{
+        MatchOutcome, MatchThresholds, MetadataIndex, TrackMetadata, VersionMatching, non_blank,
+        track_metadata,
+    },
 };
 
 /// File extensions of audio files, lowercase.
@@ -50,6 +52,7 @@ pub const RELOCATION_MATCH_THRESHOLDS: MatchThresholds = MatchThresholds {
     accept: 0.95,
     margin: 0.05,
     candidate: 0.6,
+    version_matching: VersionMatching::Strict,
 };
 
 /// An audio file that is not referenced by the database.
@@ -202,7 +205,7 @@ pub async fn relocate_missing_tracks(
         map_concurrently(&missing, |(_, _, metadata)| {
             metadata
                 .is_matchable()
-                .then(|| index.find_same_version(metadata, thresholds))
+                .then(|| index.find(metadata, thresholds))
         })
     });
     let matched = missing
@@ -336,20 +339,9 @@ async fn find_missing_tracks(
         let Some(track) = MissingTrackRow::try_load(pool, id).await? else {
             continue;
         };
-        // Engine DJ uses the file name as title if the file has no title.
-        let title = track
-            .title
-            .as_deref()
-            .filter(|title| !title.trim().is_empty())
-            .map(Cow::Borrowed)
-            .or_else(|| {
-                track
-                    .filename
-                    .as_deref()
-                    .map(|file_name| Cow::Owned(file_stem(Path::new(file_name))))
-            });
         let metadata = track_metadata(
-            title.as_deref(),
+            track.title.as_deref(),
+            track.filename.as_deref().map(Path::new),
             track.artist.as_deref(),
             track.remixer.as_deref(),
             track.duration_secs(),
@@ -537,11 +529,6 @@ fn is_audio_file(path: &Path) -> bool {
         })
 }
 
-fn file_stem(path: &Path) -> String {
-    path.file_stem()
-        .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned())
-}
-
 /// Reads the size, tags, and properties of an audio file.
 fn read_file(file_path: &Path) -> anyhow::Result<(u64, TrackMetadata)> {
     let file = File::open(file_path).context("open file")?;
@@ -555,22 +542,15 @@ fn read_file(file_path: &Path) -> anyhow::Result<(u64, TrackMetadata)> {
     let tag = tagged_file
         .primary_tag()
         .or_else(|| tagged_file.first_tag());
-    let tag_string = |value: Option<&str>| {
-        value
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
-    };
-    let title = tag
-        .and_then(|tag| tag_string(tag.title().as_deref()))
-        // Engine DJ uses the file name as title if the file has no title.
-        .or_else(|| Some(file_stem(file_path)));
+    let tag_string = |value: Option<&str>| non_blank(value).map(ToOwned::to_owned);
+    let title = tag.and_then(|tag| tag_string(tag.title().as_deref()));
     let artist = tag.and_then(|tag| tag_string(tag.artist().as_deref()));
     let remixer = tag.and_then(|tag| tag_string(tag.get_string(ItemKey::Remixer)));
     let duration_secs =
         Some(tagged_file.properties().duration().as_secs_f64()).filter(|secs| *secs > 0.0);
     let metadata = track_metadata(
         title.as_deref(),
+        Some(file_path),
         artist.as_deref(),
         remixer.as_deref(),
         duration_secs,
@@ -638,7 +618,12 @@ async fn update_track_paths(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    use sqlx::SqlitePool;
 
     use super::{
         MissingTrack, RELOCATION_MATCH_THRESHOLDS, RelocatedTrack, RelocationFile,
@@ -775,6 +760,20 @@ mod tests {
         }
     }
 
+    async fn dry_run(pool: &SqlitePool, dir: &Path) -> Vec<RelocatedTrack> {
+        relocate_missing_tracks(
+            pool,
+            &TrackFileResolver::new(library_path(dir)),
+            dir,
+            &RELOCATION_MATCH_THRESHOLDS,
+            None,
+            true,
+        )
+        .await
+        .unwrap()
+        .tracks
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn relocate_only_to_same_version() {
         const TITLE: &str = "Everybody Wants to Rule the World";
@@ -797,17 +796,7 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-            let mut tracks = relocate_missing_tracks(
-                &pool,
-                &TrackFileResolver::new(library_path(&dir)),
-                &dir,
-                &RELOCATION_MATCH_THRESHOLDS,
-                None,
-                true,
-            )
-            .await
-            .unwrap()
-            .tracks;
+            let mut tracks = dry_run(&pool, &dir).await;
             assert_eq!(tracks.len(), 1);
             match tracks.remove(0).outcome {
                 RelocationOutcome::Relocated { file, .. } => Some(file.track_path),
@@ -896,19 +885,10 @@ mod tests {
                 ),
             )
             .await;
-            let summary = relocate_missing_tracks(
-                &pool,
-                &TrackFileResolver::new(library_path(&dir)),
-                &dir,
-                &RELOCATION_MATCH_THRESHOLDS,
-                None,
-                true,
-            )
-            .await
-            .unwrap();
+            let tracks = dry_run(&pool, &dir).await;
             assert!(
                 matches!(
-                    summary.tracks[..],
+                    tracks[..],
                     [RelocatedTrack {
                         outcome: RelocationOutcome::Relocated { .. },
                         ..

@@ -54,6 +54,21 @@ impl LocalLibrary {
             .map(|&index| self.tracks[index].track_ref)
     }
 
+    /// The keys of all tracks by their [`LocalTrack::ref_key()`].
+    ///
+    /// The key is `None` if multiple tracks share the same reference.
+    #[must_use]
+    pub(crate) fn keys_by_ref(&self) -> HashMap<String, Option<&str>> {
+        let mut keys_by_ref = HashMap::<String, Option<&str>>::new();
+        for track in &self.tracks {
+            keys_by_ref
+                .entry(LocalTrack::ref_key(&track.track_ref))
+                .and_modify(|key| *key = None)
+                .or_insert(Some(&track.key));
+        }
+        keys_by_ref
+    }
+
     /// Checks if the library contains a track with the given key.
     #[must_use]
     pub(crate) fn contains(&self, key: &str) -> bool {
@@ -87,6 +102,7 @@ impl LocalLibrary {
         let indexes = library_index.best_candidates(
             metadata,
             thresholds.min_relevant_score(),
+            thresholds.version_matching,
             MAX_ISRC_CANDIDATES,
         );
         let candidates = future::join_all(indexes.iter().map(|&index| async move {

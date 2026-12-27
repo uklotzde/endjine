@@ -8,7 +8,7 @@ use std::{cmp::Ordering, collections::HashSet};
 use itertools::Itertools as _;
 use strsim::sorensen_dice;
 
-use super::normalize::{normalize_title, parse_isrcs, split_artists};
+use super::normalize::{has_same_version_words, normalize_title, parse_isrcs, split_artists};
 
 /// Metadata of a track for matching.
 ///
@@ -17,6 +17,10 @@ use super::normalize::{normalize_title, parse_isrcs, split_artists};
 pub(crate) struct TrackMetadata {
     /// Normalized title without featured artists and ignored decorations.
     pub title: String,
+
+    /// The title without suffixes that lenient version matching tolerates,
+    /// if it contains any.
+    pub base_title: Option<String>,
 
     /// Normalized artist names, including featured artists from the title.
     pub artists: Vec<String>,
@@ -68,6 +72,7 @@ impl TrackMetadata {
             .collect();
         Self {
             title: title.title,
+            base_title: title.base_title,
             artists,
             duration_secs: duration_secs.filter(|secs| *secs > 0.0),
             isrcs: Vec::new(),
@@ -108,6 +113,11 @@ const MIN_ARTIST_SIMILARITY: f64 = 0.6;
 /// Score that is assigned to a mismatch.
 const MISMATCH_SCORE: f64 = 0.5;
 
+/// Reduction of the score of a match that ignores a suffix of a title.
+///
+/// Exceeds the default margin, i.e. the same version is preferred.
+const TOLERATED_VERSION_PENALTY: f64 = 0.06;
+
 /// Result of comparing two tracks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MatchScore {
@@ -140,7 +150,31 @@ impl MatchScore {
 #[cfg(test)]
 #[must_use]
 fn match_score(lhs: &TrackMetadata, rhs: &TrackMetadata) -> MatchScore {
-    match_score_at_least(lhs, rhs, f64::NEG_INFINITY).expect("any score")
+    match_score_at_least(lhs, rhs, f64::NEG_INFINITY, VersionWords::Distinguish).expect("any score")
+}
+
+/// How different words that distinguish versions of a track affect the score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VersionWords {
+    /// The titles don't match. Such a word, e.g. "live" or "instrumental",
+    /// hardly affects the similarity of long titles.
+    Distinguish,
+
+    /// Like [`VersionWords::Distinguish`], but suffixes like "Long Version" are
+    /// tolerated with a lower score.
+    Tolerate,
+
+    /// Only for preselecting candidates whose ISRC still needs to be read.
+    Ignore,
+}
+
+impl From<VersionMatching> for VersionWords {
+    fn from(from: VersionMatching) -> Self {
+        match from {
+            VersionMatching::Strict => Self::Distinguish,
+            VersionMatching::Lenient => Self::Tolerate,
+        }
+    }
 }
 
 /// Compares two tracks, but only if they reach a minimum score.
@@ -156,6 +190,7 @@ pub(crate) fn match_score_at_least(
     lhs: &TrackMetadata,
     rhs: &TrackMetadata,
     min_score: f64,
+    version_words: VersionWords,
 ) -> Option<MatchScore> {
     let duration_diff_secs = lhs
         .duration_secs
@@ -167,15 +202,18 @@ pub(crate) fn match_score_at_least(
     } else {
         // Mismatches are rejected before the expensive comparisons.
         let reject_mismatch = min_score > MISMATCH_SCORE;
-        let title_similarity = text_similarity(&lhs.title, &rhs.title);
-        let is_title_mismatch = title_similarity < MIN_TITLE_SIMILARITY
-            || has_conflicting_numbers(&lhs.title, &rhs.title);
+        let TitleComparison {
+            similarity: title_similarity,
+            is_mismatch: is_title_mismatch,
+            penalty,
+        } = compare_titles(lhs, rhs, version_words);
         if reject_mismatch && is_title_mismatch {
             return None;
         }
         let artist_similarity = artist_similarity(&lhs.artists, &rhs.artists);
         let mut score = (TITLE_WEIGHT * title_similarity + ARTIST_WEIGHT * artist_similarity)
-            / (TITLE_WEIGHT + ARTIST_WEIGHT);
+            / (TITLE_WEIGHT + ARTIST_WEIGHT)
+            - penalty;
         if is_title_mismatch || artist_similarity < MIN_ARTIST_SIMILARITY {
             score = score.min(MISMATCH_SCORE);
         }
@@ -186,6 +224,43 @@ pub(crate) fn match_score_at_least(
         isrc_match,
         duration_diff_secs,
     })
+}
+
+struct TitleComparison {
+    similarity: f64,
+    is_mismatch: bool,
+    /// Reduces the score.
+    penalty: f64,
+}
+
+fn compare_titles(
+    lhs: &TrackMetadata,
+    rhs: &TrackMetadata,
+    version_words: VersionWords,
+) -> TitleComparison {
+    let compare = |lhs: &str, rhs: &str, penalty| {
+        let similarity = text_similarity(lhs, rhs);
+        let is_mismatch = similarity < MIN_TITLE_SIMILARITY
+            || has_conflicting_numbers(lhs, rhs)
+            || (version_words != VersionWords::Ignore && !has_same_version_words(lhs, rhs));
+        TitleComparison {
+            similarity,
+            is_mismatch,
+            penalty,
+        }
+    };
+    let comparison = compare(&lhs.title, &rhs.title, 0.0);
+    if !comparison.is_mismatch
+        || version_words == VersionWords::Distinguish
+        || (lhs.base_title.is_none() && rhs.base_title.is_none())
+    {
+        return comparison;
+    }
+    compare(
+        lhs.base_title.as_ref().unwrap_or(&lhs.title),
+        rhs.base_title.as_ref().unwrap_or(&rhs.title),
+        TOLERATED_VERSION_PENALTY,
+    )
 }
 
 /// Checks if both titles contain numbers that are missing in the other title.
@@ -284,6 +359,19 @@ fn sorted_joined(names: &[String]) -> String {
     names.iter().sorted_unstable().join(" ")
 }
 
+/// How to match different versions of a track, e.g. "Song - Long Version" and "Song".
+///
+/// Irrelevant for tracks with a shared ISRC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VersionMatching {
+    /// Different versions don't match.
+    #[default]
+    Strict,
+
+    /// Additionally ignores the suffix "Long Version" with a lower score.
+    Lenient,
+}
+
 /// Thresholds for accepting a match.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MatchThresholds {
@@ -295,6 +383,8 @@ pub struct MatchThresholds {
 
     /// Minimum score of candidates that are reported for an ambiguous match.
     pub candidate: f64,
+
+    pub version_matching: VersionMatching,
 }
 
 impl MatchThresholds {
@@ -327,6 +417,7 @@ impl Default for MatchThresholds {
             accept: 0.85,
             margin: 0.05,
             candidate: 0.6,
+            version_matching: VersionMatching::Strict,
         }
     }
 }
@@ -398,7 +489,12 @@ pub(crate) fn select_best_match<'a>(
     thresholds: &MatchThresholds,
 ) -> MatchOutcome {
     select_best_scored(
-        score_candidates(track, candidates, thresholds.min_relevant_score()),
+        score_candidates(
+            track,
+            candidates,
+            thresholds.min_relevant_score(),
+            thresholds.version_matching,
+        ),
         thresholds,
     )
 }
@@ -411,12 +507,14 @@ pub(crate) fn score_candidates<'a>(
     track: &TrackMetadata,
     candidates: impl IntoIterator<Item = &'a TrackMetadata>,
     min_score: f64,
+    version_matching: VersionMatching,
 ) -> Vec<(usize, MatchScore)> {
     candidates
         .into_iter()
         .enumerate()
         .filter_map(|(index, candidate)| {
-            match_score_at_least(track, candidate, min_score).map(|score| (index, score))
+            match_score_at_least(track, candidate, min_score, version_matching.into())
+                .map(|score| (index, score))
         })
         .collect()
 }
@@ -548,7 +646,7 @@ mod tests {
                 let full = match_score(lhs, rhs);
                 for min_score in [0.0, 0.5, 0.6, 0.85, 1.0] {
                     assert_eq!(
-                        match_score_at_least(lhs, rhs, min_score),
+                        match_score_at_least(lhs, rhs, min_score, VersionWords::Distinguish),
                         (full.score >= min_score).then_some(full),
                         "{lhs:?} {rhs:?} {min_score}"
                     );
@@ -598,7 +696,8 @@ mod tests {
                                 score_candidates(
                                     track,
                                     candidates.iter().copied(),
-                                    f64::NEG_INFINITY
+                                    f64::NEG_INFINITY,
+                                    thresholds.version_matching,
                                 ),
                                 &thresholds
                             ),
@@ -675,6 +774,44 @@ mod tests {
     }
 
     #[test]
+    fn lenient_version_matching_tolerates_some_suffixes() {
+        let lenient = MatchThresholds {
+            version_matching: VersionMatching::Lenient,
+            ..Default::default()
+        };
+        let wanted = track("Song - Long Version", "Artist", Some(200.0));
+        let plain = track("Song", "Artist", Some(200.0));
+        for thresholds in [MatchThresholds::default(), lenient] {
+            let outcome = select_best_match(&wanted, [&plain], &thresholds);
+            assert_eq!(
+                matches!(outcome, MatchOutcome::Matched { .. }),
+                thresholds.version_matching == VersionMatching::Lenient,
+                "{outcome:?}"
+            );
+        }
+        // The same version is preferred.
+        let outcome = select_best_match(&wanted, [&plain, &wanted], &lenient);
+        assert!(
+            matches!(outcome, MatchOutcome::Matched { index: 1, .. }),
+            "{outcome:?}"
+        );
+        // Other versions still differ.
+        for title in ["Song (Live)", "Song (Extended Mix)"] {
+            assert_eq!(
+                select_best_match(&wanted, [&track(title, "Artist", None)], &lenient),
+                MatchOutcome::Unmatched,
+                "{title}"
+            );
+        }
+        // A different duration still needs to be confirmed.
+        let long = track("Song", "Artist", Some(300.0));
+        assert!(matches!(
+            select_best_match(&wanted, [&long], &lenient),
+            MatchOutcome::Ambiguous { .. }
+        ));
+    }
+
+    #[test]
     fn any_shared_isrc_matches_regardless_of_duration() {
         let remote = TrackMetadata::new(
             "One Night in Bangkok",
@@ -688,8 +825,21 @@ mod tests {
             Some(342.0),
         );
         let thresholds = MatchThresholds::default();
-        // A candidate for comparing the ISRC, regardless of the duration.
-        assert!(match_score_at_least(&remote, &local, thresholds.candidate).is_some());
+        // A candidate for comparing the ISRC, regardless of the version and duration.
+        assert!(
+            match_score_at_least(&remote, &local, thresholds.candidate, VersionWords::Ignore)
+                .is_some()
+        );
+        // Without an ISRC the versions differ.
+        assert!(
+            match_score_at_least(
+                &remote,
+                &local,
+                thresholds.candidate,
+                VersionWords::Distinguish
+            )
+            .is_none()
+        );
         let local = local.with_isrc(Some("DEGE91100015;FRR849913902;SEAYD8403110"));
         assert!(matches!(
             select_best_match(&remote, [&local], &thresholds),

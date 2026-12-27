@@ -189,7 +189,7 @@ async fn sync<R: RemotePlaylist>(
     // Plan the synchronization.
     let base = state
         .as_ref()
-        .map(|state| rekey_base(&state.base, mappings, &library));
+        .map(|state| rekey_base(state, mappings, &library));
     let plan = plan_sync(
         base.as_deref(),
         entries.local_items(),
@@ -239,6 +239,7 @@ async fn sync<R: RemotePlaylist>(
         Some(version),
         plan.merged,
     )
+    .with_local_refs(&library)
     .save(state_file)
     .context("save sync state")?;
     log::info!(

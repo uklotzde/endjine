@@ -128,7 +128,7 @@ pub use self::track::{
 )]
 mod track_matching;
 #[cfg(any(feature = "batch", feature = "playlist-sync"))]
-pub use self::track_matching::MatchThresholds;
+pub use self::track_matching::{MatchThresholds, VersionMatching};
 
 mod unix_timestamp;
 pub use self::unix_timestamp::UnixTimestamp;

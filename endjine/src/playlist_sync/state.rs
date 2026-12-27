@@ -5,7 +5,7 @@
 //! of a synchronized playlist.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
 
@@ -179,14 +179,7 @@ impl MappingStore {
     /// mapped tracks that are found by their key. An outdated mapping is removed
     /// if the new key of its track has already been mapped again.
     pub(crate) fn update_local_tracks(&mut self, library: &LocalLibrary) {
-        // `None` if multiple tracks share the same reference.
-        let mut keys_by_ref = HashMap::<String, Option<&str>>::new();
-        for track in library.tracks() {
-            keys_by_ref
-                .entry(LocalTrack::ref_key(&track.track_ref))
-                .and_modify(|key| *key = None)
-                .or_insert(Some(&track.key));
-        }
+        let keys_by_ref = library.keys_by_ref();
         let new_key = |mapping: &Mapping| {
             let local_ref = mapping.local_ref.as_deref()?;
             let key = keys_by_ref.get(local_ref).copied().flatten()?;
@@ -388,6 +381,12 @@ pub struct SyncState {
 
     /// The common sequence of paired tracks.
     pub base: Vec<PairKey>,
+
+    /// References of the local tracks in `base` by their key.
+    ///
+    /// The key changes when the file of a track is relocated.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub local_refs: BTreeMap<String, String>,
 }
 
 impl SyncState {
@@ -404,7 +403,22 @@ impl SyncState {
             remote_playlist,
             remote_version,
             base,
+            local_refs: BTreeMap::new(),
         }
+    }
+
+    /// Stores the references of the local tracks in the base.
+    #[must_use]
+    pub(crate) fn with_local_refs(mut self, library: &LocalLibrary) -> Self {
+        self.local_refs = self
+            .base
+            .iter()
+            .filter_map(|pair| {
+                let track_ref = library.track_ref(&pair.local)?;
+                Some((pair.local.clone(), LocalTrack::ref_key(&track_ref)))
+            })
+            .collect();
+        self
     }
 
     /// Loads the state from a file.

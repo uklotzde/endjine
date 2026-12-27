@@ -10,10 +10,10 @@ use clap::{Args, Subcommand, ValueEnum};
 use sqlx::SqlitePool;
 
 use endjine::{
-    LibraryPath, MatchThresholds,
+    LibraryPath, MatchThresholds, VersionMatching,
     playlist_sync::{
-        InitialSync, MappingStore, Side, SyncParams, SyncReport, UnpairedTrack, local_track_key,
-        update_mapped_local_tracks,
+        InitialSync, MappingStore, Side, SyncParams, SyncReport, UnpairedTrack, edit_mappings,
+        local_track_key,
     },
     spotify::{
         DEFAULT_REDIRECT_PORT, SpotifyClient, login as login_spotify, parse_spotify_id,
@@ -125,6 +125,23 @@ impl From<SideArg> for Side {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum VersionsArg {
+    /// Different versions don't match.
+    Strict,
+    /// Also ignore the suffix "Long Version".
+    Lenient,
+}
+
+impl From<VersionsArg> for VersionMatching {
+    fn from(from: VersionsArg) -> Self {
+        match from {
+            VersionsArg::Strict => Self::Strict,
+            VersionsArg::Lenient => Self::Lenient,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 struct SyncArgs {
     /// Path of the local playlist in the playlist hierarchy.
@@ -166,6 +183,10 @@ struct SyncArgs {
     /// Minimum score in the range [0, 1] for accepting a match automatically.
     #[arg(long, default_value_t = MatchThresholds::default().accept, value_parser = crate::parse_score)]
     min_score: f64,
+
+    /// How to match different versions of a track without a shared ISRC.
+    #[arg(long, value_enum, default_value_t = VersionsArg::Strict)]
+    versions: VersionsArg,
 
     /// File with the state of the last synchronization.
     ///
@@ -293,6 +314,7 @@ async fn sync(
         no_backup,
         no_search,
         min_score,
+        versions,
         state_file,
         report_file,
         music_dir,
@@ -310,7 +332,10 @@ async fn sync(
     let client = SpotifyClient::new(args.token_file()?)?;
 
     let backup_file_path = crate::backup_file_path(db_file_path, *dry_run, *no_backup)?;
-    let thresholds = MatchThresholds::default().with_accept(*min_score);
+    let thresholds = MatchThresholds {
+        version_matching: (*versions).into(),
+        ..MatchThresholds::default().with_accept(*min_score)
+    };
     let params = SyncParams {
         resolver: &resolver,
         local_playlist_path: playlist_path,
@@ -441,44 +466,45 @@ async fn map(
     let mapping_file = args.mapping_file()?;
     let mut mappings = MappingStore::load(&mapping_file).context("load mappings")?;
     // The given track might have been relocated since it has been mapped.
-    update_mapped_local_tracks(pool, &mut mappings).await?;
-    match (local.as_deref(), spotify.as_deref()) {
-        (Some(local), Some(spotify)) => {
-            ensure!(
-                !ignore && !unmap,
-                "--ignore and --unmap need a single track"
-            );
-            mappings.set_manual(local, spotify);
-            log::info!("Mapped local track \"{local}\" to {spotify}");
-        }
-        (Some(local), None) => {
-            if *ignore {
-                mappings.ignore_local(local);
-                log::info!("Ignoring local track \"{local}\"");
-            } else if *unmap {
-                if !mappings.remove_local(local) {
-                    log::info!("Local track \"{local}\" is not mapped");
-                }
-            } else {
-                bail!("specify the Spotify track, --ignore, or --unmap");
+    edit_mappings(pool, &mut mappings, |mappings| {
+        match (local.as_deref(), spotify.as_deref()) {
+            (Some(local), Some(spotify)) => {
+                ensure!(
+                    !ignore && !unmap,
+                    "--ignore and --unmap need a single track"
+                );
+                mappings.set_manual(local, spotify);
+                log::info!("Mapped local track \"{local}\" to {spotify}");
             }
-        }
-        (None, Some(spotify)) => {
-            if *ignore {
-                mappings.ignore_remote(spotify);
-                log::info!("Ignoring Spotify track {spotify}");
-            } else if *unmap {
-                if !mappings.remove_remote(spotify) {
-                    log::info!("Spotify track {spotify} is not mapped");
+            (Some(local), None) => {
+                if *ignore {
+                    mappings.ignore_local(local);
+                    log::info!("Ignoring local track \"{local}\"");
+                } else if *unmap {
+                    if !mappings.remove_local(local) {
+                        log::info!("Local track \"{local}\" is not mapped");
+                    }
+                } else {
+                    bail!("specify the Spotify track, --ignore, or --unmap");
                 }
-            } else {
-                bail!("specify the local track, --ignore, or --unmap");
             }
+            (None, Some(spotify)) => {
+                if *ignore {
+                    mappings.ignore_remote(spotify);
+                    log::info!("Ignoring Spotify track {spotify}");
+                } else if *unmap {
+                    if !mappings.remove_remote(spotify) {
+                        log::info!("Spotify track {spotify} is not mapped");
+                    }
+                } else {
+                    bail!("specify the local track, --ignore, or --unmap");
+                }
+            }
+            (None, None) => unreachable!("required by clap"),
         }
-        (None, None) => unreachable!("required by clap"),
-    }
-    // Store the reference of a new mapping.
-    update_mapped_local_tracks(pool, &mut mappings).await?;
+        Ok(())
+    })
+    .await?;
     mappings.save_if_modified(&mapping_file)?;
     Ok(())
 }

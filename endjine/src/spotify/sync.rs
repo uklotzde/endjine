@@ -288,11 +288,12 @@ fn search_queries(terms: &SearchTerms, metadata: &TrackMetadata) -> Vec<String> 
         .map(clean)
         .filter(|artist| !artist.is_empty());
     let normalized_title = clean(&metadata.title);
-    let mut queries = Vec::with_capacity(3);
+    let mut queries = Vec::with_capacity(4);
     if let Some(artist) = &artist {
         queries.push(format!("track:\"{title}\" artist:\"{artist}\""));
     }
-    for title in [title, normalized_title] {
+    let base_title = terms.base_title.as_deref().map_or_else(String::new, clean);
+    for title in [title, normalized_title, base_title] {
         if title.is_empty() {
             continue;
         }
@@ -441,6 +442,7 @@ mod tests {
         let terms = SearchTerms {
             title: title.to_owned(),
             artist: artist.map(ToOwned::to_owned),
+            base_title: None,
         };
         let metadata = TrackMetadata::new(title, artist, None, None);
         (terms, metadata)
@@ -452,6 +454,16 @@ mod tests {
         assert_eq!(search_queries(&terms, &metadata), Vec::<String>::new());
         let (terms, metadata) = search_terms("Title", None);
         assert_eq!(search_queries(&terms, &metadata), ["Title"]);
+    }
+
+    #[test]
+    fn search_queries_without_tolerated_suffix() {
+        let (mut terms, metadata) = search_terms("Song - Long Version", Some("Artist"));
+        terms.base_title.clone_from(&metadata.base_title);
+        assert_eq!(
+            search_queries(&terms, &metadata).last().map(String::as_str),
+            Some("song Artist")
+        );
     }
 
     #[test]

@@ -3,7 +3,10 @@
 
 //! Tracks of the local Engine DJ library for synchronization.
 
-use std::{collections::HashMap, path};
+use std::{
+    collections::HashMap,
+    path::{self, Path},
+};
 
 use futures_util::{TryStreamExt as _, future};
 use relative_path::RelativePath;
@@ -84,6 +87,10 @@ impl LocalTrack {
         format!("{TRACK_KEY_PREFIX}{db_uuid}:{id}")
     }
 
+    fn file_path(&self) -> Option<&Path> {
+        self.path.as_deref().map(Path::new)
+    }
+
     /// Metadata for matching.
     ///
     /// The remixer is appended to the title if it is not mentioned yet,
@@ -92,6 +99,7 @@ impl LocalTrack {
     pub(crate) fn metadata(&self, isrc: Option<&str>) -> TrackMetadata {
         track_metadata(
             self.title.as_deref(),
+            self.file_path(),
             self.artist.as_deref(),
             self.remixer.as_deref(),
             self.duration_secs(),
@@ -102,7 +110,11 @@ impl LocalTrack {
     /// The title including the remixer, if not already mentioned.
     #[must_use]
     pub(crate) fn full_title(&self) -> String {
-        full_title(self.title.as_deref(), self.remixer.as_deref())
+        full_title(
+            self.title.as_deref(),
+            self.file_path(),
+            self.remixer.as_deref(),
+        )
     }
 
     /// Summary for reports.
@@ -216,15 +228,18 @@ pub async fn local_track_key(
     bail!("track \"{path}\" not found in the library");
 }
 
-/// Updates the mappings of local tracks whose path has changed.
+/// Edits the mappings after updating those of local tracks whose path has changed.
 ///
 /// Also stores the references that are needed for finding the tracks
-/// after their path has changed.
-pub async fn update_mapped_local_tracks(
+/// after their path has changed, including those of new mappings.
+pub async fn edit_mappings(
     pool: &SqlitePool,
     mappings: &mut MappingStore,
-) -> sqlx::Result<()> {
+    edit: impl FnOnce(&mut MappingStore) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let library = LocalLibrary::new(load_local_tracks(pool).await?);
+    mappings.update_local_tracks(&library);
+    edit(mappings)?;
     mappings.update_local_tracks(&library);
     Ok(())
 }

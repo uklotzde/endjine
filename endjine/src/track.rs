@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context as _, bail, ensure};
@@ -307,13 +307,13 @@ impl TrackFileResolver {
             return import_track_file_path(&self.library_path, FilePath::import_path(file_path)?)
                 .map(Cow::into_owned);
         };
-        let path_in_music_dir = file_path
-            .strip_prefix(music_dir)
+        // Both paths might contain "..". Non-UTF-8 names are only
+        // supported within the music directory itself.
+        let path_in_music_dir = normalize_path(file_path)
+            .strip_prefix(normalize_path(music_dir))
             .ok()
             // Converts platform-specific separators, unlike `RelativePath::from_path()`.
             .and_then(|path| RelativePathBuf::from_path(path).ok())
-            .map(|path| path.normalize())
-            .or_else(|| strip_normalized_prefix(file_path, music_dir))
             .filter(|path| is_inside_dir(path))
             .with_context(|| {
                 format!(
@@ -326,12 +326,21 @@ impl TrackFileResolver {
     }
 }
 
-/// Strips the prefix after normalizing both paths, e.g. if one of them contains `..`.
-fn strip_normalized_prefix(path: &Path, prefix: &Path) -> Option<RelativePathBuf> {
-    let mut path = FilePath::import_path(path).ok()?;
-    let prefix = FilePath::import_path(prefix).ok()?;
-    (path.base() == prefix.base() && path.strip_relative_prefix(prefix.relative().as_ref()))
-        .then(|| path.into_relative().into_owned())
+/// Resolves all `.` and `..` components without accessing the file system.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => (),
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component);
+            }
+        }
+    }
+    normalized
 }
 
 /// Checks that a normalized path neither is empty nor escapes from

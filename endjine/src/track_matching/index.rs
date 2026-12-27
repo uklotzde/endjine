@@ -5,11 +5,9 @@
 
 use std::collections::HashMap;
 
-use super::{
-    matching::{
-        MatchOutcome, MatchThresholds, TrackMetadata, match_score_at_least, select_best_match,
-    },
-    normalize::has_same_version_words,
+use super::matching::{
+    MatchOutcome, MatchThresholds, TrackMetadata, VersionMatching, VersionWords,
+    match_score_at_least, select_best_match,
 };
 
 /// Words that occur in more tracks are not used for finding candidates,
@@ -97,13 +95,20 @@ impl MetadataIndex {
         &self,
         metadata: &TrackMetadata,
         min_score: f64,
+        version_matching: VersionMatching,
         max_count: usize,
     ) -> Vec<usize> {
+        // A shared ISRC matches regardless of the version.
+        let version_words = if metadata.isrcs.is_empty() {
+            version_matching.into()
+        } else {
+            VersionWords::Ignore
+        };
         let mut scored = self
             .candidate_indexes(metadata)
             .into_iter()
             .filter_map(|index| {
-                match_score_at_least(metadata, &self.metadata[index], min_score)
+                match_score_at_least(metadata, &self.metadata[index], min_score, version_words)
                     .map(|score| (index, score.score))
             })
             .collect::<Vec<_>>();
@@ -112,24 +117,18 @@ impl MetadataIndex {
         scored.into_iter().map(|(index, _)| index).collect()
     }
 
-    /// Finds the same version of a track by its metadata.
+    /// Finds a track by its metadata.
     ///
     /// Only the candidates by [`MetadataIndex::candidate_indexes()`]
     /// are compared. The indexes of the outcome refer to
     /// the indexed metadata.
-    ///
-    /// Tracks are ignored if only one of the titles contains a word like
-    /// "live" or "instrumental". Such a word hardly affects the similarity
-    /// of long titles.
     #[must_use]
-    pub(crate) fn find_same_version(
+    pub(crate) fn find(
         &self,
         metadata: &TrackMetadata,
         thresholds: &MatchThresholds,
     ) -> MatchOutcome {
-        let mut indexes = self.candidate_indexes(metadata);
-        indexes
-            .retain(|&index| has_same_version_words(&metadata.title, &self.metadata[index].title));
+        let indexes = self.candidate_indexes(metadata);
         select_best_match(
             metadata,
             indexes.iter().map(|&index| &self.metadata[index]),

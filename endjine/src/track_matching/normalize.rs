@@ -168,13 +168,18 @@ pub(crate) fn has_same_version_words(lhs: &str, rhs: &str) -> bool {
 /// Matched against the normalized contents of a bracketed or dash-separated
 /// title suffix.
 const IGNORED_TITLE_DECORATIONS: &[&str] = &[
+    "album version",
+    "clean",
+    "explicit",
+    "main",
+    "main version",
+    "mono",
     "original mix",
     "original version",
-    "album version",
+    "radio edit",
+    "radio version",
+    "single edit",
     "single version",
-    "explicit",
-    "clean",
-    "mono",
     "stereo",
 ];
 
@@ -185,11 +190,19 @@ const IGNORED_TITLE_DECORATION_PREFIXES: &[&str] = &["remaster", "from "];
 const IGNORED_TITLE_DECORATION_SUFFIXES: &[&str] =
     &["remaster", "remastered", "remastered version"];
 
+/// Title decorations that lenient version matching tolerates, all normalized.
+///
+/// Only those that usually don't denote a different arrangement of a track.
+const TOLERATED_TITLE_DECORATIONS: &[&str] = &["long version"];
+
 /// A title that has been prepared for matching.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct NormalizedTitle {
     /// The normalized title without ignored decorations and featured artists.
     pub title: String,
+
+    /// The title without [`TOLERATED_TITLE_DECORATIONS`], if it contains any.
+    pub base_title: Option<String>,
 
     /// Normalized names of featured artists that have been extracted from the title.
     pub featured_artists: Vec<String>,
@@ -203,6 +216,7 @@ pub(crate) struct NormalizedTitle {
 pub(crate) fn normalize_title(title: &str) -> NormalizedTitle {
     let mut featured_artists = Vec::new();
     let mut kept_parts = Vec::new();
+    let mut base_parts = Vec::new();
     for (part, is_decoration) in split_title_parts(title) {
         let lowercase = part.trim().to_lowercase();
         // Only decorations contain featured artists, a title might start
@@ -219,23 +233,38 @@ pub(crate) fn normalize_title(title: &str) -> NormalizedTitle {
             featured_artists.extend(split_artists(artists));
             continue;
         }
-        if is_decoration && is_ignored_decoration(&normalize_text(&lowercase)) {
-            continue;
+        if is_decoration {
+            let decoration = normalize_text(&lowercase);
+            if is_ignored_decoration(&decoration) {
+                continue;
+            }
+            if TOLERATED_TITLE_DECORATIONS.contains(&without_year(&decoration)) {
+                kept_parts.push(part);
+                continue;
+            }
         }
         kept_parts.push(part);
+        base_parts.push(part);
     }
+    let base_title =
+        (base_parts.len() < kept_parts.len()).then(|| normalize_text(&base_parts.join(" ")));
     NormalizedTitle {
         title: normalize_text(&kept_parts.join(" ")),
+        base_title,
         featured_artists: featured_artists.into_iter().unique().collect(),
     }
 }
 
-fn is_ignored_decoration(decoration: &str) -> bool {
-    // Skip a leading year, e.g. "2011 remaster".
-    let decoration = decoration
+/// Skips a leading year, e.g. "2011 remaster".
+fn without_year(decoration: &str) -> &str {
+    decoration
         .split_once(' ')
         .filter(|(first, _)| first.len() == 4 && first.chars().all(|c| c.is_ascii_digit()))
-        .map_or(decoration, |(_, rest)| rest);
+        .map_or(decoration, |(_, rest)| rest)
+}
+
+fn is_ignored_decoration(decoration: &str) -> bool {
+    let decoration = without_year(decoration);
     decoration.is_empty()
         || IGNORED_TITLE_DECORATIONS.contains(&decoration)
         || IGNORED_TITLE_DECORATION_PREFIXES
@@ -375,6 +404,7 @@ mod tests {
             normalize_title("Song (Original Mix)"),
             NormalizedTitle {
                 title: "song".into(),
+                base_title: None,
                 featured_artists: vec![],
             }
         );
@@ -394,6 +424,7 @@ mod tests {
             normalize_title("Song (feat. B & C) [Extended Mix]"),
             NormalizedTitle {
                 title: "song extended mix".into(),
+                base_title: None,
                 featured_artists: vec!["b".into(), "c".into()],
             }
         );
@@ -404,14 +435,35 @@ mod tests {
             normalize_title("With or Without You"),
             NormalizedTitle {
                 title: "with or without you".into(),
+                base_title: None,
                 featured_artists: vec![],
             }
         );
         assert_eq!(normalize_title("Song - With B").featured_artists, ["b"]);
-        assert_eq!(
-            normalize_title("A - B - Radio Edit").title,
-            "a b radio edit"
-        );
+        assert_eq!(normalize_title("A - B - Radio Edit").title, "a b");
+    }
+
+    #[test]
+    fn normalize_title_separates_tolerated_decorations() {
+        for (title, base_title) in [
+            ("Song - Long Version", Some("song")),
+            (
+                "Song (2011 Long Version) [XYZ Remix]",
+                Some("song xyz remix"),
+            ),
+            ("Song (Extended Mix)", None),
+            ("Song (Edit)", None),
+            // Always ignored.
+            ("Song - Radio Edit", None),
+            // Not a decoration.
+            ("Long Version", None),
+        ] {
+            assert_eq!(
+                normalize_title(title).base_title.as_deref(),
+                base_title,
+                "{title}"
+            );
+        }
     }
 
     #[test]
@@ -425,6 +477,7 @@ mod tests {
                 normalize_title(title),
                 NormalizedTitle {
                     title: normalized.into(),
+                    base_title: None,
                     featured_artists: vec![],
                 }
             );

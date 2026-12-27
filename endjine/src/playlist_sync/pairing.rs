@@ -19,8 +19,8 @@ use crate::{OriginTrackRef, TrackFileResolver};
 use super::{
     LocalLibrary, LocalPlaylistItem, LocalTrack, Mapping, MappingStatus, MappingStore,
     MatchOutcome, MatchThresholds, PairKey, ReportCandidate, ReportTrack, SideItem, SideKey,
-    SyncReport, TrackMetadata, UnpairedReason, UnpairedTrack, isrc::LocalIsrcs, load_local_tracks,
-    score_candidates, select_best_match, select_best_scored,
+    SyncReport, SyncState, TrackMetadata, UnpairedReason, UnpairedTrack, VersionMatching,
+    isrc::LocalIsrcs, load_local_tracks, score_candidates, select_best_match, select_best_scored,
 };
 
 /// Maximum number of concurrent searches of the remote service.
@@ -235,12 +235,25 @@ pub(crate) struct RemoteCandidate {
 pub(crate) struct SearchTerms {
     pub title: String,
     pub artist: Option<String>,
+
+    /// Normalized title without tolerated suffixes, if lenient version
+    /// matching also accepts it.
+    pub base_title: Option<String>,
 }
 
 impl SearchTerms {
     #[must_use]
-    pub(crate) fn new(track: &LocalTrack) -> Self {
+    pub(crate) fn new(
+        track: &LocalTrack,
+        metadata: &TrackMetadata,
+        version_matching: VersionMatching,
+    ) -> Self {
+        let base_title = match version_matching {
+            VersionMatching::Strict => None,
+            VersionMatching::Lenient => metadata.base_title.clone(),
+        };
         Self {
+            base_title,
             title: track.full_title().trim().to_owned(),
             artist: track
                 .artist
@@ -402,31 +415,60 @@ fn remove_outdated_mapping(mappings: &mut MappingStore, library: &LocalLibrary, 
 /// Updates the local keys of the base after pairing.
 ///
 /// The key of a local track changes when its file is relocated. A pair of
-/// the base whose local track no longer exists in the library adopts the
-/// new local key of its remote track. Otherwise it is dropped, because its
-/// absence does not indicate that the track has been removed from the local
-/// playlist. The remote track is then kept as an unpaired track.
+/// the base follows its track, which is identified by the stored reference,
+/// even if another track has taken over the old key.
+///
+/// A pair whose local track cannot be found adopts the new local key of
+/// its remote track. Otherwise it is dropped, because its absence does not
+/// indicate that the track has been removed from the local playlist. The
+/// remote track is then kept as an unpaired track.
 #[must_use]
 pub(crate) fn rekey_base(
-    base: &[PairKey],
+    state: &SyncState,
     mappings: &MappingStore,
     library: &LocalLibrary,
 ) -> Vec<PairKey> {
-    let existing_locals = base
+    let keys_by_ref = library.keys_by_ref();
+    let relocated_key = |local: &str| {
+        let local_ref = state.local_refs.get(local)?;
+        let key = keys_by_ref.get(local_ref).copied().flatten()?;
+        (key != local).then_some(key)
+    };
+    // Pairs with an up to date key take precedence.
+    let mut used_locals = state
+        .base
         .iter()
         .map(|pair| pair.local.as_str())
-        .filter(|local| library.contains(local))
+        .filter(|local| library.contains(local) && relocated_key(local).is_none())
         .collect::<HashSet<_>>();
-    base.iter()
-        .filter_map(|pair| {
-            if library.contains(&pair.local) {
+    let relocated = state
+        .base
+        .iter()
+        .map(|pair| relocated_key(&pair.local).filter(|key| used_locals.insert(key)))
+        .collect::<Vec<_>>();
+    state
+        .base
+        .iter()
+        .zip(relocated)
+        .filter_map(|(pair, relocated)| {
+            if let Some(key) = relocated {
+                log::info!(
+                    "Local track \"{old}\" has been relocated to \"{key}\"",
+                    old = pair.local
+                );
+                return Some(PairKey {
+                    local: key.to_owned(),
+                    remote: pair.remote.clone(),
+                });
+            }
+            if library.contains(&pair.local) && relocated_key(&pair.local).is_none() {
                 return Some(pair.clone());
             }
             let rekeyed = mappings
                 .find_by_remote(&pair.remote)
                 .and_then(Mapping::pair)
                 .filter(|pair| {
-                    library.contains(&pair.local) && !existing_locals.contains(pair.local.as_str())
+                    library.contains(&pair.local) && !used_locals.contains(pair.local.as_str())
                 });
             log::info!(
                 "Local track \"{old}\" is missing in the library, {new}",
@@ -464,6 +506,7 @@ fn match_within_playlists<K: SideKey>(
         .collect::<Vec<_>>();
     // Comparing all tracks is expensive and only needed once.
     let min_score = thresholds.min_relevant_score();
+    let version_matching = thresholds.version_matching;
     let mut unpaired = entries
         .local
         .iter()
@@ -477,6 +520,7 @@ fn match_within_playlists<K: SideKey>(
                 metadata,
                 candidates.iter().map(|(_, metadata)| *metadata),
                 min_score,
+                version_matching,
             );
             (!scored.is_empty()).then_some((entry.key.as_str(), scored))
         })
@@ -626,7 +670,11 @@ fn match_search_results(
 /// Collects the open local tracks that could be searched for.
 ///
 /// All other open entries are marked as unpaired.
-fn collect_searchable(entries: &mut [LocalEntry], isrcs: &LocalIsrcs<'_>) -> Vec<SearchedTrack> {
+fn collect_searchable(
+    entries: &mut [LocalEntry],
+    isrcs: &LocalIsrcs<'_>,
+    version_matching: VersionMatching,
+) -> Vec<SearchedTrack> {
     let mut searchable = Vec::new();
     for (position, entry) in entries.iter_mut().enumerate() {
         if !entry.status.is_open() {
@@ -646,7 +694,7 @@ fn collect_searchable(entries: &mut [LocalEntry], isrcs: &LocalIsrcs<'_>) -> Vec
             searchable.push(SearchedTrack {
                 position,
                 report,
-                terms: SearchTerms::new(track),
+                terms: SearchTerms::new(track, metadata, version_matching),
                 metadata: metadata.clone(),
             });
         } else {
@@ -703,7 +751,7 @@ async fn search_local_tracks<K, S>(
         thresholds, search, ..
     } = *params;
     let remote_name = S::SERVICE;
-    let searched = collect_searchable(&mut entries.local, isrcs);
+    let searched = collect_searchable(&mut entries.local, isrcs, thresholds.version_matching);
     let Some(search) = search else {
         for SearchedTrack {
             position, report, ..
@@ -947,6 +995,30 @@ mod tests {
         }
     }
 
+    fn sync_state(base: Vec<PairKey>) -> SyncState {
+        SyncState::new("local".to_owned(), "remote".to_owned(), None, base)
+    }
+
+    #[test]
+    fn base_follows_relocated_tracks() {
+        let before = LocalLibrary::new(vec![
+            local_track(1, "../a.mp3", "a"),
+            local_track(2, "../b.mp3", "b"),
+        ]);
+        let state = sync_state(vec![pair_key("../a.mp3", "ra"), pair_key("../b.mp3", "rb")])
+            .with_local_refs(&before);
+        // Another track has taken over the path of the first track.
+        let after = LocalLibrary::new(vec![
+            local_track(1, "../new/a.mp3", "a"),
+            local_track(2, "../b.mp3", "b"),
+            local_track(3, "../a.mp3", "c"),
+        ]);
+        assert_eq!(
+            rekey_base(&state, &MappingStore::default(), &after),
+            [pair_key("../new/a.mp3", "ra"), pair_key("../b.mp3", "rb")]
+        );
+    }
+
     /// Synchronizes with a base of a single pair and returns the new keys of both sides.
     async fn sync_with_base(
         library: &[LocalTrack],
@@ -954,10 +1026,10 @@ mod tests {
         mappings: &mut MappingStore,
         mut entries: Entries<String>,
     ) -> (Vec<String>, Vec<String>) {
-        let base = [pair_key("../old/a.mp3", "ra")];
+        let state = sync_state(vec![pair_key("../old/a.mp3", "ra")]);
         let library = pair(library, search, mappings, &mut entries).await;
         let plan = plan_sync(
-            Some(&rekey_base(&base, mappings, &library)),
+            Some(&rekey_base(&state, mappings, &library)),
             entries.local_items(),
             entries.remote_items(),
             InitialSync::default(),
