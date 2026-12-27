@@ -18,6 +18,21 @@ use anyhow::{Context as _, bail};
 /// as hidden files with this suffix.
 pub const TEMP_FILE_SUFFIX: &str = ".endjine-tmp";
 
+/// Who is allowed to access a new file.
+#[cfg(feature = "playlist-sync")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileAccess {
+    /// The default permissions of the system.
+    Default,
+
+    /// Only accessible by the owner, only supported on Unix.
+    #[cfg_attr(
+        not(feature = "spotify"),
+        expect(dead_code, reason = "only needed for access tokens")
+    )]
+    OwnerOnly,
+}
+
 /// Flushes all data of a file to the storage device.
 pub(crate) fn sync_file(path: &Path) -> anyhow::Result<()> {
     // Windows requires write access for flushing a file.
@@ -76,13 +91,13 @@ impl TempFile {
 
     /// Creates a file with the given contents next to the given file.
     ///
-    /// A `private` file is only accessible by the owner from the start,
-    /// i.e. before any contents have been written.
+    /// The access is restricted from the start, i.e. before any contents
+    /// have been written.
     #[cfg(feature = "playlist-sync")]
     pub(crate) fn write_beside(
         path: &Path,
         contents: &[u8],
-        private: bool,
+        access: FileAccess,
     ) -> anyhow::Result<Self> {
         use std::io::Write as _;
 
@@ -90,12 +105,15 @@ impl TempFile {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
-        if private {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
+        match access {
+            FileAccess::Default => (),
+            FileAccess::OwnerOnly => {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
         }
         #[cfg(not(unix))]
-        let _ = private;
+        let _ = access;
         let mut file = options.open(temp_file.path()).context("create file")?;
         file.write_all(contents).context("write file")?;
         Ok(temp_file)
