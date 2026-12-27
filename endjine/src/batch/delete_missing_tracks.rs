@@ -14,9 +14,9 @@ use crate::{
     Track, TrackFileResolver, TrackId,
     batch::{
         MissingTrack, TrackFileIssue, find_track_file_issues,
-        find_track_file_issues::{TrackFileChecker, is_nearest_dir_empty, try_load_missing_track},
+        find_track_file_issues::{MissingFile, TrackFileChecker, try_load_missing_track},
     },
-    database::begin_exclusive,
+    database::begin_exclusive_unless_dry_run,
 };
 
 /// A deleted track.
@@ -75,12 +75,7 @@ pub async fn delete_missing_tracks(
         "none of the {track_count} track file(s) exists in \"{root_dir}\", make sure that the volume with the music files is mounted",
         root_dir = resolver.root_dir().display()
     );
-    let mut tx = if dry_run {
-        // Deferred transaction that only acquires a shared lock for reading.
-        pool.begin().await?
-    } else {
-        begin_exclusive(pool, backup_file_path).await?
-    };
+    let mut tx = begin_exclusive_unless_dry_run(pool, backup_file_path, dry_run).await?;
     let mut deleted = Vec::with_capacity(missing_ids.len());
     // Tracks that would have been deleted in a dry run.
     let mut dry_run_deleted_ids = HashSet::new();
@@ -90,16 +85,19 @@ pub async fn delete_missing_tracks(
             continue;
         };
         let path = &missing.path;
-        // The file might have reappeared in the meantime.
-        let Some(file_path) = block_in_place(|| file_checker.find_missing_file(path)) else {
-            log::info!("Keeping track {id}, its file \"{path}\" is no longer missing");
-            continue;
-        };
-        if block_in_place(|| is_nearest_dir_empty(&file_path)) {
-            log::warn!(
-                "Keeping track {id}, its file \"{path}\" is missing in an empty directory that might be an unmounted volume"
-            );
-            continue;
+        match block_in_place(|| file_checker.find_missing_file(path)) {
+            MissingFile::Missing => (),
+            // The file might have reappeared in the meantime.
+            MissingFile::NotMissing => {
+                log::info!("Keeping track {id}, its file \"{path}\" is no longer missing");
+                continue;
+            }
+            MissingFile::MaybeUnmounted => {
+                log::warn!(
+                    "Keeping track {id}, its file \"{path}\" is missing in an empty directory that might be an unmounted volume"
+                );
+                continue;
+            }
         }
         // Playlist entries reference the track by its origin. Rows of
         // multiple origin databases might share the same reference.

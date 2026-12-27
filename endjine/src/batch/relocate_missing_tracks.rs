@@ -31,7 +31,7 @@ use crate::{
     batch::{
         MissingTrack,
         find_track_file_issues::{
-            find_missing_track_files, is_nearest_dir_empty, try_load_missing_track,
+            fetch_track_paths, find_missing_track_ids, try_load_missing_track,
         },
     },
     database::begin_exclusive,
@@ -173,17 +173,14 @@ pub async fn relocate_missing_tracks(
         .iter()
         .map(|(track, _, _)| track.id)
         .collect::<HashSet<_>>();
-    let referenced_paths = sqlx::query_as::<_, (TrackId, String)>(
-        r#"SELECT "id","path" FROM "Track" WHERE "path" IS NOT NULL"#,
-    )
-    .fetch(pool)
-    .try_filter_map(|(id, path)| {
-        future::ready(Ok(
-            (!missing_ids.contains(&id)).then(|| track_path_key(&path))
-        ))
-    })
-    .try_collect::<HashSet<_>>()
-    .await?;
+    let referenced_paths = fetch_track_paths(pool)
+        .try_filter_map(|(id, path)| {
+            future::ready(Ok(
+                (!missing_ids.contains(&id)).then(|| track_path_key(&path))
+            ))
+        })
+        .try_collect::<HashSet<_>>()
+        .await?;
     let FileScan {
         files,
         metadata,
@@ -295,19 +292,12 @@ async fn find_missing_tracks(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
 ) -> anyhow::Result<Vec<(MissingTrack, Option<u64>, TrackMetadata)>> {
-    let missing_files = find_missing_track_files(pool, resolver).await?;
-    let mut missing = Vec::with_capacity(missing_files.len());
-    for (id, file_path) in missing_files {
+    let missing_ids = find_missing_track_ids(pool, resolver).await?;
+    let mut missing = Vec::with_capacity(missing_ids.len());
+    for id in missing_ids {
         let Some((missing_track, track)) = try_load_missing_track(pool, id).await? else {
             continue;
         };
-        if block_in_place(|| is_nearest_dir_empty(&file_path)) {
-            log::warn!(
-                "Skipping track {id}, its file \"{path}\" is missing in an empty directory that might be an unmounted volume",
-                path = missing_track.path
-            );
-            continue;
-        }
         // Engine DJ uses the file name as title if the file has no title.
         let title = track.title.or_else(|| {
             track

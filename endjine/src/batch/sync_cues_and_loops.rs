@@ -9,14 +9,14 @@ use std::{
 };
 
 use anyhow::{Context as _, anyhow, ensure};
-use sqlx::{FromRow, SqliteConnection, SqliteExecutor, SqlitePool};
+use sqlx::{FromRow, SqliteExecutor, SqlitePool};
 use tokio::task::block_in_place;
 
 use super::map_concurrently;
 use crate::{
-    CuesAndLoops, FileWriteMode, PerformanceData, TrackFileResolver, TrackId,
-    database::begin_exclusive, decode_track_data_sample_rate, read_audio_file_comment,
-    update_audio_file_comment,
+    CuesAndLoops, CuesAndLoopsColumns, FileWriteMode, PerformanceData, TrackFileResolver, TrackId,
+    database::begin_exclusive_unless_dry_run, decode_track_data_sample_rate,
+    read_audio_file_comment, update_audio_file_comment,
 };
 
 /// Number of files that are read concurrently in advance.
@@ -153,6 +153,37 @@ impl SyncCuesAndLoopsSummary {
     }
 }
 
+/// Result of comparing the data in the database with the tags in the file.
+enum Prepared<U> {
+    /// Nothing needs to be modified.
+    Finished(Outcome),
+    /// Pending update.
+    Update(U),
+}
+
+/// Reads and compares the files of multiple tracks concurrently.
+///
+/// Tracks whose path cannot be resolved are only counted as failed. Blocks the
+/// current thread.
+fn prepare_chunk<'a, U: Send>(
+    rows: &'a [TrackRow],
+    resolver: &TrackFileResolver,
+    summary: &mut SyncCuesAndLoopsSummary,
+    prepare: impl Fn(&TrackRow, &Path) -> anyhow::Result<Prepared<U>> + Sync,
+) -> Vec<(&'a TrackRow, PathBuf, anyhow::Result<Prepared<U>>)> {
+    let files = rows
+        .iter()
+        .filter_map(|row| Some((row, summary.resolve_file_path(resolver, row)?)))
+        .collect::<Vec<_>>();
+    let prepared =
+        block_in_place(|| map_concurrently(&files, |(row, file_path)| prepare(row, file_path)));
+    files
+        .into_iter()
+        .zip(prepared)
+        .map(|((row, file_path), prepared)| (row, file_path, prepared))
+        .collect()
+}
+
 /// Ensures that the data could be written back losslessly into the database.
 ///
 /// Restoring from the tags is verified by [`CuesAndLoops::to_gigtags()`].
@@ -197,24 +228,17 @@ pub async fn export_cues_and_loops_to_file_tags(
         if is_aborted(abort, &mut summary) {
             break;
         }
-        let files = rows
-            .iter()
-            .filter_map(|row| Some((row, summary.resolve_file_path(resolver, row)?)))
-            .collect::<Vec<_>>();
         // Most files are usually up to date and only need to be read.
-        let prepared = block_in_place(|| {
-            map_concurrently(&files, |(row, file_path)| prepare_export(row, file_path))
-        });
-        for ((row, file_path), prepared) in files.iter().zip(prepared) {
+        for (row, file_path, prepared) in
+            prepare_chunk(rows, resolver, &mut summary, prepare_export)
+        {
             if is_aborted(abort, &mut summary) {
                 break 'chunks;
             }
             let result = prepared.and_then(|prepared| match prepared {
-                PreparedExport::Finished(outcome) => Ok(outcome),
-                PreparedExport::Update(_) if dry_run => Ok(Outcome::Updated),
-                PreparedExport::Update(update) => {
-                    block_in_place(|| update.write(file_path, write_mode))
-                }
+                Prepared::Finished(outcome) => Ok(outcome),
+                Prepared::Update(_) if dry_run => Ok(Outcome::Updated),
+                Prepared::Update(update) => block_in_place(|| update.write(&file_path, write_mode)),
             });
             if matches!(result, Ok(Outcome::Updated)) {
                 log::debug!(
@@ -223,7 +247,7 @@ pub async fn export_cues_and_loops_to_file_tags(
                     track_id = row.id
                 );
             }
-            summary.add(row.id, file_path, result);
+            summary.add(row.id, &file_path, result);
         }
     }
     Ok(summary)
@@ -252,19 +276,13 @@ impl CommentUpdate {
     }
 }
 
-enum PreparedExport {
-    /// The file does not need to be modified.
-    Finished(Outcome),
-    Update(CommentUpdate),
-}
-
 /// Checks if the comment of an audio file needs to be updated.
 ///
 /// Only reads the file.
-fn prepare_export(row: &TrackRow, file_path: &Path) -> anyhow::Result<PreparedExport> {
+fn prepare_export(row: &TrackRow, file_path: &Path) -> anyhow::Result<Prepared<CommentUpdate>> {
     let Some(cues_and_loops) = row.decode().context("decode database")? else {
         log::debug!("Skipping track {track_id}: Not analyzed", track_id = row.id);
-        return Ok(PreparedExport::Finished(Outcome::Skipped));
+        return Ok(Prepared::Finished(Outcome::Skipped));
     };
     verify_columns(&cues_and_loops)?;
     let update = CommentUpdate {
@@ -274,9 +292,9 @@ fn prepare_export(row: &TrackRow, file_path: &Path) -> anyhow::Result<PreparedEx
     let old_comment = read_audio_file_comment(file_path)?;
     let new_comment = update.new_comment(old_comment.as_deref())?;
     if old_comment.as_deref() == Some(new_comment.as_str()) {
-        Ok(PreparedExport::Finished(Outcome::Unchanged))
+        Ok(Prepared::Finished(Outcome::Unchanged))
     } else {
-        Ok(PreparedExport::Update(update))
+        Ok(Prepared::Update(update))
     }
 }
 
@@ -303,12 +321,7 @@ pub async fn restore_cues_and_loops_from_file_tags(
     dry_run: bool,
     abort: &AtomicBool,
 ) -> anyhow::Result<SyncCuesAndLoopsSummary> {
-    let mut tx = if dry_run {
-        // Deferred transaction that only acquires a shared lock for reading.
-        pool.begin().await?
-    } else {
-        begin_exclusive(pool, None).await?
-    };
+    let mut tx = begin_exclusive_unless_dry_run(pool, None, dry_run).await?;
     // All rows must be fetched in advance before modifying the database.
     let rows = TrackRow::fetch_all(&mut *tx).await?;
     let mut summary = SyncCuesAndLoopsSummary::default();
@@ -316,26 +329,27 @@ pub async fn restore_cues_and_loops_from_file_tags(
         if is_aborted(abort, &mut summary) {
             break;
         }
-        let files = rows
-            .iter()
-            .filter_map(|row| Some((row, summary.resolve_file_path(resolver, row)?)))
-            .collect::<Vec<_>>();
-        let prepared = block_in_place(|| {
-            map_concurrently(&files, |(row, file_path)| {
-                prepare_restore_track(row, file_path)
-            })
-        });
-        for ((row, file_path), prepared) in files.into_iter().zip(prepared) {
+        for (row, file_path, prepared) in
+            prepare_chunk(rows, resolver, &mut summary, prepare_restore)
+        {
             if is_aborted(abort, &mut summary) {
                 break 'chunks;
             }
             let result = match prepared {
-                Ok(Some(cues_and_loops)) => restore_track(&mut tx, row, &cues_and_loops, dry_run)
-                    .await
-                    .with_context(|| format!("update track {track_id}", track_id = row.id))?,
-                Ok(None) => Ok(Outcome::Skipped),
+                Ok(Prepared::Finished(outcome)) => Ok(outcome),
+                Ok(Prepared::Update(_)) if dry_run => Ok(Outcome::Updated),
+                Ok(Prepared::Update(columns)) => {
+                    PerformanceData::update_cues_and_loops(&mut *tx, row.id, &columns)
+                        .await
+                        .with_context(|| format!("update track {track_id}", track_id = row.id))?
+                        .then_some(Outcome::Updated)
+                        .ok_or_else(|| anyhow!("not found"))
+                }
                 Err(err) => Err(err),
             };
+            if matches!(result, Ok(Outcome::Updated)) {
+                log::debug!("Restored track {track_id}", track_id = row.id);
+            }
             summary.add(row.id, &file_path, result);
         }
     }
@@ -347,19 +361,22 @@ pub async fn restore_cues_and_loops_from_file_tags(
     Ok(summary)
 }
 
-/// Reads and decodes the tags from the file.
+/// Checks if the database needs to be updated from the tags in the file.
 ///
-/// Returns `Ok(None)` if the track should be skipped.
-fn prepare_restore_track(row: &TrackRow, file_path: &Path) -> anyhow::Result<Option<CuesAndLoops>> {
+/// Only reads the file.
+fn prepare_restore(
+    row: &TrackRow,
+    file_path: &Path,
+) -> anyhow::Result<Prepared<CuesAndLoopsColumns>> {
     let Some(comment) = read_audio_file_comment(file_path)? else {
         log::debug!("Skipping track {track_id}: No comment", track_id = row.id);
-        return Ok(None);
+        return Ok(Prepared::Finished(Outcome::Skipped));
     };
     let Some(cues_and_loops) =
         CuesAndLoops::from_gigtags_in_text(&comment).context("decode tags")?
     else {
         log::debug!("Skipping track {track_id}: No tags", track_id = row.id);
-        return Ok(None);
+        return Ok(Prepared::Finished(Outcome::Skipped));
     };
     if !row.is_analyzed() {
         log::warn!(
@@ -367,37 +384,14 @@ fn prepare_restore_track(row: &TrackRow, file_path: &Path) -> anyhow::Result<Opt
             track_id = row.id,
             file_path = file_path.display()
         );
-        return Ok(None);
+        return Ok(Prepared::Finished(Outcome::Skipped));
     }
-    Ok(Some(cues_and_loops))
-}
-
-/// Updates the database if the data differs.
-///
-/// Database errors are returned separately from errors that only affect this track.
-async fn restore_track(
-    connection: &mut SqliteConnection,
-    row: &TrackRow,
-    cues_and_loops: &CuesAndLoops,
-    dry_run: bool,
-) -> sqlx::Result<anyhow::Result<Outcome>> {
     // Overwrite undecodable data.
     let current = row.decode().ok().flatten();
-    if current.as_ref() == Some(cues_and_loops) {
-        return Ok(Ok(Outcome::Unchanged));
+    if current.as_ref() == Some(&cues_and_loops) {
+        return Ok(Prepared::Finished(Outcome::Unchanged));
     }
-    let columns = match cues_and_loops.encode() {
-        Ok(columns) => columns,
-        Err(err) => return Ok(Err(err)),
-    };
-    if !dry_run {
-        let updated = PerformanceData::update_cues_and_loops(connection, row.id, &columns).await?;
-        if !updated {
-            return Ok(Err(anyhow!("not found")));
-        }
-    }
-    log::debug!("Restored track {track_id}", track_id = row.id);
-    Ok(Ok(Outcome::Updated))
+    cues_and_loops.encode().map(Prepared::Update)
 }
 
 #[cfg(test)]
@@ -414,15 +408,8 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn export_only_outdated_files() {
-        let dir = TestDir::new("export");
-        fs::create_dir_all(dir.join("Music")).unwrap();
-        let file_path = dir.join("Music").join("a.flac");
-        fs::write(&file_path, flac_file(&["COMMENT=text"])).unwrap();
-        let resolver = TrackFileResolver::new(library_path(&dir));
-        let pool = empty_database().await;
-        let cues_and_loops = CuesAndLoops {
+    fn cues_and_loops() -> CuesAndLoops {
+        CuesAndLoops {
             quick_cues: vec![QuickCue::EMPTY; SLOT_COUNT],
             main_cue: MainCue {
                 adjusted_sample_offset: 1000.0,
@@ -431,7 +418,42 @@ mod tests {
             },
             loops: vec![Loop::EMPTY; SLOT_COUNT],
             active_on_load_loops: 0,
-        };
+        }
+    }
+
+    async fn insert_performance_data(
+        pool: &SqlitePool,
+        track_id: i64,
+        track_data: Option<&[u8]>,
+        columns: &CuesAndLoopsColumns,
+    ) {
+        let CuesAndLoopsColumns {
+            quick_cues,
+            loops,
+            active_on_load_loops,
+        } = columns;
+        sqlx::query(
+            r#"INSERT OR REPLACE INTO "PerformanceData" ("trackId","trackData","quickCues","loops","activeOnLoadLoops") VALUES (?1,?2,?3,?4,?5)"#,
+        )
+        .bind(track_id)
+        .bind(track_data)
+        .bind(quick_cues)
+        .bind(loops)
+        .bind(active_on_load_loops)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn export_only_outdated_files() {
+        let dir = TestDir::new("export");
+        fs::create_dir_all(dir.join("Music")).unwrap();
+        let file_path = dir.join("Music").join("a.flac");
+        fs::write(&file_path, flac_file(&["COMMENT=text"])).unwrap();
+        let resolver = TrackFileResolver::new(library_path(&dir));
+        let pool = empty_database().await;
+        let cues_and_loops = cues_and_loops();
         let columns = cues_and_loops.encode().unwrap();
         // Up to date after the first export, missing file, not analyzed.
         for (id, path, is_analyzed) in [
@@ -440,17 +462,7 @@ mod tests {
             (3, "../Music/b.flac", false),
         ] {
             insert_track(&pool, id, path).await;
-            sqlx::query(
-                r#"INSERT OR REPLACE INTO "PerformanceData" ("trackId","trackData","quickCues","loops","activeOnLoadLoops") VALUES (?1,?2,?3,?4,?5)"#,
-            )
-            .bind(id)
-            .bind(is_analyzed.then_some([0_u8].as_slice()))
-            .bind(&columns.quick_cues)
-            .bind(&columns.loops)
-            .bind(columns.active_on_load_loops)
-            .execute(&pool)
-            .await
-            .unwrap();
+            insert_performance_data(&pool, id, is_analyzed.then_some(&[0]), &columns).await;
         }
         let export = async |dry_run, abort| {
             export_cues_and_loops_to_file_tags(
@@ -493,16 +505,7 @@ mod tests {
         let dir = TestDir::new("restore");
         let resolver = TrackFileResolver::new(library_path(&dir));
         let pool = empty_database().await;
-        let mut cues_and_loops = CuesAndLoops {
-            quick_cues: vec![QuickCue::EMPTY; SLOT_COUNT],
-            main_cue: MainCue {
-                adjusted_sample_offset: 1000.0,
-                is_adjusted: true,
-                default_sample_offset: 0.0,
-            },
-            loops: vec![Loop::EMPTY; SLOT_COUNT],
-            active_on_load_loops: 0,
-        };
+        let mut cues_and_loops = cues_and_loops();
         let comment = cues_and_loops.update_gigtags_in_text("", None).unwrap();
         // The database differs from the tags.
         cues_and_loops.main_cue.adjusted_sample_offset = 2000.0;
@@ -514,17 +517,7 @@ mod tests {
             )
             .unwrap();
             insert_track(&pool, id, &format!("../{id}.flac")).await;
-            sqlx::query(
-                r#"INSERT OR REPLACE INTO "PerformanceData" ("trackId","trackData","quickCues","loops","activeOnLoadLoops") VALUES (?1,?2,?3,?4,?5)"#,
-            )
-            .bind(id)
-            .bind([0_u8].as_slice())
-            .bind(&columns.quick_cues)
-            .bind(&columns.loops)
-            .bind(columns.active_on_load_loops)
-            .execute(&pool)
-            .await
-            .unwrap();
+            insert_performance_data(&pool, id, Some(&[0]), &columns).await;
         }
         let restore = async || {
             restore_cues_and_loops_from_file_tags(&pool, &resolver, false, &AtomicBool::new(false))

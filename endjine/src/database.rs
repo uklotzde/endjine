@@ -76,6 +76,24 @@ pub(crate) async fn begin_exclusive(
         .context("lock the database for writing, make sure that Engine DJ is closed")
 }
 
+/// Begins a transaction for a batch operation.
+///
+/// The transaction is [exclusive](begin_exclusive()), except for a dry run
+/// that only reads the database and creates no backup.
+#[cfg(feature = "batch")]
+pub(crate) async fn begin_exclusive_unless_dry_run(
+    pool: &SqlitePool,
+    backup_file_path: Option<&Path>,
+    dry_run: bool,
+) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    if dry_run {
+        // Deferred transaction that only acquires a shared lock for reading.
+        Ok(pool.begin().await?)
+    } else {
+        begin_exclusive(pool, backup_file_path).await
+    }
+}
+
 /// A new timestamped file next to the database file.
 ///
 /// The timestamp only has a resolution of seconds. A numeric suffix is

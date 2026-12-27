@@ -45,27 +45,31 @@ pub fn find_track_file_issues<'a>(
     executor: impl SqliteExecutor<'a> + 'a,
     resolver: &'a TrackFileResolver,
 ) -> BoxStream<'a, sqlx::Result<TrackFileIssueItem>> {
-    sqlx::query_as::<_, (TrackId, String)>(
-        r#"SELECT "id","path" FROM "Track" WHERE "path" IS NOT NULL"#,
-    )
-    .fetch(executor)
-    .try_filter_map({
-        // Many tracks share the same parent directory.
-        let mut canonical_parent_paths = HashMap::new();
-        let checker = TrackFileChecker::new(resolver);
-        move |(db_id, db_path)| {
-            log::debug!("Checking path \"{db_path}\" of track {db_id}");
-            // Blocking file I/O operations.
-            let file_issue =
-                block_in_place(|| checker.find_issue(&mut canonical_parent_paths, &db_path));
-            future::ready(Ok(file_issue.map(|file_issue| TrackFileIssueItem {
-                db_id,
-                db_path,
-                file_issue,
-            })))
-        }
-    })
-    .boxed()
+    fetch_track_paths(executor)
+        .try_filter_map({
+            // Many tracks share the same parent directory.
+            let mut canonical_parent_paths = HashMap::new();
+            let checker = TrackFileChecker::new(resolver);
+            move |(db_id, db_path)| {
+                log::debug!("Checking path \"{db_path}\" of track {db_id}");
+                // Blocking file I/O operations.
+                let file_issue =
+                    block_in_place(|| checker.find_issue(&mut canonical_parent_paths, &db_path));
+                future::ready(Ok(file_issue.map(|file_issue| TrackFileIssueItem {
+                    db_id,
+                    db_path,
+                    file_issue,
+                })))
+            }
+        })
+        .boxed()
+}
+
+/// Fetches the paths of all tracks with a path.
+pub(crate) fn fetch_track_paths<'a>(
+    executor: impl SqliteExecutor<'a> + 'a,
+) -> BoxStream<'a, sqlx::Result<(TrackId, String)>> {
+    sqlx::query_as(r#"SELECT "id","path" FROM "Track" WHERE "path" IS NOT NULL"#).fetch(executor)
 }
 
 /// Finds all tracks whose file is missing.
@@ -75,21 +79,42 @@ pub fn find_track_file_issues<'a>(
 /// considered missing if the nearest existing ancestor directory is
 /// located inside of the [root directory](TrackFileResolver::root_dir).
 ///
-/// Returns the tracks with their file paths.
-pub(crate) async fn find_missing_track_files<'a>(
+/// Tracks that might be located on an unmounted volume are skipped.
+pub(crate) async fn find_missing_track_ids<'a>(
     executor: impl SqliteExecutor<'a> + 'a,
     resolver: &'a TrackFileResolver,
-) -> sqlx::Result<Vec<(TrackId, PathBuf)>> {
+) -> sqlx::Result<Vec<TrackId>> {
+    // Many tracks share the same parent directory.
+    let mut maybe_unmounted_parent_paths = HashMap::<PathBuf, bool>::new();
     find_track_file_issues(executor, resolver)
         .try_filter_map(|item| {
             let TrackFileIssueItem {
-                db_id, file_issue, ..
+                db_id,
+                db_path,
+                file_issue,
             } = item;
-            let missing = match file_issue {
-                TrackFileIssue::FileMissing { file_path } => Some((db_id, file_path)),
-                TrackFileIssue::PathUnresolved(_) | TrackFileIssue::FileError { .. } => None,
+            let file_path = match file_issue {
+                TrackFileIssue::FileMissing { file_path } => file_path,
+                TrackFileIssue::PathUnresolved(_) | TrackFileIssue::FileError { .. } => {
+                    return future::ready(Ok(None));
+                }
             };
-            future::ready(Ok(missing))
+            let parent_path = file_path.parent().unwrap_or(&file_path);
+            let maybe_unmounted = maybe_unmounted_parent_paths
+                .get(parent_path)
+                .copied()
+                .unwrap_or_else(|| {
+                    let maybe_unmounted = block_in_place(|| is_nearest_dir_empty(&file_path));
+                    maybe_unmounted_parent_paths.insert(parent_path.to_path_buf(), maybe_unmounted);
+                    maybe_unmounted
+                });
+            if maybe_unmounted {
+                log::warn!(
+                    "Skipping track {db_id}, its file \"{db_path}\" is missing in an empty directory that might be an unmounted volume"
+                );
+                return future::ready(Ok(None));
+            }
+            future::ready(Ok(Some(db_id)))
         })
         .try_collect()
         .await
@@ -129,6 +154,18 @@ pub(crate) async fn try_load_missing_track(
     Ok(Some((missing, track)))
 }
 
+/// Result of checking if the file of a track is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MissingFile {
+    /// The file exists, is inaccessible, or its path cannot be resolved.
+    NotMissing,
+
+    /// The file might be located on an unmounted volume.
+    MaybeUnmounted,
+
+    Missing,
+}
+
 /// Checks the files of tracks.
 pub(crate) struct TrackFileChecker<'a> {
     resolver: &'a TrackFileResolver,
@@ -145,16 +182,24 @@ impl<'a> TrackFileChecker<'a> {
         }
     }
 
-    /// Returns the file path of a track if the file is missing.
+    /// Checks if the file of a track is missing.
     ///
-    /// Same semantics as [`find_missing_track_files()`]. Blocking file I/O.
+    /// Same semantics as [`find_missing_track_ids()`]. Blocking file I/O.
     ///
     /// Parent directories are always checked again, because their volume
     /// might have been unmounted in the meantime.
-    pub(crate) fn find_missing_file(&self, db_path: &str) -> Option<PathBuf> {
+    pub(crate) fn find_missing_file(&self, db_path: &str) -> MissingFile {
         match self.find_issue(&mut HashMap::new(), db_path) {
-            Some(TrackFileIssue::FileMissing { file_path }) => Some(file_path),
-            _ => None,
+            Some(TrackFileIssue::FileMissing { file_path }) => {
+                if is_nearest_dir_empty(&file_path) {
+                    MissingFile::MaybeUnmounted
+                } else {
+                    MissingFile::Missing
+                }
+            }
+            Some(TrackFileIssue::PathUnresolved(_) | TrackFileIssue::FileError { .. }) | None => {
+                MissingFile::NotMissing
+            }
         }
     }
 
@@ -187,7 +232,7 @@ impl<'a> TrackFileChecker<'a> {
 ///
 /// The directory might be the mount point of an unmounted volume. Also
 /// returns `true` if the directory cannot be read. Blocking file I/O.
-pub(crate) fn is_nearest_dir_empty(file_path: &Path) -> bool {
+fn is_nearest_dir_empty(file_path: &Path) -> bool {
     file_path
         .ancestors()
         .skip(1)
