@@ -12,13 +12,14 @@ use futures_util::{
     stream::{BoxStream, FuturesOrdered},
 };
 use itertools::Itertools;
+use relative_path::RelativePath;
 use sqlx::{
     FromRow, SqliteConnection, SqliteExecutor, SqlitePool, sqlite::SqliteQueryResult,
     types::time::PrimitiveDateTime,
 };
 
 use crate::{
-    DbUuid, FilePath, LibraryPath, OriginTrackRef, Smartlist, Track, TrackId,
+    DbUuid, FilePath, OriginTrackRef, Smartlist, Track, TrackFileResolver, TrackId,
     import_track_file_path,
 };
 
@@ -367,16 +368,34 @@ impl Playlist {
     }
 }
 
+/// Determines the track path in the database of a file path.
+///
+/// Relative paths refer to the library directory.
+fn resolve_track_path<'p>(
+    resolver: &TrackFileResolver,
+    file_path: FilePath<'p>,
+) -> anyhow::Result<Cow<'p, RelativePath>> {
+    if file_path.is_relative() {
+        import_track_file_path(resolver.library_path(), file_path)
+    } else {
+        resolver.track_path(&file_path.to_path()).map(Cow::Owned)
+    }
+}
+
+/// Finds the tracks of files in the library.
+///
+/// Absolute file paths are converted by [`TrackFileResolver::track_path()`].
+/// Fails if any of the tracks is not found.
 pub async fn resolve_playlist_track_refs_from_file_paths<'p>(
     pool: &SqlitePool,
     local_db_uuid: DbUuid,
-    library_path: &LibraryPath,
+    resolver: &TrackFileResolver,
     track_paths: impl IntoIterator<Item = FilePath<'p>>,
 ) -> anyhow::Result<Vec<OriginTrackRef>> {
     let track_refs_fut = track_paths
         .into_iter()
         .map(|track_path| {
-            import_track_file_path(library_path, track_path.clone())
+            resolve_track_path(resolver, track_path.clone())
                 .map(|track_path| async move {
                     let track_ref = Track::find_ref_by_path(pool, &track_path)
                         .await
@@ -645,12 +664,19 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use futures_util::TryStreamExt as _;
 
-    use crate::test_db::{empty_database, execute};
+    use crate::{
+        DbUuid, FilePath, OriginTrackRef, TrackFileResolver, TrackId,
+        test_db::{empty_database, execute, insert_track},
+        tests::{library_path, root_path},
+    };
 
-    use super::{Playlist, PlaylistEntity, PlaylistId};
-    use crate::{DbUuid, OriginTrackRef, TrackId};
+    use super::{
+        Playlist, PlaylistEntity, PlaylistId, resolve_playlist_track_refs_from_file_paths,
+    };
 
     #[tokio::test]
     async fn replace_tracks_of_broken_lists() {
@@ -719,6 +745,34 @@ mod tests {
                 assert_eq!(count, track_refs.len() as u64, "{entries:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_track_refs_in_music_dir() {
+        let root_path = root_path();
+        let pool = empty_database().await;
+        insert_track(&pool, 1, "../Music/a.mp3").await;
+        let resolver = TrackFileResolver::new(library_path(&root_path.join("DJ")));
+        let resolve = async |resolver: &TrackFileResolver, path: &Path| {
+            resolve_playlist_track_refs_from_file_paths(
+                &pool,
+                DbUuid::nil(),
+                resolver,
+                [FilePath::import_path(path).unwrap()],
+            )
+            .await
+        };
+        let library_file = root_path.join("DJ").join("Music").join("a.mp3");
+        let mounted_file = root_path.join("mnt").join("a.mp3");
+        assert_eq!(resolve(&resolver, &library_file).await.unwrap().len(), 1);
+        assert!(resolve(&resolver, &mounted_file).await.is_err());
+
+        let resolver = resolver.with_music_dir(root_path.join("mnt"));
+        assert_eq!(resolve(&resolver, &mounted_file).await.unwrap().len(), 1);
+        assert!(resolve(&resolver, &library_file).await.is_err());
+        // Relative to the library.
+        let track_path = Path::new("../Music/a.mp3");
+        assert_eq!(resolve(&resolver, track_path).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

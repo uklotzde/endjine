@@ -12,8 +12,8 @@ use sqlx::{FromRow, SqliteConnection, SqliteExecutor, SqlitePool};
 use anyhow::{Context as _, bail};
 
 use crate::{
-    DbUuid, FilePath, LibraryPath, OriginTrackRef, PlaylistEntity, PlaylistId, Track, TrackId,
-    import_track_file_path, track::RELATIVE_TRACK_PATH_PREFIX,
+    DbUuid, OriginTrackRef, PlaylistEntity, PlaylistId, Track, TrackFileResolver, TrackId,
+    track::RELATIVE_TRACK_PATH_PREFIX,
 };
 
 use crate::track_matching::{TrackMetadata, full_title, track_metadata};
@@ -186,7 +186,7 @@ pub(crate) async fn load_local_tracks<'a>(
 /// a path in the database. Fails if the track is not found.
 pub async fn local_track_key(
     pool: &SqlitePool,
-    library_path: &LibraryPath,
+    resolver: &TrackFileResolver,
     track: &str,
 ) -> anyhow::Result<String> {
     if !LocalTrack::is_path_key(track) {
@@ -194,9 +194,7 @@ pub async fn local_track_key(
     }
     let context = || format!("import track file path \"{track}\"");
     let file_path = path::absolute(track).with_context(context)?;
-    let imported = FilePath::import_path(&file_path)
-        .map_err(Into::into)
-        .and_then(|file_path| import_track_file_path(library_path, file_path));
+    let imported = resolver.track_path(&file_path);
     if let Ok(path) = &imported
         && Track::find_ref_by_path(pool, path).await?.is_some()
     {
@@ -301,14 +299,14 @@ mod tests {
         // The library is located next to the current directory.
         let current_dir = std::env::current_dir().unwrap();
         let dir_name = current_dir.file_name().unwrap().to_str().unwrap();
-        let library_path = library_path(current_dir.parent().unwrap());
+        let resolver = TrackFileResolver::new(library_path(current_dir.parent().unwrap()));
         let file_key = format!("../{dir_name}/a.mp3");
         let pool = empty_database().await;
         insert_track(&pool, 1, &file_key).await;
         insert_track(&pool, 2, "../a.mp3").await;
         insert_track(&pool, 3, "../../b.mp3").await;
 
-        let key = async |track: &str| local_track_key(&pool, &library_path, track).await;
+        let key = async |track: &str| local_track_key(&pool, &resolver, track).await;
         for file in [
             "a.mp3",
             "./a.mp3",
@@ -324,5 +322,16 @@ mod tests {
         assert_eq!(key("uri:x").await.unwrap(), "uri:x");
         assert!(key("b.mp3").await.is_err());
         assert!(key("../b.mp3").await.is_err());
+
+        // Overridden music directory.
+        let music_dir = current_dir.join("mnt");
+        insert_track(&pool, 4, "../Music/c.mp3").await;
+        let resolver = resolver.clone().with_music_dir(music_dir.clone());
+        for track in [music_dir.join("c.mp3").to_str().unwrap(), "../Music/c.mp3"] {
+            assert_eq!(
+                local_track_key(&pool, &resolver, track).await.unwrap(),
+                "../Music/c.mp3"
+            );
+        }
     }
 }

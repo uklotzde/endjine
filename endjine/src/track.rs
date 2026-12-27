@@ -313,6 +313,7 @@ impl TrackFileResolver {
             // Converts platform-specific separators, unlike `RelativePath::from_path()`.
             .and_then(|path| RelativePathBuf::from_path(path).ok())
             .map(|path| path.normalize())
+            .or_else(|| strip_normalized_prefix(file_path, music_dir))
             .filter(|path| is_inside_dir(path))
             .with_context(|| {
                 format!(
@@ -323,6 +324,14 @@ impl TrackFileResolver {
             })?;
         Ok(self.music_dir_prefix.join_normalized(path_in_music_dir))
     }
+}
+
+/// Strips the prefix after normalizing both paths, e.g. if one of them contains `..`.
+fn strip_normalized_prefix(path: &Path, prefix: &Path) -> Option<RelativePathBuf> {
+    let mut path = FilePath::import_path(path).ok()?;
+    let prefix = FilePath::import_path(prefix).ok()?;
+    (path.base() == prefix.base() && path.strip_relative_prefix(prefix.relative().as_ref()))
+        .then(|| path.into_relative().into_owned())
 }
 
 /// Checks that a normalized path neither is empty nor escapes from
@@ -477,6 +486,13 @@ mod tests {
             file_path
         );
         assert!(resolver.track_path(&music_dir).is_err());
+
+        // Not normalized.
+        let resolver = resolver.with_music_dir(root_path.join("DJ").join("..").join("Other"));
+        assert_eq!(
+            resolver.track_path(&file_path).unwrap(),
+            "../Music/Tracks/a/b.mp3"
+        );
         assert!(
             resolver
                 .track_path(&root_path.join("DJ").join("Music").join("b.mp3"))

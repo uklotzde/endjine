@@ -277,6 +277,9 @@ struct ImportPlaylistArgs {
     /// Optional. Defaults to "append" (non-destructive).
     #[arg(long)]
     mode: Option<ImportPlaylistMode>,
+
+    #[command(flatten)]
+    music_dir: MusicDirArgs,
 }
 
 /// Parses paths that are relative to the current directory.
@@ -388,7 +391,7 @@ async fn run_library_command(db_file_path: &Path, command: LibraryCommand) -> an
             album_art_purge_images(&pool, dry_run).await?;
         }
         LibraryCommand::ImportPlaylist(args) => {
-            import_playlist(&pool, *info.uuid(), &library_path, args).await?;
+            import_playlist(&pool, *info.uuid(), library_path, args).await?;
         }
         LibraryCommand::Housekeeping(DryRunArgs { dry_run }) => {
             housekeeping(&pool, dry_run).await?;
@@ -955,7 +958,7 @@ fn default_playlist_path(m3u_file: &Path) -> Option<&str> {
 async fn import_playlist(
     pool: &SqlitePool,
     local_db_uuid: DbUuid,
-    library_path: &LibraryPath,
+    library_path: LibraryPath,
     args: ImportPlaylistArgs,
 ) -> anyhow::Result<()> {
     let ImportPlaylistArgs {
@@ -964,7 +967,9 @@ async fn import_playlist(
         mode,
         m3u_file,
         m3u_base_path,
+        music_dir,
     } = args;
+    let resolver = music_dir.track_file_resolver(library_path)?;
     let mode = mode.unwrap_or_default();
     let Some(playlist_path) = playlist_path.map(Cow::Owned).or_else(|| {
         m3u_file
@@ -987,7 +992,7 @@ async fn import_playlist(
         import_playlist_from_track_file_paths(
             pool,
             local_db_uuid,
-            library_path,
+            &resolver,
             &playlist_path,
             mode,
             track_file_paths,
@@ -1005,7 +1010,7 @@ async fn import_playlist(
 async fn import_playlist_from_track_file_paths(
     pool: &SqlitePool,
     local_db_uuid: DbUuid,
-    library_path: &LibraryPath,
+    resolver: &TrackFileResolver,
     playlist_path: &str,
     mode: ImportPlaylistMode,
     track_file_paths: impl IntoIterator<Item = FilePath<'_>>,
@@ -1014,7 +1019,7 @@ async fn import_playlist_from_track_file_paths(
     let track_refs = resolve_playlist_track_refs_from_file_paths(
         pool,
         local_db_uuid,
-        library_path,
+        resolver,
         track_file_paths,
     )
     .await

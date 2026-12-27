@@ -207,6 +207,9 @@ struct MapArgs {
     /// Remove the mapping of the given track.
     #[arg(long)]
     unmap: bool,
+
+    #[command(flatten)]
+    music_dir: MusicDirArgs,
 }
 
 fn data_dir() -> anyhow::Result<PathBuf> {
@@ -268,7 +271,7 @@ pub(crate) async fn run(db_file_path: &Path, args: &SpotifyArgs) -> anyhow::Resu
                 info: _,
                 path,
             } = open_library(db_file_path).await?;
-            map(&pool, &path, args, map_args).await
+            map(&pool, path, args, map_args).await
         }
     }
 }
@@ -413,7 +416,7 @@ fn log_report(report: &SyncReport) {
 
 async fn map(
     pool: &SqlitePool,
-    library_path: &LibraryPath,
+    library_path: LibraryPath,
     args: &SpotifyArgs,
     map_args: &MapArgs,
 ) -> anyhow::Result<()> {
@@ -422,9 +425,11 @@ async fn map(
         spotify,
         ignore,
         unmap,
+        music_dir,
     } = map_args;
+    let resolver = music_dir.track_file_resolver(library_path)?;
     let local = if let Some(local) = local {
-        Some(local_track_key(pool, library_path, local).await?)
+        Some(local_track_key(pool, &resolver, local).await?)
     } else {
         None
     };

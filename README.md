@@ -53,6 +53,7 @@ cargo run -p endjine-cli --features spotify -- spotify --help
    database is locked while applying them, which fails if another application is accessing it.
 4. Tracks without a counterpart on the other side remain in place and are listed in the report. Pair
    them with `endjine spotify map --local <file> --spotify <URL>` or exclude them with `--ignore`.
+   Both commands need the same `--music-dir`, if any.
 
 Subsequent synchronizations merge the additions, removals, and reordering of both sides since the
 previous synchronization. The source-independent parts are available with the feature
