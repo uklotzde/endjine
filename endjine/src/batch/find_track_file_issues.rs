@@ -8,11 +8,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use anyhow::Context as _;
 use futures_util::{StreamExt as _, TryStreamExt as _, stream::BoxStream};
-use sqlx::SqliteExecutor;
+use sqlx::{FromRow, SqliteExecutor};
 use tokio::task::block_in_place;
 
-use crate::{Track, TrackFileResolver, TrackId};
+use crate::{DbUuid, OriginTrackRef, TrackFileResolver, TrackId};
 
 #[derive(Debug)]
 pub enum TrackFileIssue {
@@ -132,26 +133,79 @@ pub struct MissingTrack {
     pub title: Option<String>,
 }
 
-/// Loads a missing track.
+/// Columns of a missing track that are needed for relocating or deleting it.
 ///
-/// Returns `None` if the track has been deleted concurrently or has no path.
-pub(crate) async fn try_load_missing_track(
-    executor: impl SqliteExecutor<'_>,
-    id: TrackId,
-) -> sqlx::Result<Option<(MissingTrack, Track)>> {
-    let Some(track) = Track::try_load(executor, id).await? else {
-        return Ok(None);
-    };
-    let Some(path) = track.path.clone() else {
-        return Ok(None);
-    };
-    let missing = MissingTrack {
-        id,
-        path,
-        artist: track.artist.clone(),
-        title: track.title.clone(),
-    };
-    Ok(Some((missing, track)))
+/// Subset of [`crate::Track`]. Unexpected values in other columns must not
+/// prevent processing the track.
+#[derive(Debug, Clone, FromRow)]
+#[sqlx(rename_all = "camelCase")]
+pub(crate) struct MissingTrackRow {
+    pub id: TrackId,
+    pub path: String,
+    pub filename: Option<String>,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub remixer: Option<String>,
+    length: Option<i64>,
+    file_bytes: Option<i64>,
+    origin_database_uuid: DbUuid,
+    origin_track_id: TrackId,
+}
+
+impl MissingTrackRow {
+    /// Loads a missing track.
+    ///
+    /// Returns `None` if the track has been deleted concurrently or has no path.
+    pub(crate) async fn try_load(
+        executor: impl SqliteExecutor<'_>,
+        id: TrackId,
+    ) -> anyhow::Result<Option<Self>> {
+        sqlx::query_as(
+            r#"SELECT "id","path","filename","title","artist","remixer","length","fileBytes","originDatabaseUuid","originTrackId" FROM "Track" WHERE "id"=?1 AND "path" IS NOT NULL"#,
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+        .with_context(|| format!("load track {id}"))
+    }
+
+    /// Duration in seconds, if valid.
+    pub(crate) fn duration_secs(&self) -> Option<f64> {
+        #[expect(clippy::cast_precision_loss, reason = "durations are small")]
+        self.length
+            .filter(|length| *length > 0)
+            .map(|length| length as f64)
+    }
+
+    /// Stored file size, if valid.
+    pub(crate) fn file_bytes(&self) -> Option<u64> {
+        self.file_bytes
+            .and_then(|file_bytes| u64::try_from(file_bytes).ok())
+    }
+
+    /// Reference of playlist entries.
+    pub(crate) const fn origin(&self) -> OriginTrackRef {
+        OriginTrackRef {
+            id: self.origin_track_id,
+            db_uuid: self.origin_database_uuid,
+        }
+    }
+
+    pub(crate) fn into_missing_track(self) -> MissingTrack {
+        let Self {
+            id,
+            path,
+            title,
+            artist,
+            ..
+        } = self;
+        MissingTrack {
+            id,
+            path,
+            artist,
+            title,
+        }
+    }
 }
 
 /// Result of checking if the file of a track is missing.

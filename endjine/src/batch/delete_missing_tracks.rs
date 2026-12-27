@@ -11,10 +11,10 @@ use sqlx::{SqliteConnection, SqlitePool};
 use tokio::task::block_in_place;
 
 use crate::{
-    Track, TrackFileResolver, TrackId,
+    TrackFileResolver, TrackId,
     batch::{
         MissingTrack, TrackFileIssue, find_track_file_issues,
-        find_track_file_issues::{MissingFile, TrackFileChecker, try_load_missing_track},
+        find_track_file_issues::{MissingFile, MissingTrackRow, TrackFileChecker},
     },
     database::begin_exclusive_unless_dry_run,
 };
@@ -81,10 +81,10 @@ pub async fn delete_missing_tracks(
     let mut dry_run_deleted_ids = HashSet::new();
     let file_checker = TrackFileChecker::new(resolver);
     for id in missing_ids {
-        let Some((missing, track)) = try_load_missing_track(&mut *tx, id).await? else {
+        let Some(track) = MissingTrackRow::try_load(&mut *tx, id).await? else {
             continue;
         };
-        let path = &missing.path;
+        let path = &track.path;
         match block_in_place(|| file_checker.find_missing_file(path)) {
             MissingFile::Missing => (),
             // The file might have reappeared in the meantime.
@@ -107,10 +107,10 @@ pub async fn delete_missing_tracks(
             dry_run_deleted_ids.insert(id);
             playlist_entry_count
         } else {
-            delete_track(&mut tx, &track, path).await?
+            delete_track(&mut tx, &track).await?
         };
         deleted.push(DeletedTrack {
-            track: missing,
+            track: track.into_missing_track(),
             playlist_entry_count,
         });
     }
@@ -125,12 +125,13 @@ pub async fn delete_missing_tracks(
 /// Deletes a track and its playlist entries.
 ///
 /// Returns the number of deleted playlist entries.
-async fn delete_track(tx: &mut SqliteConnection, track: &Track, path: &str) -> anyhow::Result<u64> {
+async fn delete_track(tx: &mut SqliteConnection, track: &MissingTrackRow) -> anyhow::Result<u64> {
     let id = track.id;
+    let origin = track.origin();
     // Restricting the playlist allows to use the index instead of scanning all entries.
     let playlist_entry_count = sqlx::query(r#"DELETE FROM "PlaylistEntity" WHERE "listId" IN (SELECT "id" FROM "Playlist") AND "databaseUuid"=?1 AND "trackId"=?2 AND NOT EXISTS (SELECT 1 FROM "Track" WHERE "originDatabaseUuid"=?1 AND "originTrackId"=?2 AND "id"<>?3)"#)
-        .bind(track.origin_database_uuid)
-        .bind(track.origin_track_id)
+        .bind(origin.db_uuid)
+        .bind(origin.id)
         .bind(id)
         .execute(&mut *tx)
         .await
@@ -138,7 +139,7 @@ async fn delete_track(tx: &mut SqliteConnection, track: &Track, path: &str) -> a
         .rows_affected();
     let result = sqlx::query(r#"DELETE FROM "Track" WHERE "id"=?1 AND "path"=?2"#)
         .bind(id)
-        .bind(path)
+        .bind(&track.path)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("delete track {id}"))?;
@@ -155,15 +156,16 @@ async fn delete_track(tx: &mut SqliteConnection, track: &Track, path: &str) -> a
 /// the tracks that would have been deleted before.
 async fn count_playlist_entries_dry_run(
     tx: &mut SqliteConnection,
-    track: &Track,
+    track: &MissingTrackRow,
     deleted_ids: &HashSet<TrackId>,
 ) -> anyhow::Result<u64> {
     let id = track.id;
+    let origin = track.origin();
     let other_ids = sqlx::query_scalar::<_, TrackId>(
         r#"SELECT "id" FROM "Track" WHERE "originDatabaseUuid"=?1 AND "originTrackId"=?2 AND "id"<>?3"#,
     )
-    .bind(track.origin_database_uuid)
-    .bind(track.origin_track_id)
+    .bind(origin.db_uuid)
+    .bind(origin.id)
     .bind(id)
     .fetch_all(&mut *tx)
     .await
@@ -177,8 +179,8 @@ async fn count_playlist_entries_dry_run(
     sqlx::query_scalar::<_, u64>(
         r#"SELECT COUNT(*) FROM "PlaylistEntity" WHERE "listId" IN (SELECT "id" FROM "Playlist") AND "databaseUuid"=?1 AND "trackId"=?2"#,
     )
-    .bind(track.origin_database_uuid)
-    .bind(track.origin_track_id)
+    .bind(origin.db_uuid)
+    .bind(origin.id)
     .fetch_one(&mut *tx)
     .await
     .with_context(|| format!("count playlist entries of track {id}"))
@@ -189,7 +191,7 @@ mod tests {
     use std::fs;
 
     use crate::{
-        test_db::{empty_database, insert_track},
+        test_db::{empty_database, execute, insert_track},
         test_dir::TestDir,
         tests::library_path,
     };
@@ -252,5 +254,22 @@ mod tests {
             delete(&pool, &resolver).await.unwrap(),
             [3, 4].map(TrackId::new)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_tracks_with_unexpected_values() {
+        let dir = TestDir::new("delete-unexpected");
+        fs::create_dir_all(dir.join("Music")).unwrap();
+        fs::write(dir.join("Music").join("a.mp3"), b"").unwrap();
+        let resolver = TrackFileResolver::new(library_path(&dir));
+        let pool = empty_database().await;
+        insert_track(&pool, 1, "../Music/a.mp3").await;
+        insert_track(&pool, 2, "../Music/b.mp3").await;
+        execute(
+            &pool,
+            r#"UPDATE "Track" SET "dateCreated"=NULL,"dateAdded"=NULL,"length"=-1,"fileBytes"=-1,"key"=-1"#,
+        )
+        .await;
+        assert_eq!(delete(&pool, &resolver).await.unwrap(), [TrackId::new(2)]);
     }
 }

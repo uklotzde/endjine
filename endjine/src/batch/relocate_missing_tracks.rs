@@ -5,6 +5,7 @@
 //! audio files that are not referenced by the database yet.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fs::{self, File},
     future,
@@ -30,9 +31,7 @@ use crate::{
     audio_file_comment::relaxed_parse_options,
     batch::{
         MissingTrack,
-        find_track_file_issues::{
-            fetch_track_paths, find_missing_track_ids, try_load_missing_track,
-        },
+        find_track_file_issues::{MissingTrackRow, fetch_track_paths, find_missing_track_ids},
     },
     database::begin_exclusive,
     track_matching::{MatchOutcome, MatchThresholds, MetadataIndex, TrackMetadata, track_metadata},
@@ -334,24 +333,29 @@ async fn find_missing_tracks(
     let missing_ids = find_missing_track_ids(pool, resolver).await?;
     let mut missing = Vec::with_capacity(missing_ids.len());
     for id in missing_ids {
-        let Some((missing_track, track)) = try_load_missing_track(pool, id).await? else {
+        let Some(track) = MissingTrackRow::try_load(pool, id).await? else {
             continue;
         };
         // Engine DJ uses the file name as title if the file has no title.
-        let title = track.title.or_else(|| {
-            track
-                .filename
-                .as_deref()
-                .map(|file_name| file_stem(Path::new(file_name)))
-        });
-        #[expect(clippy::cast_precision_loss, reason = "durations are small")]
+        let title = track
+            .title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+            .map(Cow::Borrowed)
+            .or_else(|| {
+                track
+                    .filename
+                    .as_deref()
+                    .map(|file_name| Cow::Owned(file_stem(Path::new(file_name))))
+            });
         let metadata = track_metadata(
             title.as_deref(),
             track.artist.as_deref(),
             track.remixer.as_deref(),
-            track.length.map(|length| length as f64),
+            track.duration_secs(),
         );
-        missing.push((missing_track, track.file_bytes, metadata));
+        let file_bytes = track.file_bytes();
+        missing.push((track.into_missing_track(), file_bytes, metadata));
     }
     Ok(missing)
 }
@@ -869,6 +873,49 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(paths, ["../Music/Artist/a.flac", "../Music/Artist/b.flac"]);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn match_file_name_if_title_is_blank() {
+        let dir = TestDir::new("blank-title");
+        fs::create_dir_all(dir.join("Music").join("New")).unwrap();
+        fs::write(
+            dir.join("Music").join("New").join("Song.flac"),
+            flac_file(&["ARTIST=Artist"]),
+        )
+        .unwrap();
+        let pool = empty_database().await;
+        insert_track(&pool, 1, "../Music/Song.flac").await;
+        for title in ["NULL", "''", "' '"] {
+            // Unexpected values of other columns are ignored.
+            execute(
+                &pool,
+                &format!(
+                    r#"UPDATE "Track" SET "title"={title},"artist"='Artist',"filename"='Song.flac',"dateAdded"=NULL,"length"=-1"#
+                ),
+            )
+            .await;
+            let summary = relocate_missing_tracks(
+                &pool,
+                &TrackFileResolver::new(library_path(&dir)),
+                &dir,
+                &RELOCATION_MATCH_THRESHOLDS,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(
+                    summary.tracks[..],
+                    [RelocatedTrack {
+                        outcome: RelocationOutcome::Relocated { .. },
+                        ..
+                    }]
+                ),
+                "{title}"
+            );
         }
     }
 
