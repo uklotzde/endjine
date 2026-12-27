@@ -3,6 +3,8 @@
 
 //! Normalization of track titles and artist names for matching.
 
+use std::borrow::Cow;
+
 use itertools::Itertools as _;
 use unicode_normalization::{UnicodeNormalization as _, char::is_combining_mark};
 
@@ -198,15 +200,12 @@ const IGNORED_TITLE_DECORATIONS: &[&str] = &[
 /// Prefix of the source of a track, e.g. "from the movie", all normalized.
 const SOURCE_PREFIX: &str = "from ";
 
-/// Prefix of title decorations that describe a remaster, all normalized.
+/// Prefix of words that describe a remaster, e.g. "remastered", all normalized.
 const REMASTER_PREFIX: &str = "remaster";
 
-/// Suffixes of title decorations that describe a remaster, all normalized.
-const REMASTER_SUFFIXES: &[&str] = &["remaster", "remastered", "remastered version"];
-
-/// [`VERSION_WORDS`] that also occur in descriptions of a remaster without
-/// denoting a different version, e.g. "Remastered Radio Edit".
-const REMASTER_VERSION_WORDS: &[&str] = &["edit", "mix", "radio", "version"];
+/// Remainders of a remaster description that don't denote a different version,
+/// e.g. "Remastered Mix", all normalized.
+const GENERIC_REMASTER_REMAINDERS: &[&str] = &["edit", "mix", "radio", "version"];
 
 /// Title decorations that lenient version matching tolerates, all normalized.
 ///
@@ -251,17 +250,26 @@ pub(crate) fn normalize_title(title: &str) -> NormalizedTitle {
             featured_artists.extend(split_artists(artists));
             continue;
         }
+        let mut part = Cow::Borrowed(part);
         if is_decoration {
-            let decoration = normalize_text(&lowercase);
-            if is_ignored_decoration(&decoration) {
+            let normalized = normalize_text(&lowercase);
+            let mut decoration = without_year(&normalized);
+            let remaster_of = without_remaster(decoration);
+            if let Some(remainder) = &remaster_of {
+                if !is_remastered_version(remainder) {
+                    continue;
+                }
+                decoration = remainder;
+                part = Cow::Owned(remainder.clone());
+            } else if is_ignored_decoration(decoration) {
                 continue;
             }
-            if TOLERATED_TITLE_DECORATIONS.contains(&without_year(&decoration)) {
+            if TOLERATED_TITLE_DECORATIONS.contains(&decoration) {
                 kept_parts.push(part);
                 continue;
             }
         }
-        kept_parts.push(part);
+        kept_parts.push(part.clone());
         base_parts.push(part);
     }
     let base_title =
@@ -273,34 +281,60 @@ pub(crate) fn normalize_title(title: &str) -> NormalizedTitle {
     }
 }
 
-/// Skips a leading year, e.g. "2011 remaster".
+fn is_year(word: &str) -> bool {
+    word.len() == 4 && word.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Skips a leading year, e.g. "1999 single version".
 fn without_year(decoration: &str) -> &str {
     decoration
         .split_once(' ')
-        .filter(|(first, _)| first.len() == 4 && first.chars().all(|c| c.is_ascii_digit()))
+        .filter(|(first, _)| is_year(first))
         .map_or(decoration, |(_, rest)| rest)
 }
 
 fn is_ignored_decoration(decoration: &str) -> bool {
-    let decoration = without_year(decoration);
     decoration.is_empty()
         || IGNORED_TITLE_DECORATIONS.contains(&decoration)
         || decoration.starts_with(SOURCE_PREFIX)
-        || is_remaster_of_same_version(decoration)
 }
 
-/// Checks if the decoration describes a remaster, but not of a different version.
+/// Removes the description of a remaster from a decoration.
 ///
-/// A remaster of e.g. a live recording or a remix is not ignored.
-fn is_remaster_of_same_version(decoration: &str) -> bool {
-    let is_remaster = decoration.starts_with(REMASTER_PREFIX)
-        || REMASTER_SUFFIXES
-            .iter()
-            .any(|suffix| decoration.ends_with(suffix));
-    is_remaster
-        && !decoration
-            .split(' ')
-            .any(|word| is_version_word(word) && !REMASTER_VERSION_WORDS.contains(&word))
+/// Also removes adjacent years and a directly following "version", e.g.
+/// "live 2011 remastered version" becomes "live". Returns `None` if the
+/// decoration doesn't describe a remaster.
+fn without_remaster(decoration: &str) -> Option<String> {
+    let is_remaster = |word: &str| word.starts_with(REMASTER_PREFIX);
+    if !decoration.split(' ').any(is_remaster) {
+        return None;
+    }
+    let mut remainder = String::with_capacity(decoration.len());
+    let mut follows_remaster = false;
+    let mut words = decoration.split(' ').peekable();
+    while let Some(word) = words.next() {
+        let is_noise = is_remaster(word)
+            || (follows_remaster && (word == "version" || is_year(word)))
+            || (is_year(word) && words.peek().is_some_and(|next| is_remaster(next)));
+        follows_remaster = is_remaster(word);
+        if is_noise {
+            continue;
+        }
+        if !remainder.is_empty() {
+            remainder.push(' ');
+        }
+        remainder.push_str(word);
+    }
+    Some(remainder)
+}
+
+/// Checks if the remainder of a remaster description denotes a different version.
+///
+/// Other remainders like "of 1983" or the name of an engineer are irrelevant.
+fn is_remastered_version(remainder: &str) -> bool {
+    !is_ignored_decoration(remainder)
+        && !GENERIC_REMASTER_REMAINDERS.contains(&remainder)
+        && remainder.split(' ').any(is_version_word)
 }
 
 /// Splits a title into its main part and decorations.
@@ -487,20 +521,21 @@ mod tests {
     #[test]
     fn normalize_title_preserves_remastered_versions() {
         for (title, normalized) in [
-            ("Song (Live / Remastered)", "song live remastered"),
-            ("Song (XYZ Remix Remastered)", "song xyz remix remastered"),
-            (
-                "Song (Remastered Live Version)",
-                "song remastered live version",
-            ),
-            (
-                "Song - 2011 Acoustic Remaster",
-                "song 2011 acoustic remaster",
-            ),
+            ("Song (Live / Remastered)", "song live"),
+            ("Song (Live Remastered Version)", "song live"),
+            ("Song (Remastered 2011 Live)", "song live"),
+            ("Song (Remastered Live Version)", "song live version"),
+            ("Song - 2011 Acoustic Remaster", "song acoustic"),
+            ("Song (Acoustic 2011 Remaster)", "song acoustic"),
+            ("Song (XYZ Remix Remastered)", "song xyz remix"),
+            ("Song (XYZ Mix Remastered)", "song xyz mix"),
+            ("Song (XYZ Edit Remastered)", "song xyz edit"),
+            ("Song (Remastered Dance Mix)", "song dance mix"),
             // Still ignored.
             ("Song (Remastered Version)", "song"),
             ("Song - 2011 Remastered Mix", "song"),
             ("Song (Radio Edit / Remastered)", "song"),
+            ("Song (Digitally Remastered)", "song"),
             ("Song (From \"Live and Let Die\" / Remastered)", "song"),
         ] {
             assert_eq!(normalize_title(title).title, normalized, "{title}");
@@ -517,6 +552,7 @@ mod tests {
             ),
             ("Song (Extended Mix)", None),
             ("Song (Edit)", None),
+            ("Song (Long Version / Remastered)", Some("song")),
             // Always ignored.
             ("Song - Radio Edit", None),
             // Not a decoration.
