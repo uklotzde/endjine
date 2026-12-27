@@ -12,12 +12,12 @@ use std::{
     },
 };
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, bail, ensure};
 use clap::{
     Parser, Subcommand, ValueEnum,
     builder::{PathBufValueParser, TypedValueParser},
 };
-use futures_util::{StreamExt as _, stream::BoxStream};
+use futures_util::{StreamExt as _, TryStreamExt as _, stream::BoxStream};
 use log::LevelFilter;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
@@ -362,10 +362,10 @@ async fn run_library_command(db_file_path: &Path, command: LibraryCommand) -> an
         path: library_path,
     } = open_library(db_file_path).await?;
     match command {
-        LibraryCommand::Analyze => analyze(&pool).await,
+        LibraryCommand::Analyze => analyze(&pool).await?,
         LibraryCommand::FindMissingTracks(music_dir) => {
             let resolver = music_dir.track_file_resolver(library_path)?;
-            find_track_file_issues(&pool, &resolver).await;
+            find_track_file_issues(&pool, &resolver).await?;
         }
         LibraryCommand::RelocateMissingTracks(args) => {
             relocate_missing_tracks(&pool, db_file_path, library_path, args).await?;
@@ -417,36 +417,38 @@ fn backup_file_path(
 }
 
 /// Scans all tables of the database.
-async fn analyze(pool: &SqlitePool) {
-    scan_rows("Track", Track::fetch_all(pool)).await;
-    scan_rows("Playlist", Playlist::fetch_all(pool)).await;
-    scan_rows("PlaylistEntity", PlaylistEntity::fetch_all(pool)).await;
-    scan_rows_if_available(
-        "Smartlist",
-        Smartlist::is_available(pool).await,
-        Smartlist::fetch_all(pool),
-    )
-    .await;
-    scan_rows_if_available(
+///
+/// Fails after scanning all tables if any row is unreadable.
+async fn analyze(pool: &SqlitePool) -> anyhow::Result<()> {
+    let mut unreadable_count = scan_rows("Track", Track::fetch_all(pool)).await
+        + scan_rows("Playlist", Playlist::fetch_all(pool)).await
+        + scan_rows("PlaylistEntity", PlaylistEntity::fetch_all(pool)).await;
+    if is_table_available("Smartlist", Smartlist::is_available(pool).await)? {
+        unreadable_count += scan_rows("Smartlist", Smartlist::fetch_all(pool)).await;
+    }
+    if is_table_available(
         "PreparelistEntity",
         PreparelistEntity::is_available(pool).await,
-        PreparelistEntity::fetch_all(pool),
-    )
-    .await;
-    if scan_rows_if_available(
-        "Historylist",
-        Historylist::is_available(pool).await,
-        Historylist::fetch_all(pool),
-    )
-    .await
-    {
-        scan_rows("HistorylistEntity", HistorylistEntity::fetch_all(pool)).await;
+    )? {
+        unreadable_count +=
+            scan_rows("PreparelistEntity", PreparelistEntity::fetch_all(pool)).await;
     }
-    scan_rows("PerformanceData", PerformanceData::fetch_all(pool)).await;
+    if is_table_available("Historylist", Historylist::is_available(pool).await)? {
+        unreadable_count += scan_rows("Historylist", Historylist::fetch_all(pool)).await
+            + scan_rows("HistorylistEntity", HistorylistEntity::fetch_all(pool)).await;
+    }
+    unreadable_count += scan_rows("PerformanceData", PerformanceData::fetch_all(pool)).await;
+    ensure!(
+        unreadable_count == 0,
+        "found {unreadable_count} unreadable row(s)"
+    );
+    Ok(())
 }
 
 /// Reads all rows to verify the schema definition.
-async fn scan_rows<T>(label: &str, rows: BoxStream<'_, sqlx::Result<T>>) {
+///
+/// Returns the number of unreadable rows.
+async fn scan_rows<T>(label: &str, rows: BoxStream<'_, sqlx::Result<T>>) -> usize {
     log::info!("{label}: Scanning...");
     let (ok_count, err_count) = rows
         .fold((0, 0), |(ok_count, err_count), result| {
@@ -466,54 +468,55 @@ async fn scan_rows<T>(label: &str, rows: BoxStream<'_, sqlx::Result<T>>) {
     } else {
         log::info!("{label}: Scanned {count} row(s)");
     }
+    err_count
 }
 
-/// Scans an optional table only if it exists in the database.
-///
-/// Returns `true` if the table is available.
-async fn scan_rows_if_available<T>(
-    label: &str,
-    is_available: sqlx::Result<bool>,
-    rows: BoxStream<'_, sqlx::Result<T>>,
-) -> bool {
-    if !matches!(is_available, Ok(true)) {
+/// Reports if an optional table does not exist in the database.
+fn is_table_available(label: &str, is_available: sqlx::Result<bool>) -> anyhow::Result<bool> {
+    let is_available = is_available.with_context(|| format!("find table {label}"))?;
+    if !is_available {
         log::info!("{label}: Not available in database");
-        return false;
     }
-    scan_rows(label, rows).await;
-    true
+    Ok(is_available)
 }
 
-async fn find_track_file_issues(pool: &SqlitePool, resolver: &TrackFileResolver) {
+async fn find_track_file_issues(
+    pool: &SqlitePool,
+    resolver: &TrackFileResolver,
+) -> anyhow::Result<()> {
     log::info!("Track: Scanning for file issues...");
     batch::find_track_file_issues(pool, resolver)
-        .for_each(|next_result| {
-            match next_result {
-                Ok(batch::TrackFileIssueItem { db_id, db_path, file_issue }) => match file_issue {
-                    batch::TrackFileIssue::PathUnresolved(err) => {
-                        log::warn!("Track: Path \"{db_path}\" of track {db_id} is unresolvable: {err:#}");
-                    }
-                    batch::TrackFileIssue::FileMissing { file_path } => {
-                        log::warn!(
-                            "Track: File \"{file_path}\" of track {db_id} with path \"{db_path}\" is missing",
-                            file_path = file_path.display()
-                        );
-                    }
-                    batch::TrackFileIssue::FileError { file_path, err } => {
-                        log::warn!(
-                            "Track: File \"{file_path}\" of track {db_id} with path \"{db_path}\" is inaccessible: {err:#}",
-                            file_path = file_path.display()
-                        );
-                    }
-                },
-                Err(err) => {
-                    // Should not occur.
-                    log::error!("Database error: {err:#}");
-                }
-            }
-            std::future::ready(())
+        .try_for_each(|item| {
+            log_track_file_issue(&item);
+            std::future::ready(Ok(()))
         })
-        .await;
+        .await
+        .context("find track file issues")
+}
+
+fn log_track_file_issue(item: &batch::TrackFileIssueItem) {
+    let batch::TrackFileIssueItem {
+        db_id,
+        db_path,
+        file_issue,
+    } = item;
+    match file_issue {
+        batch::TrackFileIssue::PathUnresolved(err) => {
+            log::warn!("Track: Path \"{db_path}\" of track {db_id} is unresolvable: {err:#}");
+        }
+        batch::TrackFileIssue::FileMissing { file_path } => {
+            log::warn!(
+                "Track: File \"{file_path}\" of track {db_id} with path \"{db_path}\" is missing",
+                file_path = file_path.display()
+            );
+        }
+        batch::TrackFileIssue::FileError { file_path, err } => {
+            log::warn!(
+                "Track: File \"{file_path}\" of track {db_id} with path \"{db_path}\" is inaccessible: {err:#}",
+                file_path = file_path.display()
+            );
+        }
+    }
 }
 
 async fn relocate_missing_tracks(
@@ -1241,6 +1244,30 @@ mod tests {
         };
         assert_eq!(args.base_dir, current_dir.join("new"));
         assert_eq!(args.music_dir.music_dir, Some(current_dir.join("music")));
+    }
+
+    #[tokio::test]
+    async fn read_only_checks_report_database_errors() {
+        // All tables are missing.
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        assert!(analyze(&pool).await.is_err());
+
+        let db_file_path = std::env::current_dir()
+            .unwrap()
+            .join("Engine Library")
+            .join("Database2")
+            .join(DEFAULT_DB_FILE);
+        let library_path =
+            LibraryPath::new(&FilePath::import_path(&db_file_path).unwrap()).unwrap();
+        let resolver = TrackFileResolver::new(library_path);
+        assert!(find_track_file_issues(&pool, &resolver).await.is_err());
+    }
+
+    #[test]
+    fn is_table_available_reports_errors() {
+        assert!(is_table_available("Table", Ok(true)).unwrap());
+        assert!(!is_table_available("Table", Ok(false)).unwrap());
+        assert!(is_table_available("Table", Err(sqlx::Error::PoolTimedOut)).is_err());
     }
 
     #[test]
