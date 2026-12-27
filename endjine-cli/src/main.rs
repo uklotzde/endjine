@@ -3,7 +3,8 @@
 
 use std::{
     borrow::Cow,
-    io,
+    fs::File,
+    io::{self, BufRead, BufReader, Read as _},
     path::{self, Path, PathBuf},
     sync::{
         Arc,
@@ -813,12 +814,35 @@ fn import_track_file_paths_from_m3u_file(
     entry_base_path: Option<&Path>,
 ) -> anyhow::Result<Vec<FilePath<'static>>> {
     if let Some(file_path) = file_path {
-        let mut reader = m3u::Reader::open(file_path).context("open M3U file")?;
-        import_m3u_entries(reader.entries(), entry_base_path)
+        let file = File::open(file_path).context("open M3U file")?;
+        import_m3u(BufReader::new(file), entry_base_path)
     } else {
-        let mut reader = m3u::Reader::new(io::stdin().lock());
-        import_m3u_entries(reader.entries(), entry_base_path)
+        import_m3u(io::stdin().lock(), entry_base_path)
     }
+}
+
+fn import_m3u(
+    reader: impl BufRead,
+    entry_base_path: Option<&Path>,
+) -> anyhow::Result<Vec<FilePath<'static>>> {
+    let reader = skip_utf8_bom(reader).context("read M3U file")?;
+    import_m3u_entries(m3u::Reader::new(reader).entries(), entry_base_path)
+}
+
+/// Skips a leading UTF-8 byte order mark, if any.
+///
+/// Written by some Windows applications. It would become part of the first line.
+fn skip_utf8_bom(mut reader: impl BufRead) -> io::Result<impl BufRead> {
+    const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+    let mut head = Vec::with_capacity(UTF8_BOM.len());
+    reader
+        .by_ref()
+        .take(UTF8_BOM.len() as u64)
+        .read_to_end(&mut head)?;
+    if head == UTF8_BOM {
+        head.clear();
+    }
+    Ok(io::Cursor::new(head).chain(reader))
 }
 
 fn import_m3u_entries<T>(
@@ -1149,6 +1173,24 @@ mod tests {
 
         let mut reader = m3u::Reader::new("https://example.com/a.mp3".as_bytes());
         assert!(import_m3u_entries(reader.entries(), Some(&base_path)).is_err());
+    }
+
+    #[test]
+    fn import_m3u_with_utf8_bom() {
+        let base_path = std::env::current_dir().unwrap();
+        let expected = [FilePath::import_path(&base_path.join("a.mp3")).unwrap()];
+        for m3u in [
+            "\u{feff}#EXTM3U\na.mp3\n",
+            "\u{feff}a.mp3",
+            "#EXTM3U\na.mp3\n",
+            "a.mp3",
+        ] {
+            let file_paths = import_m3u(m3u.as_bytes(), Some(&base_path)).unwrap();
+            assert_eq!(file_paths, expected, "{m3u:?}");
+        }
+        for m3u in ["", "\u{feff}", "\n"] {
+            assert_eq!(import_m3u(m3u.as_bytes(), None).unwrap(), [], "{m3u:?}");
+        }
     }
 
     #[test]
