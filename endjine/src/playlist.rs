@@ -6,7 +6,7 @@ use std::{
     collections::HashSet,
 };
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{Context as _, anyhow, bail, ensure};
 use futures_util::{
     TryStreamExt as _,
     stream::{BoxStream, FuturesOrdered},
@@ -190,6 +190,9 @@ impl Playlist {
     }
 
     /// Appends tracks to a playlist.
+    ///
+    /// Fails if the linked list of the playlist has no unambiguous last entry.
+    /// Use [`Self::replace_tracks()`] for repairing it.
     ///
     /// Returns all duplicate tracks that have been ignored.
     ///
@@ -539,7 +542,7 @@ impl PlaylistEntity {
     /// Loads the last item of a list.
     ///
     /// Returns `Ok(None)` if the list is empty. Fails if the last item
-    /// is ambiguous.
+    /// is ambiguous or missing, i.e. if the linked list is broken.
     pub async fn try_load_last_of_list(
         connection: &mut SqliteConnection,
         list_id: PlaylistId,
@@ -557,12 +560,11 @@ impl PlaylistEntity {
         .map_err(|_| anyhow!("playlist with multiple last entries"))?;
 
         let Some(last_entity) = last_entity else {
-            // Playlist is empty.
-            debug_assert_eq!(
-                PlaylistEntity::count_list(&mut *connection, list_id)
-                    .await
-                    .ok(),
-                Some(0)
+            // The linked list might be broken, e.g. contain a cycle.
+            let count = Self::count_list(&mut *connection, list_id).await?;
+            ensure!(
+                count == 0,
+                "playlist {list_id} with {count} entry(ies) has no last entry"
             );
             return Ok(None);
         };
@@ -713,6 +715,33 @@ mod tests {
                 assert_eq!(count, track_refs.len() as u64, "{entries:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn append_tracks_fails_for_broken_list() {
+        const LIST_ID: PlaylistId = PlaylistId::new(1);
+        let pool = empty_database().await;
+        execute(
+            &pool,
+            r#"INSERT INTO "Playlist" ("id") VALUES (1);
+            INSERT INTO "PlaylistEntity" ("id","listId","trackId","nextEntityId") VALUES (1,1,11,2),(2,1,12,99);"#,
+        )
+        .await;
+        let mut connection = pool.acquire().await.unwrap();
+        let track_ref = OriginTrackRef {
+            id: TrackId::new(13),
+            db_uuid: DbUuid::nil(),
+        };
+
+        assert!(
+            Playlist::append_tracks(&mut connection, LIST_ID, [track_ref])
+                .await
+                .is_err()
+        );
+        let count = PlaylistEntity::count_list(&mut *connection, LIST_ID)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
     }
 
     #[tokio::test]
