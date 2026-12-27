@@ -216,15 +216,6 @@ impl FilePath<'_> {
     }
 
     fn import_path_impl(path: &Path) -> Result<FilePath<'static>, NonUtf8PathError> {
-        if path.is_relative()
-            && let Ok(relative) = RelativePath::from_path(path)
-        {
-            let base = Path::new("").into();
-            let relative = relative.normalize().into();
-            let file_path = FilePath { base, relative };
-            debug_assert!(file_path.is_relative());
-            return Ok(file_path);
-        }
         let mut base_prefix = None;
         let mut base_root_dir = None;
         let relative = path
