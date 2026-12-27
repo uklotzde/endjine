@@ -108,20 +108,20 @@ impl LocalEntry {
     }
 }
 
-/// A synchronizable remote track.
-pub(crate) struct RemoteTrack {
-    /// The remote key of the track in pairs.
-    pub id: String,
-    pub metadata: TrackMetadata,
-}
-
 /// A unique entry of the remote playlist.
 pub(crate) struct RemoteEntry<K> {
     pub key: K,
     /// Only for synchronizable tracks.
-    pub track: Option<RemoteTrack>,
+    pub metadata: Option<TrackMetadata>,
     pub report: ReportTrack,
     pub status: Status,
+}
+
+impl<K: SideKey> RemoteEntry<K> {
+    /// The remote key in pairs and the metadata of a synchronizable track.
+    pub(crate) fn track(&self) -> Option<(&str, &TrackMetadata)> {
+        Some((self.key.pair_key()?, self.metadata.as_ref()?))
+    }
 }
 
 /// Both playlists during pairing.
@@ -130,7 +130,7 @@ pub(crate) struct Entries<K> {
     pub remote: Vec<RemoteEntry<K>>,
 }
 
-impl<K> Entries<K> {
+impl<K: SideKey> Entries<K> {
     /// Pairs or ignores open entries according to their mappings.
     fn apply_mappings(&mut self, mappings: &MappingStore) {
         for entry in &mut self.local {
@@ -141,10 +141,9 @@ impl<K> Entries<K> {
             }
         }
         for entry in &mut self.remote {
-            if let Some(track) = &entry.track {
-                entry
-                    .status
-                    .apply_mapping(mappings.find_by_remote(&track.id));
+            if let Some((id, _)) = entry.track() {
+                let mapping = mappings.find_by_remote(id);
+                entry.status.apply_mapping(mapping);
             }
         }
     }
@@ -155,10 +154,7 @@ impl<K> Entries<K> {
     }
 
     /// The items of the remote playlist for planning.
-    pub(crate) fn remote_items(&self) -> Vec<SideItem<K>>
-    where
-        K: SideKey,
-    {
+    pub(crate) fn remote_items(&self) -> Vec<SideItem<K>> {
         side_items(self.remote.iter().map(|entry| (&entry.key, &entry.status)))
     }
 
@@ -367,17 +363,14 @@ pub(crate) async fn pair_entries<K, S>(
     entries: &mut Entries<K>,
 ) -> anyhow::Result<LocalLibrary>
 where
+    K: SideKey,
     S: RemoteSearch,
 {
     let isrcs = &LocalIsrcs::new(params.resolver);
     let library = load_library(params).await?;
 
-    for track in entries
-        .remote
-        .iter()
-        .filter_map(|entry| entry.track.as_ref())
-    {
-        remove_outdated_mapping(mappings, &library, &track.id);
+    for (id, _) in entries.remote.iter().filter_map(RemoteEntry::track) {
+        remove_outdated_mapping(mappings, &library, id);
     }
     entries.apply_mappings(mappings);
     // Read all ISRCs concurrently in advance. Almost all of them are needed
@@ -452,7 +445,7 @@ pub(crate) fn rekey_base(
 /// the remaining candidates.
 ///
 /// The ISRCs of all open local tracks must have been read before.
-fn match_within_playlists<K>(
+fn match_within_playlists<K: SideKey>(
     mappings: &mut MappingStore,
     entries: &Entries<K>,
     isrcs: &LocalIsrcs<'_>,
@@ -462,8 +455,8 @@ fn match_within_playlists<K>(
         .remote
         .iter()
         .filter(|entry| entry.status.is_open())
-        .filter_map(|entry| entry.track.as_ref())
-        .filter(|track| mappings.find_by_remote(&track.id).is_none())
+        .filter_map(RemoteEntry::track)
+        .filter(|(id, _)| mappings.find_by_remote(id).is_none())
         .collect::<Vec<_>>();
     // Comparing all tracks is expensive and only needed once.
     let min_score = thresholds.min_relevant_score();
@@ -478,7 +471,7 @@ fn match_within_playlists<K>(
                 .filter(|metadata| metadata.is_matchable())?;
             let scored = score_candidates(
                 metadata,
-                candidates.iter().map(|candidate| &candidate.metadata),
+                candidates.iter().map(|(_, metadata)| *metadata),
                 min_score,
             );
             (!scored.is_empty()).then_some((entry.key.as_str(), scored))
@@ -501,7 +494,7 @@ fn match_within_playlists<K>(
         let mut paired_candidates = HashSet::new();
         for (local, candidate, score) in matches {
             if !paired_candidates.contains(&candidate)
-                && mappings.insert_auto(unpaired[local].0, &candidates[candidate].id, score.score)
+                && mappings.insert_auto(unpaired[local].0, candidates[candidate].0, score.score)
             {
                 paired_locals.insert(local);
                 paired_candidates.insert(candidate);
@@ -529,7 +522,7 @@ fn without_indexes<T>(items: Vec<T>, indexes: &HashSet<usize>) -> Vec<T> {
 /// Matches unpaired remote tracks with the local library.
 ///
 /// The best matches are paired first.
-async fn match_with_library<K>(
+async fn match_with_library<K: SideKey>(
     mappings: &mut MappingStore,
     entries: &mut Entries<K>,
     library: &LocalLibrary,
@@ -541,11 +534,11 @@ async fn match_with_library<K>(
         .iter()
         .enumerate()
         .filter(|(_, entry)| entry.status.is_open())
-        .filter_map(|(position, entry)| Some((position, entry.track.as_ref()?)));
+        .filter_map(|(position, entry)| Some((position, entry.track()?)));
     let mut outcomes = stream::iter(open_tracks)
-        .map(|(position, track)| async move {
-            let outcome = library.find(&track.metadata, thresholds, isrcs).await;
-            (position, track.id.clone(), outcome)
+        .map(|(position, (id, metadata))| async move {
+            let outcome = library.find(metadata, thresholds, isrcs).await;
+            (position, id.to_owned(), outcome)
         })
         .buffered(MAX_CONCURRENT_LIBRARY_MATCHES)
         .collect::<Vec<_>>()
@@ -905,10 +898,7 @@ mod tests {
                 .iter()
                 .map(|(id, title)| RemoteEntry {
                     key: (*id).to_owned(),
-                    track: Some(RemoteTrack {
-                        id: (*id).to_owned(),
-                        metadata: metadata(title),
-                    }),
+                    metadata: Some(metadata(title)),
                     report: ReportTrack::default(),
                     status: Status::Pending,
                 })
@@ -1016,8 +1006,7 @@ mod tests {
         fs::write(dir.join("a.flac"), flac_file(&["ISRC=USRC17607839"])).unwrap();
         for title in ["Transliterated", ""] {
             let mut entries = entries(&[local_track(1, "../a.flac", title)], &[("r", "Song")]);
-            let remote_track = entries.remote[0].track.as_mut().unwrap();
-            remote_track.metadata = metadata("Song").with_isrc(Some("USRC17607839"));
+            entries.remote[0].metadata = Some(metadata("Song").with_isrc(Some("USRC17607839")));
             let resolver = TrackFileResolver::new(library_path(&dir));
             let isrcs = LocalIsrcs::new(&resolver);
             read_open_isrcs(&entries.local, &isrcs).await;

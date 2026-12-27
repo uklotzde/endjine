@@ -45,7 +45,7 @@ pub use self::merge::{MergeConflict, Side};
 mod pairing;
 pub(crate) use self::pairing::{
     Entries, LocalEntry, PairingParams, RateLimitError, RemoteCandidate, RemoteEntry, RemoteSearch,
-    RemoteTrack, SearchTerms, Status, pair_entries, rekey_base,
+    SearchTerms, Status, pair_entries, rekey_base,
 };
 
 mod plan;

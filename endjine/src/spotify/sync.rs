@@ -10,8 +10,7 @@ use sqlx::SqlitePool;
 
 use crate::playlist_sync::{
     ListEdit, RemoteCandidate, RemoteItem, RemotePlaylist, RemotePlaylistInfo, RemoteSearch,
-    RemoteTrack, ReportTrack, SearchTerms, SideKey, SyncParams, SyncReport, TrackMetadata,
-    sync_playlist,
+    ReportTrack, SearchTerms, SideKey, SyncParams, SyncReport, TrackMetadata, sync_playlist,
 };
 
 use super::{
@@ -212,13 +211,12 @@ fn remote_items(items: Vec<PlaylistItem>) -> Vec<RemoteItem<RemoteKey>> {
         .enumerate()
         .map(|(position, item)| {
             let key = remote_key(position, &item);
-            let (track, report) = match (item.into_playable(), &key) {
-                (Some(PlayableItem::Track(track)), RemoteKey::Uri(uri)) => {
+            let (metadata, report) = match (item.into_playable(), &key) {
+                (Some(PlayableItem::Track(track)), RemoteKey::Uri(_)) => {
                     // Match a relinked track by the relinked metadata.
                     let metadata = spotify_metadata(&track);
                     let report = spotify_report_track(&track, Some(position));
-                    let id = uri.clone();
-                    (Ok(RemoteTrack { id, metadata }), report)
+                    (Ok(metadata), report)
                 }
                 (Some(PlayableItem::Track(track)), _) => (
                     Err("local file"),
@@ -242,7 +240,11 @@ fn remote_items(items: Vec<PlaylistItem>) -> Vec<RemoteItem<RemoteKey>> {
                     },
                 ),
             };
-            RemoteItem { key, track, report }
+            RemoteItem {
+                key,
+                metadata,
+                report,
+            }
         })
         .collect()
 }
@@ -393,7 +395,7 @@ mod tests {
         .unwrap();
         let (keys, entries) = remote_entries(remote_items(items), &mut Vec::new());
         assert_eq!(keys, [uri("a")]);
-        assert_eq!(entries[0].track.as_ref().unwrap().id, "spotify:track:a");
+        assert_eq!(entries[0].track().unwrap().0, "spotify:track:a");
         assert_eq!(entries[0].report.key, "spotify:track:a");
     }
 

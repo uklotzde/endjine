@@ -13,8 +13,8 @@ use crate::{OriginTrackRef, Playlist, PlaylistId, TrackFileResolver, database::b
 
 use super::{
     Entries, InitialSync, ListEdit, LocalEntry, MappingStore, MatchThresholds, PairingParams,
-    RemoteEntry, RemoteSearch, RemoteTrack, ReportTrack, Side, SideChanges, SideKey, Status,
-    SyncReport, SyncState, UnpairedReason, UnpairedTrack, load_local_playlist,
+    RemoteEntry, RemoteSearch, ReportTrack, Side, SideChanges, SideKey, Status, SyncReport,
+    SyncState, TrackMetadata, UnpairedReason, UnpairedTrack, load_local_playlist,
     load_local_playlist_keys, pair_entries, plan_list_edits, plan_missing_inserts, plan_sync,
     rekey_base, target_keys,
 };
@@ -31,8 +31,8 @@ pub(crate) struct RemotePlaylistInfo {
 pub(crate) struct RemoteItem<K> {
     pub key: K,
 
-    /// The track, or why the item cannot be paired if it is not a track.
-    pub track: Result<RemoteTrack, &'static str>,
+    /// The metadata of a track, or why the item cannot be paired if it is not a track.
+    pub metadata: Result<TrackMetadata, &'static str>,
 
     pub report: ReportTrack,
 }
@@ -308,14 +308,18 @@ pub(crate) fn remote_entries<K: SideKey>(
     let mut entries = Vec::with_capacity(items.len());
     let mut seen = HashSet::with_capacity(items.len());
     for item in items {
-        let RemoteItem { key, track, report } = item;
+        let RemoteItem {
+            key,
+            metadata,
+            report,
+        } = item;
         keys.push(key.clone());
         if !seen.insert(key.clone()) {
             duplicates.push(report);
             continue;
         }
-        let (track, status) = match track {
-            Ok(track) => (Some(track), Status::Pending),
+        let (metadata, status) = match metadata {
+            Ok(metadata) => (Some(metadata), Status::Pending),
             Err(message) => (
                 None,
                 Status::Unpaired(
@@ -326,7 +330,7 @@ pub(crate) fn remote_entries<K: SideKey>(
         };
         entries.push(RemoteEntry {
             key,
-            track,
+            metadata,
             report,
             status,
         });
@@ -576,8 +580,7 @@ mod tests {
 
     use crate::{
         playlist_sync::{
-            PairKey, RemoteCandidate, RemoteSearch, SearchTerms, TrackMetadata, apply_list_edit,
-            load_local_tracks,
+            PairKey, RemoteCandidate, RemoteSearch, SearchTerms, apply_list_edit, load_local_tracks,
         },
         test_db::{empty_database, execute, insert_track},
         test_dir::TestDir,
@@ -632,10 +635,7 @@ mod tests {
                 .iter()
                 .map(|id| RemoteItem {
                     key: id.clone(),
-                    track: Ok(RemoteTrack {
-                        id: id.clone(),
-                        metadata: TrackMetadata::default(),
-                    }),
+                    metadata: Ok(TrackMetadata::default()),
                     report: ReportTrack::default(),
                 })
                 .collect();
