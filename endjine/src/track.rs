@@ -304,7 +304,7 @@ impl TrackFileResolver {
             file_path.display()
         );
         let Some(music_dir) = &self.music_dir else {
-            return import_track_file_path(&self.library_path, FilePath::import_path(file_path))
+            return import_track_file_path(&self.library_path, FilePath::import_path(file_path)?)
                 .map(Cow::into_owned);
         };
         let path_in_music_dir = file_path
@@ -483,20 +483,23 @@ mod tests {
         assert_eq!(
             super::import_track_file_path(
                 &library_path,
-                FilePath::import_path(RELATIVE_TRACK_PATH_PREFIX)
+                FilePath::import_path(RELATIVE_TRACK_PATH_PREFIX).unwrap()
             )
             .unwrap(),
             RelativePath::new(RELATIVE_TRACK_PATH_PREFIX)
         );
         assert_eq!(
-            super::import_track_file_path(&library_path, FilePath::import_path(&abs_base_path))
-                .unwrap(),
+            super::import_track_file_path(
+                &library_path,
+                FilePath::import_path(&abs_base_path).unwrap()
+            )
+            .unwrap(),
             RelativePath::new(RELATIVE_TRACK_PATH_PREFIX)
         );
         assert_eq!(
             super::import_track_file_path(
                 &library_path,
-                FilePath::import_path(&abs_base_path.join("lorem"))
+                FilePath::import_path(&abs_base_path.join("lorem")).unwrap()
             )
             .unwrap(),
             RelativePath::new(RELATIVE_TRACK_PATH_PREFIX).join("lorem")
@@ -504,7 +507,7 @@ mod tests {
         assert_eq!(
             super::import_track_file_path(
                 &library_path,
-                FilePath::import_path(&abs_base_path.join("lorem").join("ipsum"))
+                FilePath::import_path(&abs_base_path.join("lorem").join("ipsum")).unwrap()
             )
             .unwrap(),
             RelativePath::new(RELATIVE_TRACK_PATH_PREFIX)
@@ -515,6 +518,7 @@ mod tests {
             super::import_track_file_path(
                 &library_path,
                 FilePath::import_path(&abs_base_path.join(RELATIVE_TRACK_PATH_PREFIX).join("bar"))
+                    .unwrap()
             )
             .unwrap(),
             RelativePath::new(RELATIVE_TRACK_PATH_PREFIX)
@@ -524,21 +528,21 @@ mod tests {
         assert!(
             super::import_track_file_path(
                 &library_path,
-                FilePath::import_path(&RelativePath::new("foo").to_path(root_path))
+                FilePath::import_path(&RelativePath::new("foo").to_path(root_path)).unwrap()
             )
             .is_err()
         );
         assert!(
             super::import_track_file_path(
                 &library_path,
-                FilePath::import_path(&RelativePath::new("bar").to_path(root_path))
+                FilePath::import_path(&RelativePath::new("bar").to_path(root_path)).unwrap()
             )
             .is_err()
         );
         assert!(
             super::import_track_file_path(
                 &library_path,
-                FilePath::import_path(&RelativePath::new("bar/foo").to_path(root_path))
+                FilePath::import_path(&RelativePath::new("bar/foo").to_path(root_path)).unwrap()
             )
             .is_err()
         );

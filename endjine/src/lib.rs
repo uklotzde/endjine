@@ -136,6 +136,21 @@ pub use self::unix_timestamp::UnixTimestamp;
 #[cfg(feature = "batch")]
 pub mod batch;
 
+/// A path that cannot be imported, because it is not valid UTF-8.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonUtf8PathError {
+    pub path: PathBuf,
+}
+
+impl fmt::Display for NonUtf8PathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { path } = self;
+        write!(f, "path \"{}\" is not valid UTF-8", path.display())
+    }
+}
+
+impl std::error::Error for NonUtf8PathError {}
+
 /// Portable file path.
 ///
 /// Decomposed into minimal base path and (normalized) relative path.
@@ -190,8 +205,9 @@ impl FilePath<'_> {
     }
 
     /// Imports a file system path.
-    #[must_use]
-    pub fn import_path<P>(path: &P) -> FilePath<'static>
+    ///
+    /// Fails if a directory or file name is not valid UTF-8.
+    pub fn import_path<P>(path: &P) -> Result<FilePath<'static>, NonUtf8PathError>
     where
         P: ?Sized + AsRef<Path>,
     {
@@ -199,8 +215,7 @@ impl FilePath<'_> {
         Self::import_path_impl(path.as_ref())
     }
 
-    #[must_use]
-    fn import_path_impl(path: &Path) -> FilePath<'static> {
+    fn import_path_impl(path: &Path) -> Result<FilePath<'static>, NonUtf8PathError> {
         if path.is_relative()
             && let Ok(relative) = RelativePath::from_path(path)
         {
@@ -208,7 +223,7 @@ impl FilePath<'_> {
             let relative = relative.normalize().into();
             let file_path = FilePath { base, relative };
             debug_assert!(file_path.is_relative());
-            return file_path;
+            return Ok(file_path);
         }
         let mut base_prefix = None;
         let mut base_root_dir = None;
@@ -225,10 +240,17 @@ impl FilePath<'_> {
                     None
                 }
                 Component::CurDir => None,
-                Component::ParentDir => Some(relative_path::Component::ParentDir),
-                Component::Normal(normal) => normal.to_str().map(relative_path::Component::Normal),
+                Component::ParentDir => Some(Ok(relative_path::Component::ParentDir)),
+                Component::Normal(normal) => Some(
+                    normal
+                        .to_str()
+                        .map(relative_path::Component::Normal)
+                        .ok_or_else(|| NonUtf8PathError {
+                            path: path.to_path_buf(),
+                        }),
+                ),
             })
-            .collect::<RelativePathBuf>()
+            .collect::<Result<RelativePathBuf, _>>()?
             // TODO: How to avoid duplicate allocation by collect + normalize?
             .normalize()
             .into();
@@ -237,7 +259,7 @@ impl FilePath<'_> {
             .chain(base_root_dir)
             .collect::<PathBuf>()
             .into();
-        FilePath { base, relative }
+        Ok(FilePath { base, relative })
     }
 
     #[must_use]
@@ -405,7 +427,7 @@ mod tests {
             .join(LIBRARY_DIRECTORY_NAME)
             .join("Database2")
             .join("m.db");
-        LibraryPath::new(&FilePath::import_path(&db_file_path)).unwrap()
+        LibraryPath::new(&FilePath::import_path(&db_file_path).unwrap()).unwrap()
     }
 
     #[test]
@@ -420,12 +442,12 @@ mod tests {
         //
 
         for path_segment in ["..", "foo"] {
-            let file_path = FilePath::import_path(path_segment);
+            let file_path = FilePath::import_path(path_segment).unwrap();
             assert!(file_path.is_relative());
             assert_eq!(file_path.base(), empty_root_path);
             assert_eq!(file_path.relative(), RelativePath::new(path_segment));
 
-            let file_path = FilePath::import_path(&root_path.join(path_segment));
+            let file_path = FilePath::import_path(&root_path.join(path_segment)).unwrap();
             assert!(!file_path.is_relative());
             assert_eq!(file_path.base(), root_path);
             assert_eq!(file_path.relative(), RelativePath::new(path_segment));
@@ -435,15 +457,32 @@ mod tests {
         // Multiple path segments with a separator (relative/absolute).
         //
 
-        let file_path = FilePath::import_path(&Path::new("..").join("foo").join("bar").join(".."));
+        let file_path =
+            FilePath::import_path(&Path::new("..").join("foo").join("bar").join("..")).unwrap();
         assert!(file_path.is_relative());
         assert_eq!(file_path.base(), empty_root_path);
         assert_eq!(file_path.relative(), RelativePath::new("../foo"));
 
         let file_path =
-            FilePath::import_path(&root_path.join("..").join("foo").join("bar").join(".."));
+            FilePath::import_path(&root_path.join("..").join("foo").join("bar").join(".."))
+                .unwrap();
         assert!(!file_path.is_relative());
         assert_eq!(file_path.base(), root_path);
         assert_eq!(file_path.relative(), RelativePath::new("../foo"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_file_path_rejects_non_utf8() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+        let name = OsStr::from_bytes(b"\xff");
+        for path in [
+            root_path().join(name).join("foo"),
+            root_path().join("foo").join(name),
+            Path::new(name).join("foo"),
+        ] {
+            assert_eq!(FilePath::import_path(&path).unwrap_err().path, path);
+        }
     }
 }

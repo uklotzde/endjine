@@ -319,8 +319,10 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let library_path =
-        LibraryPath::new(&FilePath::import_path(&db_file_path)).with_context(|| {
+    let library_path = FilePath::import_path(&db_file_path)
+        .map_err(Into::into)
+        .and_then(|db_file_path| LibraryPath::new(&db_file_path))
+        .with_context(|| {
             format!(
                 "determine library directory from database file path \"{db_file_path}\"",
                 db_file_path = db_file_path.display()
@@ -845,7 +847,7 @@ fn import_m3u_entry(
         };
         file_path = Cow::Owned(entry_base_path.join(file_path));
     }
-    Ok(FilePath::import_path(&file_path))
+    FilePath::import_path(&file_path).map_err(Into::into)
 }
 
 fn m3u_entry_to_file_path(entry: &m3u::Entry) -> anyhow::Result<Cow<'_, Path>> {
@@ -1142,7 +1144,7 @@ mod tests {
             base_path.join("My%20Song.mp3"),
             base_path.join("file:My Song.mp3"),
         ]
-        .map(|path| FilePath::import_path(&path));
+        .map(|path| FilePath::import_path(&path).unwrap());
         assert_eq!(file_paths, expected);
 
         let mut reader = m3u::Reader::new("https://example.com/a.mp3".as_bytes());

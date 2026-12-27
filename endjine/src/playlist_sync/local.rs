@@ -194,7 +194,9 @@ pub async fn local_track_key(
     }
     let context = || format!("import track file path \"{track}\"");
     let file_path = path::absolute(track).with_context(context)?;
-    let imported = import_track_file_path(library_path, FilePath::import_path(&file_path));
+    let imported = FilePath::import_path(&file_path)
+        .map_err(Into::into)
+        .and_then(|file_path| import_track_file_path(library_path, file_path));
     if let Ok(path) = &imported
         && Track::find_ref_by_path(pool, path).await?.is_some()
     {
