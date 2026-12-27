@@ -333,16 +333,31 @@ fn is_inside_dir(path: &RelativePath) -> bool {
         .is_some_and(|first| first != relative_path::Component::ParentDir)
 }
 
+/// Determines the track path in the database of a file path.
+///
+/// Absolute file paths must be located in the parent directory of the
+/// library, i.e. also on the same drive or network share on Windows.
 pub fn import_track_file_path<'p>(
     library_path: &LibraryPath,
     mut file_path: FilePath<'p>,
 ) -> anyhow::Result<Cow<'p, RelativePath>> {
     if file_path.is_relative() {
+        // Windows: Neither absolute nor relative to the library, e.g. "C:a.mp3".
+        ensure!(
+            file_path.base().as_os_str().is_empty(),
+            "ambiguous relative path \"{file_path}\""
+        );
         if file_path.relative().starts_with(RELATIVE_TRACK_PATH_PREFIX) {
             // Leave relative with matching prefix as is.
             return Ok(file_path.into_relative());
         }
     } else {
+        ensure!(
+            file_path.base() == library_path.base(),
+            "mismatching root directory \"{file_base}\", expected \"{library_base}\"",
+            file_base = file_path.base().display(),
+            library_base = library_path.base().display()
+        );
         let Some(base_path) = library_path.relative().parent() else {
             bail!("invalid library path");
         };
@@ -546,5 +561,25 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn import_track_file_path_rejects_other_drives() {
+        let library_path = library_path(Path::new("D:\\"));
+        let import = |path: &str| {
+            super::import_track_file_path(&library_path, FilePath::import_path(path).unwrap())
+                .map(|path| path.to_string())
+        };
+        assert_eq!(import("D:\\Music\\a.mp3").unwrap(), "../Music/a.mp3");
+        assert_eq!(import("d:\\Music\\a.mp3").unwrap(), "../Music/a.mp3");
+        for path in [
+            "C:\\Music\\a.mp3",
+            "\\\\server\\share\\Music\\a.mp3",
+            "C:Music\\a.mp3",
+            "\\Music\\a.mp3",
+        ] {
+            assert!(import(path).is_err(), "{path}");
+        }
     }
 }
