@@ -22,9 +22,9 @@ use log::LevelFilter;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
 use endjine::{
-    AlbumArt, DbUuid, FilePath, Historylist, HistorylistEntity, LibraryPath, MatchThresholds,
-    PerformanceData, Playlist, PlaylistEntity, PreparelistEntity, Smartlist, Track,
-    TrackFileResolver, batch, new_backup_file_path, open_database,
+    AlbumArt, DbUuid, FilePath, Historylist, HistorylistEntity, Information, LibraryPath,
+    MatchThresholds, PerformanceData, Playlist, PlaylistEntity, PreparelistEntity, Smartlist,
+    Track, TrackFileResolver, TrackId, batch, new_backup_file_path, open_database,
     resolve_playlist_track_refs_from_file_paths,
 };
 
@@ -43,6 +43,17 @@ const DEFAULT_DB_FILE: &str = "m.db";
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Library(LibraryCommand),
+    /// Synchronize playlists with Spotify.
+    #[cfg(feature = "spotify")]
+    Spotify(spotify::SpotifyArgs),
+}
+
+// Commands that need the database. Not a doc comment, which would
+// replace the description of the application.
+#[derive(Debug, Subcommand)]
+enum LibraryCommand {
     /// Scan database for consistency and missing or inaccessible track files (read-only).
     Analyze,
     /// Find missing or inaccessible track files (read-only).
@@ -95,9 +106,6 @@ enum Command {
     ///
     /// Press Ctrl+C once to abort, the database then remains unmodified.
     RestoreCuesAndLoops(SyncCuesAndLoopsArgs),
-    /// Synchronize playlists with Spotify.
-    #[cfg(feature = "spotify")]
-    Spotify(spotify::SpotifyArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -299,14 +307,22 @@ async fn main() -> anyhow::Result<()> {
         command,
     } = Args::parse();
 
-    #[cfg(feature = "spotify")]
-    if let Command::Spotify(args) = &command
-        && let Some(login_args) = args.login_args()
-    {
-        return spotify::login(args, login_args).await;
+    match command {
+        Command::Library(command) => run_library_command(&db_file_path, command).await,
+        #[cfg(feature = "spotify")]
+        Command::Spotify(args) => spotify::run(&db_file_path, &args).await,
     }
+}
 
-    let (pool, info) = match open_database(&db_file_path, None).await {
+/// An opened library.
+struct Library {
+    pool: SqlitePool,
+    info: Information,
+    path: LibraryPath,
+}
+
+async fn open_library(db_file_path: &Path) -> anyhow::Result<Library> {
+    let (pool, info) = match open_database(db_file_path, None).await {
         Ok(pool) => {
             log::info!(
                 "Opened database file \"{db_file_path}\"",
@@ -323,7 +339,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let library_path = FilePath::import_path(&db_file_path)
+    let path = FilePath::import_path(db_file_path)
         .map_err(Into::into)
         .and_then(|db_file_path| LibraryPath::new(&db_file_path))
         .with_context(|| {
@@ -332,51 +348,56 @@ async fn main() -> anyhow::Result<()> {
                 db_file_path = db_file_path.display()
             )
         })?;
-    log::info!("Library directory: {library_path}");
+    log::info!("Library directory: {path}");
 
     log::info!("Database UUID: {uuid}", uuid = info.uuid());
 
+    Ok(Library { pool, info, path })
+}
+
+async fn run_library_command(db_file_path: &Path, command: LibraryCommand) -> anyhow::Result<()> {
+    let Library {
+        pool,
+        info,
+        path: library_path,
+    } = open_library(db_file_path).await?;
     match command {
-        Command::Analyze => analyze(&pool).await,
-        Command::FindMissingTracks(music_dir) => {
+        LibraryCommand::Analyze => analyze(&pool).await,
+        LibraryCommand::FindMissingTracks(music_dir) => {
             let resolver = music_dir.track_file_resolver(library_path)?;
             find_track_file_issues(&pool, &resolver).await;
         }
-        Command::RelocateMissingTracks(args) => {
-            relocate_missing_tracks(&pool, &db_file_path, library_path, args).await?;
+        LibraryCommand::RelocateMissingTracks(args) => {
+            relocate_missing_tracks(&pool, db_file_path, library_path, args).await?;
         }
-        Command::DeleteMissingTracks(DeleteMissingTracksArgs {
+        LibraryCommand::DeleteMissingTracks(DeleteMissingTracksArgs {
             dry_run,
             no_backup,
             music_dir,
         }) => {
             let resolver = music_dir.track_file_resolver(library_path)?;
-            let backup_file_path = backup_file_path(&db_file_path, dry_run, no_backup)?;
+            let backup_file_path = backup_file_path(db_file_path, dry_run, no_backup)?;
             delete_missing_tracks(&pool, &resolver, backup_file_path.as_deref(), dry_run).await?;
         }
-        Command::DeleteEmptyPlaylists(DryRunArgs { dry_run }) => {
+        LibraryCommand::DeleteEmptyPlaylists(DryRunArgs { dry_run }) => {
             playlist_delete_empty(&pool, dry_run).await?;
         }
-        Command::PurgeAlbumArt(DryRunArgs { dry_run }) => {
+        LibraryCommand::PurgeAlbumArt(DryRunArgs { dry_run }) => {
             album_art_purge_images(&pool, dry_run).await?;
         }
-        Command::ImportPlaylist(args) => {
+        LibraryCommand::ImportPlaylist(args) => {
             import_playlist(&pool, *info.uuid(), &library_path, args).await?;
         }
-        Command::Housekeeping(DryRunArgs { dry_run }) => {
+        LibraryCommand::Housekeeping(DryRunArgs { dry_run }) => {
             housekeeping(&pool, dry_run).await?;
         }
-        Command::Optimize => {
+        LibraryCommand::Optimize => {
             optimize_database(&pool).await?;
         }
-        Command::ExportCuesAndLoops(args) => {
+        LibraryCommand::ExportCuesAndLoops(args) => {
             export_cues_and_loops(&pool, library_path, args).await?;
         }
-        #[cfg(feature = "spotify")]
-        Command::Spotify(args) => {
-            spotify::run(&pool, &db_file_path, library_path, &args).await?;
-        }
-        Command::RestoreCuesAndLoops(args) => {
+        LibraryCommand::RestoreCuesAndLoops(args) => {
             restore_cues_and_loops(&pool, library_path, &args).await?;
         }
     }
@@ -522,6 +543,15 @@ async fn relocate_missing_tracks(
     )
     .await
     .context("relocate missing tracks")?;
+    log_relocation_summary(&summary, &thresholds, dry_run);
+    Ok(())
+}
+
+fn log_relocation_summary(
+    summary: &batch::RelocateMissingTracksSummary,
+    thresholds: &MatchThresholds,
+    dry_run: bool,
+) {
     let mut relocated = 0;
     let mut reanalyze_count = 0;
     let mut conflicting = 0;
@@ -534,7 +564,7 @@ async fn relocate_missing_tracks(
     for batch::RelocatedTrack { track, outcome } in &summary.tracks {
         let batch::MissingTrack { id, path, .. } = track;
         let artist_title = artist_title(track);
-        match outcome {
+        let (reason, best_score) = match outcome {
             batch::RelocationOutcome::Relocated {
                 file,
                 score,
@@ -553,12 +583,36 @@ async fn relocate_missing_tracks(
                 );
                 continue;
             }
-            batch::RelocationOutcome::Conflict { .. } => conflicting += 1,
-            batch::RelocationOutcome::Ambiguous { .. } => ambiguous += 1,
-            batch::RelocationOutcome::Unmatched => unmatched += 1,
-            batch::RelocationOutcome::Unmatchable => unmatchable += 1,
-        }
-        let (reason, best_score) = not_relocated_reason(outcome, &thresholds);
+            batch::RelocationOutcome::Conflict {
+                file,
+                score,
+                other_track_ids,
+            } => {
+                conflicting += 1;
+                (conflict_reason(file, *score, other_track_ids), Some(*score))
+            }
+            batch::RelocationOutcome::Ambiguous { candidates } => {
+                ambiguous += 1;
+                (
+                    ambiguous_reason(candidates, thresholds),
+                    candidates.first().map(|(_, score)| *score),
+                )
+            }
+            batch::RelocationOutcome::Unmatched => {
+                unmatched += 1;
+                (
+                    format!(
+                        "unmatched, no candidate with score {min_score:.2} or higher",
+                        min_score = thresholds.candidate
+                    ),
+                    None,
+                )
+            }
+            batch::RelocationOutcome::Unmatchable => {
+                unmatchable += 1;
+                ("unmatchable, insufficient metadata".to_owned(), None)
+            }
+        };
         not_relocated.push((track, reason, best_score));
     }
     if !not_relocated.is_empty() {
@@ -586,68 +640,42 @@ async fn relocate_missing_tracks(
     log::info!(
         "Track: {missing} missing, {relocated} {relocated_label} ({reanalyze_count} to be reanalyzed and reimported), {conflicting} conflicting, {ambiguous} ambiguous, {unmatched} unmatched, {unmatchable} unmatchable; {unreferenced} unreferenced file(s), {unreadable} unreadable, {unreadable_dirs} unreadable director(ies) skipped"
     );
-    Ok(())
 }
 
-/// Describes why a track has not been relocated.
-///
-/// Returns the description and the best candidate score, if any.
-fn not_relocated_reason(
-    outcome: &batch::RelocationOutcome,
+fn conflict_reason(
+    file: &batch::RelocationFile,
+    score: f64,
+    other_track_ids: &[TrackId],
+) -> String {
+    let other_track_ids = other_track_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "conflict, candidate \"{new_path}\" ({score:.2}) also matches track(s) {other_track_ids}",
+        new_path = file.track_path
+    )
+}
+
+fn ambiguous_reason(
+    candidates: &[(batch::RelocationFile, f64)],
     thresholds: &MatchThresholds,
-) -> (String, Option<f64>) {
-    match outcome {
-        batch::RelocationOutcome::Conflict {
-            file,
-            score,
-            other_track_ids,
-        } => {
-            let other_track_ids = other_track_ids
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            (
-                format!(
-                    "conflict, candidate \"{new_path}\" ({score:.2}) also matches track(s) {other_track_ids}",
-                    new_path = file.track_path
-                ),
-                Some(*score),
-            )
-        }
-        batch::RelocationOutcome::Ambiguous { candidates } => {
-            let reason = if candidates
-                .iter()
-                .all(|(_, score)| *score < thresholds.accept)
-            {
-                "below minimum score"
-            } else {
-                "ambiguous"
-            };
-            (
-                format!(
-                    "{reason}, candidate(s) {candidates}",
-                    candidates = candidates
-                        .iter()
-                        .map(|(file, score)| format!("\"{}\" ({score:.2})", file.track_path))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                candidates.first().map(|(_, score)| *score),
-            )
-        }
-        batch::RelocationOutcome::Unmatched => (
-            format!(
-                "unmatched, no candidate with score {min_score:.2} or higher",
-                min_score = thresholds.candidate
-            ),
-            None,
-        ),
-        batch::RelocationOutcome::Unmatchable => {
-            ("unmatchable, insufficient metadata".to_owned(), None)
-        }
-        batch::RelocationOutcome::Relocated { .. } => unreachable!("relocated"),
-    }
+) -> String {
+    let reason = if candidates
+        .iter()
+        .all(|(_, score)| *score < thresholds.accept)
+    {
+        "below minimum score"
+    } else {
+        "ambiguous"
+    };
+    let candidates = candidates
+        .iter()
+        .map(|(file, score)| format!("\"{}\" ({score:.2})", file.track_path))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{reason}, candidate(s) {candidates}")
 }
 
 async fn delete_missing_tracks(
@@ -812,24 +840,15 @@ async fn playlist_delete_empty(pool: &SqlitePool, dry_run: bool) -> anyhow::Resu
     Ok(())
 }
 
-fn import_track_file_paths_from_m3u_file(
-    file_path: Option<&Path>,
-    entry_base_path: Option<&Path>,
-) -> anyhow::Result<Vec<FilePath<'static>>> {
-    if let Some(file_path) = file_path {
-        let file = File::open(file_path).context("open M3U file")?;
-        import_m3u(BufReader::new(file), entry_base_path)
-    } else {
-        import_m3u(io::stdin().lock(), entry_base_path)
-    }
-}
-
 fn import_m3u(
     reader: impl BufRead,
     entry_base_path: Option<&Path>,
 ) -> anyhow::Result<Vec<FilePath<'static>>> {
     let reader = skip_utf8_bom(reader).context("read M3U file")?;
-    import_m3u_entries(m3u::Reader::new(reader).entries(), entry_base_path)
+    m3u::Reader::new(reader)
+        .entries()
+        .map(|entry| import_m3u_entry(&entry?, entry_base_path))
+        .collect()
 }
 
 /// Skips a leading UTF-8 byte order mark, if any.
@@ -846,18 +865,6 @@ fn skip_utf8_bom(mut reader: impl BufRead) -> io::Result<impl BufRead> {
         head.clear();
     }
     Ok(io::Cursor::new(head).chain(reader))
-}
-
-fn import_m3u_entries<T>(
-    entries: m3u::Entries<'_, T>,
-    entry_base_path: Option<&Path>,
-) -> anyhow::Result<Vec<FilePath<'static>>>
-where
-    T: io::BufRead,
-{
-    entries
-        .map(|entry| import_m3u_entry(&entry?, entry_base_path))
-        .collect()
 }
 
 fn import_m3u_entry(
@@ -919,8 +926,14 @@ fn read_track_file_paths_from_m3u_file(
         );
     }
 
-    let track_file_paths = import_track_file_paths_from_m3u_file(m3u_file_path, m3u_base_path)
-        .context("import track file paths")?;
+    let track_file_paths = if let Some(m3u_file_path) = m3u_file_path {
+        File::open(m3u_file_path)
+            .context("open M3U file")
+            .and_then(|file| import_m3u(BufReader::new(file), m3u_base_path))
+    } else {
+        import_m3u(io::stdin().lock(), m3u_base_path)
+    }
+    .context("import track file paths")?;
     log::info!(
         "Imported {count} track file path(s) from M3U playlist",
         count = track_file_paths.len()
@@ -1162,8 +1175,7 @@ mod tests {
             "#EXTM3U\nfile:///{root_url}DJ/My%20Song.mp3\nFILE:/{root_url}DJ/My%20Song.mp3\nfile://localhost/{root_url}DJ/My%20Song.mp3\nMy%20Song.mp3\nfile:My Song.mp3\n"
         );
         let base_path = Path::new(root).join("Base");
-        let mut reader = m3u::Reader::new(m3u.as_bytes());
-        let file_paths = import_m3u_entries(reader.entries(), Some(&base_path)).unwrap();
+        let file_paths = import_m3u(m3u.as_bytes(), Some(&base_path)).unwrap();
         let expected = [
             song.clone(),
             song.clone(),
@@ -1174,8 +1186,7 @@ mod tests {
         .map(|path| FilePath::import_path(&path).unwrap());
         assert_eq!(file_paths, expected);
 
-        let mut reader = m3u::Reader::new("https://example.com/a.mp3".as_bytes());
-        assert!(import_m3u_entries(reader.entries(), Some(&base_path)).is_err());
+        assert!(import_m3u("https://example.com/a.mp3".as_bytes(), Some(&base_path)).is_err());
     }
 
     #[test]
@@ -1208,7 +1219,7 @@ mod tests {
             "base",
         ]);
         assert_eq!(args.db_file, current_dir.join(DEFAULT_DB_FILE));
-        let Command::ImportPlaylist(args) = args.command else {
+        let Command::Library(LibraryCommand::ImportPlaylist(args)) = args.command else {
             unreachable!();
         };
         assert_eq!(args.m3u_file, Some(current_dir.join("dir").join("set.m3u")));
@@ -1225,7 +1236,7 @@ mod tests {
             "music",
         ]);
         assert_eq!(args.db_file, current_dir.join("a").join("m.db"));
-        let Command::RelocateMissingTracks(args) = args.command else {
+        let Command::Library(LibraryCommand::RelocateMissingTracks(args)) = args.command else {
             unreachable!();
         };
         assert_eq!(args.base_dir, current_dir.join("new"));

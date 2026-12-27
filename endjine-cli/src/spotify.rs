@@ -20,7 +20,7 @@ use endjine::{
     },
 };
 
-use crate::MusicDirArgs;
+use crate::{Library, MusicDirArgs, open_library};
 
 #[derive(Debug, Args)]
 pub(crate) struct SpotifyArgs {
@@ -43,14 +43,6 @@ pub(crate) struct SpotifyArgs {
 }
 
 impl SpotifyArgs {
-    /// The arguments of the login command, which doesn't need the database.
-    pub(crate) const fn login_args(&self) -> Option<&LoginArgs> {
-        match &self.command {
-            SpotifyCommand::Login(login_args) => Some(login_args),
-            SpotifyCommand::Sync(_) | SpotifyCommand::Map(_) => None,
-        }
-    }
-
     fn token_file(&self) -> anyhow::Result<PathBuf> {
         data_file(self.token_file.as_ref(), "token.json")
     }
@@ -87,7 +79,7 @@ enum SpotifyCommand {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct LoginArgs {
+struct LoginArgs {
     /// Client id of your Spotify app.
     #[arg(long, env = "SPOTIFY_CLIENT_ID")]
     client_id: String,
@@ -233,7 +225,7 @@ fn data_file(file: Option<&PathBuf>, default: impl AsRef<Path>) -> anyhow::Resul
 }
 
 /// Authorizes access and stores the token.
-pub(crate) async fn login(args: &SpotifyArgs, login_args: &LoginArgs) -> anyhow::Result<()> {
+async fn login(args: &SpotifyArgs, login_args: &LoginArgs) -> anyhow::Result<()> {
     let LoginArgs {
         client_id,
         redirect_port,
@@ -256,19 +248,28 @@ pub(crate) async fn login(args: &SpotifyArgs, login_args: &LoginArgs) -> anyhow:
     Ok(())
 }
 
-/// Runs a command with the database.
-pub(crate) async fn run(
-    pool: &SqlitePool,
-    db_file_path: &Path,
-    library_path: LibraryPath,
-    args: &SpotifyArgs,
-) -> anyhow::Result<()> {
+/// Runs a command.
+///
+/// Only opens the database if needed.
+pub(crate) async fn run(db_file_path: &Path, args: &SpotifyArgs) -> anyhow::Result<()> {
     match &args.command {
-        SpotifyCommand::Login(_) => unreachable!("handled before opening the database"),
+        SpotifyCommand::Login(login_args) => login(args, login_args).await,
         SpotifyCommand::Sync(sync_args) => {
-            sync(pool, db_file_path, library_path, args, sync_args).await
+            let Library {
+                pool,
+                info: _,
+                path,
+            } = open_library(db_file_path).await?;
+            sync(&pool, db_file_path, path, args, sync_args).await
         }
-        SpotifyCommand::Map(map_args) => map(pool, &library_path, args, map_args).await,
+        SpotifyCommand::Map(map_args) => {
+            let Library {
+                pool,
+                info: _,
+                path,
+            } = open_library(db_file_path).await?;
+            map(&pool, &path, args, map_args).await
+        }
     }
 }
 
