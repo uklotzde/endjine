@@ -8,14 +8,15 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use anyhow::{Context as _, ensure};
+use anyhow::{Context as _, anyhow, ensure};
 use sqlx::{FromRow, SqliteConnection, SqliteExecutor, SqlitePool};
 use tokio::task::block_in_place;
 
 use super::map_concurrently;
 use crate::{
     CuesAndLoops, FileWriteMode, PerformanceData, TrackFileResolver, TrackId,
-    decode_track_data_sample_rate, read_audio_file_comment, update_audio_file_comment,
+    database::begin_exclusive, decode_track_data_sample_rate, read_audio_file_comment,
+    update_audio_file_comment,
 };
 
 /// Number of files that are read concurrently in advance.
@@ -288,8 +289,10 @@ fn prepare_export(row: &TrackRow, file_path: &Path) -> anyhow::Result<PreparedEx
 ///
 /// Tracks that have not been analyzed yet are skipped.
 ///
-/// All tracks are restored in a single transaction. With `dry_run` the
-/// database is not modified.
+/// All tracks are restored in a single, exclusive transaction. Engine DJ
+/// must be closed. Database errors abort the operation without modifying
+/// the database, while tracks with unreadable files or invalid tags are only
+/// counted as failed. With `dry_run` the database is not modified.
 ///
 /// Setting `abort` stops the operation before the next track, but only after
 /// pending file reads have finished. The database is not modified if the
@@ -299,8 +302,13 @@ pub async fn restore_cues_and_loops_from_file_tags(
     resolver: &TrackFileResolver,
     dry_run: bool,
     abort: &AtomicBool,
-) -> sqlx::Result<SyncCuesAndLoopsSummary> {
-    let mut tx = pool.begin().await?;
+) -> anyhow::Result<SyncCuesAndLoopsSummary> {
+    let mut tx = if dry_run {
+        // Deferred transaction that only acquires a shared lock for reading.
+        pool.begin().await?
+    } else {
+        begin_exclusive(pool, None).await?
+    };
     // All rows must be fetched in advance before modifying the database.
     let rows = TrackRow::fetch_all(&mut *tx).await?;
     let mut summary = SyncCuesAndLoopsSummary::default();
@@ -322,9 +330,9 @@ pub async fn restore_cues_and_loops_from_file_tags(
                 break 'chunks;
             }
             let result = match prepared {
-                Ok(Some(cues_and_loops)) => {
-                    restore_track(&mut tx, row, &cues_and_loops, dry_run).await
-                }
+                Ok(Some(cues_and_loops)) => restore_track(&mut tx, row, &cues_and_loops, dry_run)
+                    .await
+                    .with_context(|| format!("update track {track_id}", track_id = row.id))?,
                 Ok(None) => Ok(Outcome::Skipped),
                 Err(err) => Err(err),
             };
@@ -364,26 +372,32 @@ fn prepare_restore_track(row: &TrackRow, file_path: &Path) -> anyhow::Result<Opt
     Ok(Some(cues_and_loops))
 }
 
+/// Updates the database if the data differs.
+///
+/// Database errors are returned separately from errors that only affect this track.
 async fn restore_track(
     connection: &mut SqliteConnection,
     row: &TrackRow,
     cues_and_loops: &CuesAndLoops,
     dry_run: bool,
-) -> anyhow::Result<Outcome> {
+) -> sqlx::Result<anyhow::Result<Outcome>> {
     // Overwrite undecodable data.
     let current = row.decode().ok().flatten();
     if current.as_ref() == Some(cues_and_loops) {
-        return Ok(Outcome::Unchanged);
+        return Ok(Ok(Outcome::Unchanged));
     }
-    let columns = cues_and_loops.encode()?;
+    let columns = match cues_and_loops.encode() {
+        Ok(columns) => columns,
+        Err(err) => return Ok(Err(err)),
+    };
     if !dry_run {
-        let updated = PerformanceData::update_cues_and_loops(connection, row.id, &columns)
-            .await
-            .context("update database")?;
-        ensure!(updated, "not found");
+        let updated = PerformanceData::update_cues_and_loops(connection, row.id, &columns).await?;
+        if !updated {
+            return Ok(Err(anyhow!("not found")));
+        }
     }
     log::debug!("Restored track {track_id}", track_id = row.id);
-    Ok(Outcome::Updated)
+    Ok(Ok(Outcome::Updated))
 }
 
 #[cfg(test)]
@@ -393,7 +407,7 @@ mod tests {
     use crate::{
         Loop, MainCue, QuickCue, SLOT_COUNT,
         audio_file_comment::tests::flac_file,
-        test_db::{empty_database, insert_track},
+        test_db::{empty_database, execute, insert_track},
         test_dir::TestDir,
         tests::library_path,
     };
@@ -472,5 +486,66 @@ mod tests {
         };
         assert_eq!(export(false, false).await, up_to_date);
         assert_eq!(read_comment(), comment);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_rolls_back_after_database_error() {
+        let dir = TestDir::new("restore");
+        let resolver = TrackFileResolver::new(library_path(&dir));
+        let pool = empty_database().await;
+        let mut cues_and_loops = CuesAndLoops {
+            quick_cues: vec![QuickCue::EMPTY; SLOT_COUNT],
+            main_cue: MainCue {
+                adjusted_sample_offset: 1000.0,
+                is_adjusted: true,
+                default_sample_offset: 0.0,
+            },
+            loops: vec![Loop::EMPTY; SLOT_COUNT],
+            active_on_load_loops: 0,
+        };
+        let comment = cues_and_loops.update_gigtags_in_text("", None).unwrap();
+        // The database differs from the tags.
+        cues_and_loops.main_cue.adjusted_sample_offset = 2000.0;
+        let columns = cues_and_loops.encode().unwrap();
+        for id in [1, 2] {
+            fs::write(
+                dir.join(format!("{id}.flac")),
+                flac_file(&[&format!("COMMENT={comment}")]),
+            )
+            .unwrap();
+            insert_track(&pool, id, &format!("../{id}.flac")).await;
+            sqlx::query(
+                r#"INSERT OR REPLACE INTO "PerformanceData" ("trackId","trackData","quickCues","loops","activeOnLoadLoops") VALUES (?1,?2,?3,?4,?5)"#,
+            )
+            .bind(id)
+            .bind([0_u8].as_slice())
+            .bind(&columns.quick_cues)
+            .bind(&columns.loops)
+            .bind(columns.active_on_load_loops)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let restore = async || {
+            restore_cues_and_loops_from_file_tags(&pool, &resolver, false, &AtomicBool::new(false))
+                .await
+        };
+
+        execute(
+            &pool,
+            r#"CREATE TRIGGER "fail" BEFORE UPDATE ON "PerformanceData" WHEN NEW."trackId"=2 BEGIN SELECT RAISE(ABORT,'fail'); END"#,
+        )
+        .await;
+        assert!(restore().await.is_err());
+        execute(&pool, r#"DROP TRIGGER "fail""#).await;
+
+        // The first track has not been modified before.
+        let updated = |updated, unchanged| SyncCuesAndLoopsSummary {
+            updated,
+            unchanged,
+            ..Default::default()
+        };
+        assert_eq!(restore().await.unwrap(), updated(2, 0));
+        assert_eq!(restore().await.unwrap(), updated(0, 2));
     }
 }

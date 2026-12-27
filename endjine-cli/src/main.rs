@@ -89,6 +89,7 @@ enum Command {
     ///
     /// Replaces all cue points and loops of tracks with "enginedj" tags
     /// in the comment. Tracks without those tags are not modified.
+    /// Engine DJ must be closed.
     ///
     /// Press Ctrl+C once to abort, the database then remains unmodified.
     RestoreCuesAndLoops(SyncCuesAndLoopsArgs),
