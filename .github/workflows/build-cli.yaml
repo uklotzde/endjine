@@ -6,6 +6,9 @@
 # Same as file name.
 name: build-cli
 
+permissions:
+  contents: read
+
 env:
   # Disable incremental compilation for faster from-scratch builds.
   CARGO_INCREMENTAL: 0
