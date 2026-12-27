@@ -8,6 +8,11 @@ use std::io::{Read as _, Write as _};
 use anyhow::{Context as _, bail, ensure};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 
+/// Maximum capacity that is reserved in advance for decompressing a blob.
+///
+/// The size prefix might be corrupt and must not be trusted.
+const MAX_INITIAL_CAPACITY: usize = 64 * 1024;
+
 /// Decompresses a blob that has been compressed by `qCompress()` (Qt).
 ///
 /// The zlib stream is prefixed with its uncompressed size as
@@ -17,14 +22,21 @@ pub(super) fn q_uncompress(blob: &[u8]) -> anyhow::Result<Vec<u8>> {
         bail!("missing size prefix");
     };
     let size = u32::from_be_bytes(*size_prefix) as usize;
-    let mut uncompressed = Vec::with_capacity(size);
+    let mut uncompressed = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
+    // A single excess byte is sufficient for detecting a mismatch.
     ZlibDecoder::new(compressed)
+        .take(size as u64 + 1)
         .read_to_end(&mut uncompressed)
         .context("decompress")?;
     ensure!(
         uncompressed.len() == size,
-        "mismatching uncompressed size: expected {size} bytes, got {actual} bytes",
-        actual = uncompressed.len()
+        "mismatching uncompressed size: expected {size} bytes, got {actual}{or_more} bytes",
+        actual = uncompressed.len(),
+        or_more = if uncompressed.len() > size {
+            " or more"
+        } else {
+            ""
+        }
     );
     Ok(uncompressed)
 }
@@ -152,7 +164,7 @@ pub(super) fn encode_count(count: usize) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{q_compress, q_uncompress};
+    use super::{MAX_INITIAL_CAPACITY, q_compress, q_uncompress};
 
     #[test]
     fn q_compress_roundtrip() {
@@ -169,7 +181,15 @@ mod tests {
     #[test]
     fn q_uncompress_rejects_mismatching_size() {
         let mut compressed = q_compress(b"abc").unwrap();
-        compressed[3] = 4;
-        assert!(q_uncompress(&compressed).is_err());
+        for size in [0, 2, 4, u32::MAX] {
+            compressed[..4].copy_from_slice(&size.to_be_bytes());
+            assert!(q_uncompress(&compressed).is_err(), "{size}");
+        }
+    }
+
+    #[test]
+    fn q_uncompress_more_than_initial_capacity() {
+        let data = vec![1; MAX_INITIAL_CAPACITY + 1];
+        assert_eq!(q_uncompress(&q_compress(&data).unwrap()).unwrap(), data);
     }
 }
