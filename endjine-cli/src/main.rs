@@ -55,6 +55,8 @@ enum Command {
     /// Relocated tracks whose file size has changed are marked for reanalysis
     /// and metadata import by Engine DJ. Tracks that could not be relocated
     /// are listed at the end with the scores of their potential candidates.
+    /// Tracks whose file is missing in an empty directory are skipped,
+    /// because it might be the mount point of an unmounted volume.
     RelocateMissingTracks(RelocateMissingTracksArgs),
     /// Delete tracks whose files are missing.
     ///

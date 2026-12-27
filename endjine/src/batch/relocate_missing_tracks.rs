@@ -28,7 +28,12 @@ use super::map_concurrently;
 use crate::{
     TEMP_FILE_SUFFIX, TrackFileResolver, TrackId,
     audio_file_comment::relaxed_parse_options,
-    batch::{MissingTrack, find_missing_track_ids, find_track_file_issues::try_load_missing_track},
+    batch::{
+        MissingTrack,
+        find_track_file_issues::{
+            find_missing_track_files, is_nearest_dir_empty, try_load_missing_track,
+        },
+    },
     database::begin_exclusive,
     track_matching::{MatchOutcome, MatchThresholds, MetadataIndex, TrackMetadata, track_metadata},
 };
@@ -129,6 +134,9 @@ pub struct RelocateMissingTracksSummary {
 /// candidate of an ambiguous match. The path, file name, file type, and file
 /// size of relocated tracks are updated in a single, exclusive transaction.
 /// Engine DJ must be closed.
+///
+/// Tracks whose nearest existing directory is empty are skipped, because it
+/// might be the mount point of an unmounted volume.
 ///
 /// Relocated tracks whose file size differs from the stored size, or have no
 /// stored size, are marked as not analyzed and their metadata as not imported
@@ -281,16 +289,25 @@ fn relocation_outcomes(
 }
 
 /// Loads the missing tracks with their stored file size and their metadata for matching.
+///
+/// Tracks that might be located on an unmounted volume are skipped.
 async fn find_missing_tracks(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
 ) -> anyhow::Result<Vec<(MissingTrack, Option<u64>, TrackMetadata)>> {
-    let missing_ids = find_missing_track_ids(pool, resolver).await?;
-    let mut missing = Vec::with_capacity(missing_ids.len());
-    for id in missing_ids {
+    let missing_files = find_missing_track_files(pool, resolver).await?;
+    let mut missing = Vec::with_capacity(missing_files.len());
+    for (id, file_path) in missing_files {
         let Some((missing_track, track)) = try_load_missing_track(pool, id).await? else {
             continue;
         };
+        if block_in_place(|| is_nearest_dir_empty(&file_path)) {
+            log::warn!(
+                "Skipping track {id}, its file \"{path}\" is missing in an empty directory that might be an unmounted volume",
+                path = missing_track.path
+            );
+            continue;
+        }
         // Engine DJ uses the file name as title if the file has no title.
         let title = track.title.or_else(|| {
             track
@@ -591,8 +608,9 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     use super::{
-        MissingTrack, RELOCATION_MATCH_THRESHOLDS, RelocationFile, RelocationOutcome,
-        collect_audio_files, relocate_missing_tracks, relocation_outcomes, track_path_key,
+        MissingTrack, RELOCATION_MATCH_THRESHOLDS, RelocatedTrack, RelocationFile,
+        RelocationOutcome, collect_audio_files, relocate_missing_tracks, relocation_outcomes,
+        track_path_key,
     };
     use crate::{
         TrackFileResolver, TrackId,
@@ -743,6 +761,52 @@ mod tests {
                     .unwrap();
             assert_eq!(paths, ["../Music/Artist/a.flac", "../Music/Artist/b.flac"]);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn skip_tracks_of_unmounted_volumes() {
+        let dir = TestDir::new("relocate-unmounted");
+        for sub_dir in ["Mounted", "Backup"] {
+            fs::create_dir_all(dir.join(sub_dir)).unwrap();
+        }
+        fs::write(
+            dir.join("Backup").join("a.flac"),
+            flac_file(&["TITLE=a", "ARTIST=Artist"]),
+        )
+        .unwrap();
+        let pool = empty_database().await;
+        insert_track(&pool, 1, "../Mounted/Album/a.flac").await;
+        execute(
+            &pool,
+            r#"UPDATE "Track" SET "title"='a',"artist"='Artist' WHERE "id"=1"#,
+        )
+        .await;
+        let resolver = TrackFileResolver::new(library_path(&dir));
+        let relocate = async || {
+            relocate_missing_tracks(
+                &pool,
+                &resolver,
+                &dir.join("Backup"),
+                &RELOCATION_MATCH_THRESHOLDS,
+                None,
+                false,
+            )
+            .await
+            .unwrap()
+            .tracks
+        };
+
+        assert!(relocate().await.is_empty());
+
+        // The volume is mounted, but the file is missing.
+        fs::write(dir.join("Mounted").join("other.txt"), b"").unwrap();
+        assert!(matches!(
+            relocate().await[..],
+            [RelocatedTrack {
+                outcome: RelocationOutcome::Relocated { .. },
+                ..
+            }]
+        ));
     }
 
     #[test]

@@ -74,18 +74,22 @@ pub fn find_track_file_issues<'a>(
 /// are not considered missing. Files in a missing directory are only
 /// considered missing if the nearest existing ancestor directory is
 /// located inside of the [root directory](TrackFileResolver::root_dir).
-pub(crate) async fn find_missing_track_ids<'a>(
+///
+/// Returns the tracks with their file paths.
+pub(crate) async fn find_missing_track_files<'a>(
     executor: impl SqliteExecutor<'a> + 'a,
     resolver: &'a TrackFileResolver,
-) -> sqlx::Result<Vec<TrackId>> {
+) -> sqlx::Result<Vec<(TrackId, PathBuf)>> {
     find_track_file_issues(executor, resolver)
         .try_filter_map(|item| {
             let TrackFileIssueItem {
                 db_id, file_issue, ..
             } = item;
-            future::ready(Ok(
-                matches!(file_issue, TrackFileIssue::FileMissing { .. }).then_some(db_id)
-            ))
+            let missing = match file_issue {
+                TrackFileIssue::FileMissing { file_path } => Some((db_id, file_path)),
+                TrackFileIssue::PathUnresolved(_) | TrackFileIssue::FileError { .. } => None,
+            };
+            future::ready(Ok(missing))
         })
         .try_collect()
         .await
@@ -143,7 +147,7 @@ impl<'a> TrackFileChecker<'a> {
 
     /// Returns the file path of a track if the file is missing.
     ///
-    /// Same semantics as [`find_missing_track_ids()`]. Blocking file I/O.
+    /// Same semantics as [`find_missing_track_files()`]. Blocking file I/O.
     ///
     /// Parent directories are always checked again, because their volume
     /// might have been unmounted in the meantime.

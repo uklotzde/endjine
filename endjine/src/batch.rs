@@ -7,7 +7,6 @@ use std::{
 };
 
 mod find_track_file_issues;
-use self::find_track_file_issues::find_missing_track_ids;
 pub use self::find_track_file_issues::{
     MissingTrack, TrackFileIssue, TrackFileIssueItem, find_track_file_issues,
 };
