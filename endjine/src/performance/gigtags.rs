@@ -33,7 +33,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context as _, bail, ensure};
-use gigtag::DecodedTags;
+use gigtag::{DecodedTags, TagParts};
 
 use super::cues_and_loops::{
     Color, CuesAndLoops, Loop, MainCue, QuickCue, SLOT_COUNT, UNSET_SAMPLE_OFFSET,
@@ -77,7 +77,7 @@ fn is_main_gigtag(tag: &GigTag) -> bool {
         && tag
             .props()
             .first()
-            .is_some_and(|prop| prop.name == PROP_MAIN)
+            .is_some_and(|prop| prop.name() == PROP_MAIN)
 }
 
 /// Removes all tags of [`GIGTAG_FACET`] from a text, wherever they occur.
@@ -95,11 +95,9 @@ fn remove_gigtag_tokens(text: &str) -> String {
     remaining
 }
 
-fn prop(name: &str, value: impl Into<String>) -> GigTagProperty {
-    GigTagProperty {
-        name: name.to_owned(),
-        value: value.into(),
-    }
+fn prop(name: &str, value: impl Into<String>) -> anyhow::Result<GigTagProperty> {
+    GigTagProperty::new(name.to_owned(), value.into())
+        .with_context(|| format!("property \"{name}\""))
 }
 
 fn format_sample_offset(sample_offset: f64) -> anyhow::Result<String> {
@@ -154,20 +152,19 @@ fn parse_flag(value: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-fn new_tag(props: Vec<GigTagProperty>) -> GigTag {
-    let tag = GigTag {
+fn new_tag(props: Vec<GigTagProperty>) -> anyhow::Result<GigTag> {
+    GigTag::from_parts(TagParts {
         facet: GIGTAG_FACET.to_owned(),
         label: String::new(),
         props,
-    };
-    debug_assert!(tag.is_valid());
-    tag
+    })
+    .context("create tag")
 }
 
 /// Checks if the tag belongs to [`GIGTAG_FACET`].
 #[must_use]
 pub fn is_gigtag(tag: &GigTag) -> bool {
-    tag.facet == GIGTAG_FACET
+    tag.facet() == GIGTAG_FACET
 }
 
 impl CuesAndLoops {
@@ -202,13 +199,13 @@ impl CuesAndLoops {
                 sample_offset,
                 color,
             } = quick_cue;
-            let mut props = vec![prop(PROP_CUE, (index + 1).to_string())];
+            let mut props = vec![prop(PROP_CUE, (index + 1).to_string())?];
             if quick_cue.is_set() {
-                push_at(&mut props, sample_rate, &[Some(*sample_offset)]);
-                props.push(prop(PROP_SAMPLE, format_sample_offset(*sample_offset)?));
+                push_at(&mut props, sample_rate, &[Some(*sample_offset)])?;
+                props.push(prop(PROP_SAMPLE, format_sample_offset(*sample_offset)?)?);
             }
-            push_color_and_label(&mut props, *color, label);
-            tags.push(new_tag(props));
+            push_color_and_label(&mut props, *color, label)?;
+            tags.push(new_tag(props)?);
         }
 
         let mut unhandled_active_on_load_loops = *active_on_load_loops;
@@ -226,7 +223,7 @@ impl CuesAndLoops {
                 is_end_set,
                 color,
             } = lp;
-            let mut props = vec![prop(PROP_LOOP, (index + 1).to_string())];
+            let mut props = vec![prop(PROP_LOOP, (index + 1).to_string())?];
             push_at(
                 &mut props,
                 sample_rate,
@@ -234,13 +231,13 @@ impl CuesAndLoops {
                     is_start_set.then_some(*start_sample_offset),
                     is_end_set.then_some(*end_sample_offset),
                 ],
-            );
+            )?;
             for (name, is_set, sample_offset) in [
                 (PROP_START, *is_start_set, *start_sample_offset),
                 (PROP_END, *is_end_set, *end_sample_offset),
             ] {
                 if is_set {
-                    props.push(prop(name, format_sample_offset(sample_offset)?));
+                    props.push(prop(name, format_sample_offset(sample_offset)?)?);
                 } else {
                     // Only the sentinel value could be restored.
                     ensure!(
@@ -250,12 +247,12 @@ impl CuesAndLoops {
                     );
                 }
             }
-            push_color_and_label(&mut props, *color, label);
+            push_color_and_label(&mut props, *color, label)?;
             if is_active_on_load {
-                props.push(prop(PROP_ACTIVE, FLAG_VALUE));
+                props.push(prop(PROP_ACTIVE, FLAG_VALUE)?);
                 unhandled_active_on_load_loops &= !(1 << index);
             }
-            tags.push(new_tag(props));
+            tags.push(new_tag(props)?);
         }
         ensure!(
             unhandled_active_on_load_loops == 0,
@@ -290,7 +287,7 @@ impl CuesAndLoops {
             let mut props = Props::new(tag.props()).with_context(context)?;
             // Informational only.
             props.take(PROP_AT);
-            let kind = tag.props().first().map(|prop| prop.name.as_str());
+            let kind = tag.props().first().map(|prop| prop.name().as_str());
             match kind {
                 Some(PROP_MAIN) => {
                     ensure!(main_cue.is_none(), "duplicate main cue");
@@ -381,7 +378,7 @@ impl CuesAndLoops {
         decoded.tags.retain(|tag| !is_gigtag(tag));
         decoded.undecoded_prefix = remove_gigtag_tokens(&decoded.undecoded_prefix);
         decoded.tags.extend(self.to_gigtags(sample_rate)?);
-        decoded.reencode().context("encode tags")
+        Ok(decoded.reencode())
     }
 
     /// Decodes all information from the tags in a text field, e.g. a comment.
@@ -420,21 +417,21 @@ fn main_cue_tag(main_cue: &MainCue, sample_rate: Option<f64>) -> anyhow::Result<
     let mut props = vec![prop(
         PROP_MAIN,
         format_sample_offset(*adjusted_sample_offset)?,
-    )];
+    )?];
     let is_main_cue_set = is_sample_offset_set(*adjusted_sample_offset);
     push_at(
         &mut props,
         sample_rate,
         &[is_main_cue_set.then_some(*adjusted_sample_offset)],
-    );
+    )?;
     props.push(prop(
         PROP_DEFAULT,
         format_sample_offset(*default_sample_offset)?,
-    ));
+    )?);
     if *is_adjusted {
-        props.push(prop(PROP_ADJUSTED, FLAG_VALUE));
+        props.push(prop(PROP_ADJUSTED, FLAG_VALUE)?);
     }
-    Ok(new_tag(props))
+    new_tag(props)
 }
 
 /// Appends the informational property [`PROP_AT`].
@@ -446,14 +443,14 @@ fn push_at(
     props: &mut Vec<GigTagProperty>,
     sample_rate: Option<f64>,
     sample_offsets: &[Option<f64>],
-) {
+) -> anyhow::Result<()> {
     let Some(sample_rate) =
         sample_rate.filter(|sample_rate| sample_rate.is_finite() && *sample_rate > 0.0)
     else {
-        return;
+        return Ok(());
     };
     if sample_offsets.iter().all(Option::is_none) {
-        return;
+        return Ok(());
     }
     let at = sample_offsets
         .iter()
@@ -464,16 +461,22 @@ fn push_at(
         })
         .collect::<Vec<_>>()
         .join("-");
-    props.push(prop(PROP_AT, at));
+    props.push(prop(PROP_AT, at)?);
+    Ok(())
 }
 
-fn push_color_and_label(props: &mut Vec<GigTagProperty>, color: Color, label: &str) {
+fn push_color_and_label(
+    props: &mut Vec<GigTagProperty>,
+    color: Color,
+    label: &str,
+) -> anyhow::Result<()> {
     if !color.is_empty() {
-        props.push(prop(PROP_COLOR, color.to_string()));
+        props.push(prop(PROP_COLOR, color.to_string())?);
     }
     if !label.is_empty() {
-        props.push(prop(PROP_LABEL, label));
+        props.push(prop(PROP_LABEL, label)?);
     }
+    Ok(())
 }
 
 /// Properties of a tag by name that are consumed while parsing.
@@ -484,9 +487,12 @@ struct Props<'a> {
 impl<'a> Props<'a> {
     fn new(props: &'a [GigTagProperty]) -> anyhow::Result<Self> {
         let mut values = HashMap::with_capacity(props.len());
-        for GigTagProperty { name, value } in props {
+        for prop in props {
+            let name = prop.name();
             ensure!(
-                values.insert(name.as_str(), value.as_str()).is_none(),
+                values
+                    .insert(name.as_str(), prop.value().as_str())
+                    .is_none(),
                 "duplicate property \"{name}\""
             );
         }
@@ -566,7 +572,7 @@ mod tests {
             let tags = cues_and_loops.to_gigtags(sample_rate).unwrap();
             assert!(
                 tags.iter()
-                    .all(|tag| tag.props().iter().all(|prop| prop.name != "at"))
+                    .all(|tag| tag.props().iter().all(|prop| prop.name() != "at"))
             );
             let decoded = CuesAndLoops::from_gigtags(&tags).unwrap().unwrap();
             assert_eq!(decoded, cues_and_loops);
