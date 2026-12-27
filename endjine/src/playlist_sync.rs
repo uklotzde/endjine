@@ -21,7 +21,7 @@
 mod edit;
 #[cfg(test)]
 pub(crate) use self::edit::apply_list_edit;
-pub(crate) use self::edit::{ListEdit, plan_list_edits};
+pub(crate) use self::edit::{ListEdit, plan_list_edits, plan_missing_inserts};
 
 mod isrc;
 

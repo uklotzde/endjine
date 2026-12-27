@@ -6,6 +6,7 @@
 use std::{collections::HashSet, fmt, path::Path};
 
 use anyhow::{Context as _, ensure};
+use itertools::Itertools as _;
 use sqlx::SqlitePool;
 
 use crate::{OriginTrackRef, Playlist, PlaylistId, TrackFileResolver, database::begin_exclusive};
@@ -14,7 +15,8 @@ use super::{
     Entries, InitialSync, ListEdit, LocalEntry, MappingStore, MatchThresholds, PairingParams,
     RemoteEntry, RemoteSearch, RemoteTrack, ReportTrack, Side, SideChanges, SideKey, Status,
     SyncReport, SyncState, UnpairedReason, UnpairedTrack, load_local_playlist,
-    load_local_playlist_keys, pair_entries, plan_list_edits, plan_sync, rekey_base, target_keys,
+    load_local_playlist_keys, pair_entries, plan_list_edits, plan_missing_inserts, plan_sync,
+    rekey_base, target_keys,
 };
 
 /// Name and version of a remote playlist.
@@ -105,6 +107,11 @@ pub struct SyncParams<'a> {
 /// The new state is saved after the changes have been applied, before anything else
 /// could fail. Otherwise the next synchronization would merge against an
 /// outdated base.
+///
+/// Duplicates in the remote playlist are removed and re-inserted. If this fails
+/// or is interrupted, the next synchronization must not mistake the missing
+/// items for removals by the user. Their pairs are removed from the stored
+/// state in advance.
 ///
 /// New automatic matches are added to the mappings, which are saved
 /// in any case, i.e. also after a dry run or a failure.
@@ -221,6 +228,7 @@ async fn sync<R: RemotePlaylist>(
         local_current_keys: &local_current_keys,
         remote_edits,
         remote_target_keys: &remote_target_keys,
+        previous_state: state,
     };
     let version = apply_changes(pool, remote, params, version, changes).await?;
     report.applied = true;
@@ -331,23 +339,113 @@ pub(crate) fn plan_remote_edits<R: RemotePlaylist>(
     current_keys: &[R::Key],
     target_keys: &[R::Key],
 ) -> anyhow::Result<Vec<ListEdit<String>>> {
-    // Only paired items are removed or inserted, all others must only be moved.
-    let items = |keys: Vec<R::Key>| {
-        keys.into_iter()
-            .map(|key| {
-                key.pair_key().map(ToOwned::to_owned).with_context(|| {
-                    format!(
-                        "unexpected modification of {service} playlist item {key}",
-                        service = R::SERVICE
-                    )
-                })
-            })
-            .collect::<anyhow::Result<Vec<_>>>()
-    };
     plan_list_edits(current_keys, target_keys, R::MAX_ITEMS_PER_EDIT)
         .into_iter()
-        .map(|edit| edit.try_map_items(items))
+        .map(|edit| edit.try_map_items(pair_keys::<R>))
         .collect()
+}
+
+/// Converts the keys of items that are removed or inserted.
+///
+/// Only paired items are removed or inserted, all others must only be moved.
+fn pair_keys<R: RemotePlaylist>(keys: Vec<R::Key>) -> anyhow::Result<Vec<String>> {
+    keys.into_iter()
+        .map(|key| {
+            key.pair_key().map(ToOwned::to_owned).with_context(|| {
+                format!(
+                    "unexpected modification of {service} playlist item {key}",
+                    service = R::SERVICE
+                )
+            })
+        })
+        .collect()
+}
+
+/// The items that are removed and then inserted again by the edits.
+fn reinserted_items(edits: &[ListEdit<String>]) -> HashSet<String> {
+    let mut removed = HashSet::new();
+    let mut reinserted = HashSet::new();
+    for edit in edits {
+        match edit {
+            ListEdit::Remove { items } => removed.extend(items),
+            ListEdit::Insert { items, .. } => {
+                reinserted.extend(items.iter().filter(|item| removed.contains(item)).cloned());
+            }
+            ListEdit::Move { .. } => (),
+        }
+    }
+    reinserted
+}
+
+/// Applies the edits to the remote playlist.
+///
+/// If an edit fails, the `reinserted` items that are missing are inserted
+/// again before returning the error. Returns the new version.
+async fn apply_remote_edits<R: RemotePlaylist>(
+    remote: &R,
+    mut version: String,
+    edits: Vec<ListEdit<String>>,
+    reinserted: &HashSet<String>,
+    target_keys: &[R::Key],
+) -> anyhow::Result<String> {
+    for edit in edits {
+        match remote.apply_edit(edit, &version).await {
+            Ok(new_version) => version = new_version,
+            Err(err) => {
+                if !reinserted.is_empty()
+                    && let Err(restore_err) =
+                        restore_missing_items(remote, reinserted, target_keys).await
+                {
+                    log::error!(
+                        "Failed to restore items of the {service} playlist, some of them might be missing: {items}: {restore_err:#}",
+                        service = R::SERVICE,
+                        items = reinserted.iter().join(", ")
+                    );
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(version)
+}
+
+/// Inserts those of the `reinserted` items that are missing in the remote playlist.
+///
+/// The playlist is read again, because a failed edit might have been applied anyway.
+async fn restore_missing_items<R: RemotePlaylist>(
+    remote: &R,
+    reinserted: &HashSet<String>,
+    target_keys: &[R::Key],
+) -> anyhow::Result<()> {
+    let mut version = remote.info().await?.version;
+    let current_keys = remote
+        .read_items()
+        .await?
+        .into_iter()
+        .map(|item| item.key)
+        .collect::<Vec<_>>();
+    // Other items are only identified by their previous position.
+    let target_keys = target_keys
+        .iter()
+        .filter(|key| key.pair_key().is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    let restorable = reinserted
+        .iter()
+        .map(|key| R::Key::from_pair_key(key))
+        .collect();
+    let edits = plan_missing_inserts(
+        &current_keys,
+        &target_keys,
+        &restorable,
+        R::MAX_ITEMS_PER_EDIT,
+    );
+    for edit in edits {
+        version = remote
+            .apply_edit(edit.try_map_items(pair_keys::<R>)?, &version)
+            .await?;
+    }
+    Ok(())
 }
 
 /// The planned changes of both playlists.
@@ -359,6 +457,8 @@ struct PlannedChanges<'a, K> {
     local_target: Option<(Vec<OriginTrackRef>, &'a [String])>,
     remote_edits: Vec<ListEdit<String>>,
     remote_target_keys: &'a [K],
+    /// The state of the previous synchronization, if any.
+    previous_state: Option<SyncState>,
 }
 
 /// Applies the changes to both playlists.
@@ -378,10 +478,12 @@ async fn apply_changes<R: RemotePlaylist>(
         local_target,
         remote_edits,
         remote_target_keys,
+        previous_state,
     } = changes;
     let SyncParams {
         local_playlist_path,
         backup_file_path,
+        state_file,
         ..
     } = *params;
     let service = R::SERVICE;
@@ -432,11 +534,22 @@ async fn apply_changes<R: RemotePlaylist>(
             "Updating {service} playlist with {count} operation(s)",
             count = remote_edits.len()
         );
-        for edit in remote_edits {
-            version = remote.apply_edit(edit, &version).await.with_context(|| {
-                format!("modify {service} playlist, the local playlist remains unmodified")
-            })?;
+        let reinserted = reinserted_items(&remote_edits);
+        if let Some(mut state) = previous_state.filter(|_| !reinserted.is_empty()) {
+            state.base.retain(|pair| !reinserted.contains(&pair.remote));
+            state.save(state_file).context("save interim sync state")?;
         }
+        version = apply_remote_edits(
+            remote,
+            version,
+            remote_edits,
+            &reinserted,
+            remote_target_keys,
+        )
+        .await
+        .with_context(|| {
+            format!("modify {service} playlist, the local playlist remains unmodified")
+        })?;
         remote.verify(remote_target_keys).await?;
     }
     if let Some(tx) = tx {
@@ -450,4 +563,184 @@ async fn apply_changes<R: RemotePlaylist>(
         );
     }
     Ok(version)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::{Cell, RefCell},
+        future,
+    };
+
+    use anyhow::bail;
+
+    use crate::{
+        playlist_sync::{
+            PairKey, RemoteCandidate, RemoteSearch, SearchTerms, TrackMetadata, apply_list_edit,
+            load_local_tracks,
+        },
+        test_db::{empty_database, execute, insert_track},
+        test_dir::TestDir,
+        tests::library_path,
+    };
+
+    use super::*;
+
+    /// A remote playlist whose inserts fail for a number of times.
+    struct FakePlaylist {
+        items: RefCell<Vec<String>>,
+        failing_inserts: Cell<usize>,
+    }
+
+    impl RemoteSearch for FakePlaylist {
+        const SERVICE: &'static str = "Fake";
+
+        fn isrc_query(&self, isrc: &str) -> String {
+            isrc.to_owned()
+        }
+
+        fn text_queries(&self, _terms: &SearchTerms, _metadata: &TrackMetadata) -> Vec<String> {
+            Vec::new()
+        }
+
+        async fn search(&self, _query: &str) -> anyhow::Result<Vec<RemoteCandidate>> {
+            future::ready(Ok(Vec::new())).await
+        }
+    }
+
+    impl RemotePlaylist for FakePlaylist {
+        type Key = String;
+
+        const MAX_ITEMS_PER_EDIT: usize = 10;
+
+        fn id(&self) -> &'static str {
+            "remote"
+        }
+
+        async fn info(&self) -> anyhow::Result<RemotePlaylistInfo> {
+            let info = RemotePlaylistInfo {
+                name: String::new(),
+                version: String::new(),
+            };
+            future::ready(Ok(info)).await
+        }
+
+        async fn read_items(&self) -> anyhow::Result<Vec<RemoteItem<String>>> {
+            let items = self
+                .items
+                .borrow()
+                .iter()
+                .map(|id| RemoteItem {
+                    key: id.clone(),
+                    track: Ok(RemoteTrack {
+                        id: id.clone(),
+                        metadata: TrackMetadata::default(),
+                    }),
+                    report: ReportTrack::default(),
+                })
+                .collect();
+            future::ready(Ok(items)).await
+        }
+
+        async fn apply_edit(
+            &self,
+            edit: ListEdit<String>,
+            _version: &str,
+        ) -> anyhow::Result<String> {
+            if matches!(edit, ListEdit::Insert { .. })
+                && let Some(remaining) = self.failing_inserts.get().checked_sub(1)
+            {
+                self.failing_inserts.set(remaining);
+                bail!("insert failed");
+            }
+            apply_list_edit(&mut self.items.borrow_mut(), &edit);
+            future::ready(Ok(String::new())).await
+        }
+
+        async fn verify(&self, target_keys: &[String]) -> anyhow::Result<()> {
+            let is_equal = *self.items.borrow() == target_keys;
+            future::ready(is_equal.then_some(()).context("mismatch")).await
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_reinsertion_of_duplicates_is_not_a_removal() {
+        // The first insert fails, then also the insert for restoring the items.
+        for (failing_inserts, expected_after_failure) in
+            [(1, &["ra", "rx", "rb"][..]), (2, &["ra", "rb"])]
+        {
+            let dir = TestDir::new(&format!("sync-reinsert-{failing_inserts}"));
+            let state_file = dir.join("state.json");
+            let mapping_file = dir.join("mappings.json");
+            let pool = empty_database().await;
+            execute(
+                &pool,
+                r#"INSERT INTO "Playlist" ("id","title","parentListId","isPersisted","nextListId","lastEditTime","isExplicitlyExported") VALUES
+                (1,'local',0,1,0,'2026-01-01 00:00:00',0);"#,
+            )
+            .await;
+            let mut mappings = MappingStore::default();
+            let mut base = Vec::new();
+            for (id, name) in [(1, "a"), (2, "x"), (3, "b")] {
+                let pair = PairKey {
+                    local: format!("../{name}.mp3"),
+                    remote: format!("r{name}"),
+                };
+                insert_track(&pool, id, &pair.local).await;
+                mappings.set_manual(&pair.local, &pair.remote);
+                base.push(pair);
+            }
+            mappings.save(&mapping_file).unwrap();
+            // A nil UUID is replaced by a trigger.
+            execute(
+                &pool,
+                r#"UPDATE "Track" SET "originDatabaseUuid"='00000000-0000-0000-0000-000000000001'"#,
+            )
+            .await;
+            let track_refs = load_local_tracks(&pool)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|track| track.track_ref);
+            Playlist::append_tracks(
+                &mut pool.acquire().await.unwrap(),
+                PlaylistId::new(1),
+                track_refs,
+            )
+            .await
+            .unwrap();
+            SyncState::new("local".into(), "remote".into(), None, base.clone())
+                .save(&state_file)
+                .unwrap();
+            let remote = FakePlaylist {
+                items: RefCell::new(["ra", "rx", "rb", "rx"].map(ToOwned::to_owned).into()),
+                failing_inserts: Cell::new(failing_inserts),
+            };
+            let resolver = TrackFileResolver::new(library_path(&dir));
+            let params = SyncParams {
+                resolver: &resolver,
+                local_playlist_path: "local",
+                initial: None,
+                preferred: Side::Local,
+                thresholds: MatchThresholds::default(),
+                search: false,
+                dry_run: false,
+                backup_file_path: None,
+                state_file: &state_file,
+                mapping_file: &mapping_file,
+            };
+
+            assert!(sync_playlist(&pool, &remote, &params).await.is_err());
+            assert_eq!(*remote.items.borrow(), expected_after_failure);
+
+            sync_playlist(&pool, &remote, &params).await.unwrap();
+            assert_eq!(*remote.items.borrow(), ["ra", "rx", "rb"]);
+            let local_keys =
+                load_local_playlist_keys(&mut pool.acquire().await.unwrap(), PlaylistId::new(1))
+                    .await
+                    .unwrap();
+            assert_eq!(local_keys, ["../a.mp3", "../x.mp3", "../b.mp3"]);
+            assert_eq!(SyncState::load(&state_file).unwrap().unwrap().base, base);
+        }
+    }
 }

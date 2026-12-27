@@ -200,23 +200,62 @@ where
         if working_set.contains(item) {
             continue;
         }
-        // Extend the preceding insert if the items are consecutive.
-        if let Some(ListEdit::Insert {
-            position: start,
-            items,
-        }) = edits.last_mut()
-            && *start + items.len() == position
-            && items.len() < max_batch_size
-        {
-            items.push(item.clone());
-        } else {
-            edits.push(ListEdit::Insert {
-                position,
-                items: vec![item.clone()],
-            });
-        }
+        push_insert(&mut edits, position, item.clone(), max_batch_size);
     }
 
+    edits
+}
+
+/// Adds the insert of an item.
+///
+/// Extends the preceding insert if the items are consecutive.
+fn push_insert<K>(edits: &mut Vec<ListEdit<K>>, position: usize, item: K, max_batch_size: usize) {
+    if let Some(ListEdit::Insert {
+        position: start,
+        items,
+    }) = edits.last_mut()
+        && *start + items.len() == position
+        && items.len() < max_batch_size
+    {
+        items.push(item);
+    } else {
+        edits.push(ListEdit::Insert {
+            position,
+            items: vec![item],
+        });
+    }
+}
+
+/// Plans the inserts of missing items after their predecessor in the target list.
+///
+/// Only items that are contained in both `restorable` and the target are
+/// inserted. All other differences between both lists are ignored. The
+/// current list might contain duplicates.
+#[must_use]
+pub(crate) fn plan_missing_inserts<K>(
+    current: &[K],
+    target: &[K],
+    restorable: &HashSet<K>,
+    max_batch_size: usize,
+) -> Vec<ListEdit<K>>
+where
+    K: Clone + Eq + Hash,
+{
+    debug_assert!(max_batch_size > 0);
+    let mut working = current.to_vec();
+    let mut edits = Vec::new();
+    for (index, item) in target.iter().enumerate() {
+        if !restorable.contains(item) || working.contains(item) {
+            continue;
+        }
+        let position = target[..index]
+            .iter()
+            .rev()
+            .find_map(|predecessor| working.iter().position(|other| other == predecessor))
+            .map_or(0, |predecessor| predecessor + 1);
+        push_insert(&mut edits, position, item.clone(), max_batch_size);
+        working.insert(position, item.clone());
+    }
     edits
 }
 
@@ -307,6 +346,23 @@ mod tests {
     fn duplicates_are_reinserted() {
         check(&[1, 2, 1, 3], &[1, 2, 3], 10);
         check(&[1, 1], &[1], 10);
+    }
+
+    #[test]
+    fn missing_items_are_inserted_after_their_predecessor() {
+        // 1 and 7 are missing, but not restorable. 9 is not contained in the target.
+        let mut list = vec![5, 3, 5];
+        let edits = plan_missing_inserts(
+            &list,
+            &[1, 2, 3, 4, 6, 7, 8, 5],
+            &[2, 3, 4, 6, 8, 9].into(),
+            2,
+        );
+        for edit in &edits {
+            apply_list_edit(&mut list, edit);
+        }
+        assert_eq!(list, [2, 5, 3, 4, 6, 8, 5]);
+        assert_eq!(edits.len(), 3);
     }
 
     #[test]
