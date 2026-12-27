@@ -93,16 +93,20 @@ impl SpotifyClient {
     ///
     /// Retries after the access token has expired, the request has been
     /// rate-limited, or the connection could not be established. Only
-    /// `idempotent` requests are also retried after timeouts and server
+    /// idempotent requests are also retried after timeouts and server
     /// errors, because the server might have applied them anyway.
     ///
     /// Fails with a [`RateLimitError`] if the request is still rate-limited after
     /// all retries or if the server requests to wait for too long.
     async fn send(
         &self,
-        idempotent: bool,
+        idempotency: Idempotency,
         build: impl Fn(&reqwest::Client) -> RequestBuilder,
     ) -> anyhow::Result<Response> {
+        let is_idempotent = match idempotency {
+            Idempotency::Idempotent => true,
+            Idempotency::NotIdempotent => false,
+        };
         let mut retries = 0;
         // Only one refresh after a rejected token, a proactive refresh
         // before the expiry must not prevent a refresh after a 401.
@@ -114,7 +118,7 @@ impl SpotifyClient {
                 Ok(response) => response,
                 Err(err)
                     if retries < MAX_RETRIES
-                        && (err.is_connect() || (idempotent && err.is_timeout())) =>
+                        && (err.is_connect() || (is_idempotent && err.is_timeout())) =>
                 {
                     retries += 1;
                     let delay = backoff(retries);
@@ -142,7 +146,7 @@ impl SpotifyClient {
                     .with_context(|| format!("request {url}", url = response.url().path()));
             }
             if retries < MAX_RETRIES
-                && (is_rate_limited || (idempotent && status.is_server_error()))
+                && (is_rate_limited || (is_idempotent && status.is_server_error()))
             {
                 retries += 1;
                 let delay = retry_after
@@ -164,10 +168,10 @@ impl SpotifyClient {
     /// Sends a request with retries and parses the JSON response.
     async fn send_json<T: DeserializeOwned>(
         &self,
-        idempotent: bool,
+        idempotency: Idempotency,
         build: impl Fn(&reqwest::Client) -> RequestBuilder,
     ) -> anyhow::Result<T> {
-        self.send(idempotent, build)
+        self.send(idempotency, build)
             .await?
             .json()
             .await
@@ -175,12 +179,13 @@ impl SpotifyClient {
     }
 
     async fn get<T: DeserializeOwned>(&self, url: &str) -> anyhow::Result<T> {
-        self.send_json(true, |http| http.get(url)).await
+        self.send_json(Idempotency::Idempotent, |http| http.get(url))
+            .await
     }
 
     /// Modifies the items of a playlist.
     ///
-    /// Only `idempotent` requests are retried after ambiguous failures.
+    /// Only idempotent requests are retried after ambiguous failures.
     ///
     /// Returns the new snapshot id.
     async fn modify_items(
@@ -188,11 +193,11 @@ impl SpotifyClient {
         method: Method,
         playlist_id: &str,
         body: &impl Serialize,
-        idempotent: bool,
+        idempotency: Idempotency,
     ) -> anyhow::Result<String> {
         let url = format!("{API_BASE_URL}/playlists/{playlist_id}/items");
         let response: SnapshotResponse = self
-            .send_json(idempotent, |http| {
+            .send_json(idempotency, |http| {
                 http.request(method.clone(), &url).json(body)
             })
             .await?;
@@ -228,7 +233,7 @@ impl SpotifyClient {
     pub(crate) async fn search_tracks(&self, query: &str) -> anyhow::Result<Vec<Track>> {
         let limit = MAX_SEARCH_LIMIT.to_string();
         let response: SearchResponse = self
-            .send_json(true, |http| {
+            .send_json(Idempotency::Idempotent, |http| {
                 http.get(format!("{API_BASE_URL}/search")).query(&[
                     ("q", query),
                     ("type", "track"),
@@ -258,7 +263,12 @@ impl SpotifyClient {
         debug_assert!(uris.len() <= MAX_ITEMS_PER_REQUEST);
         self
             // Retrying might insert the items twice.
-            .modify_items(Method::POST, playlist_id, &Body { uris, position }, false)
+            .modify_items(
+                Method::POST,
+                playlist_id,
+                &Body { uris, position },
+                Idempotency::NotIdempotent,
+            )
             .await
             .context("add playlist items")
     }
@@ -288,7 +298,7 @@ impl SpotifyClient {
         };
         self
             // Removing all occurrences again has no effect.
-            .modify_items(Method::DELETE, playlist_id, &body, true)
+            .modify_items(Method::DELETE, playlist_id, &body, Idempotency::Idempotent)
             .await
             .context("remove playlist items")
     }
@@ -320,10 +330,20 @@ impl SpotifyClient {
         };
         self
             // Retrying might move the item twice.
-            .modify_items(Method::PUT, playlist_id, &body, false)
+            .modify_items(Method::PUT, playlist_id, &body, Idempotency::NotIdempotent)
             .await
             .context("reorder playlist items")
     }
+}
+
+/// Determines if a request could be repeated after an ambiguous failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Idempotency {
+    /// Applying the request again has no effect.
+    Idempotent,
+
+    /// The request must not be applied twice.
+    NotIdempotent,
 }
 
 fn backoff(retries: u32) -> Duration {
