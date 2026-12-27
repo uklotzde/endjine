@@ -447,13 +447,14 @@ fn match_within_playlists<K>(
         let (Some(track), Some(metadata)) = (entry.track(), entry.metadata()) else {
             continue;
         };
+        // A shared ISRC matches regardless of the title and artists.
+        let isrc = isrcs.cached(track);
+        let metadata = metadata.clone().with_isrc(isrc.as_deref());
         if !metadata.is_matchable()
-            || matches!(select(metadata, &candidates), MatchOutcome::Unmatched)
+            || matches!(select(&metadata, &candidates), MatchOutcome::Unmatched)
         {
             continue;
         }
-        let isrc = isrcs.cached(track);
-        let metadata = metadata.clone().with_isrc(isrc.as_deref());
         unpaired.push((entry.key.as_str(), metadata));
     }
     loop {
@@ -768,12 +769,14 @@ fn resolve_outcome(
 
 #[cfg(test)]
 mod tests {
-    use std::future;
+    use std::{fs, future};
 
     use crate::{
         DbUuid, TrackId,
+        audio_file_comment::tests::flac_file,
         playlist_sync::{InitialSync, Side, plan_sync, target_keys},
         test_db::empty_database,
+        test_dir::TestDir,
         tests::{library_path, root_path},
     };
 
@@ -941,6 +944,27 @@ mod tests {
             Some(pair_key("../b.mp3", "r2"))
         );
         assert!(matches!(entries.remote[0].status, Status::Unpaired(_)));
+    }
+
+    #[tokio::test]
+    async fn shared_isrc_matches_regardless_of_metadata() {
+        let dir = TestDir::new("pairing-isrc");
+        fs::write(dir.join("a.flac"), flac_file(&["ISRC=USRC17607839"])).unwrap();
+        for title in ["Transliterated", ""] {
+            let mut entries = entries(&[local_track(1, "../a.flac", title)], &[("r", "Song")]);
+            let remote_track = entries.remote[0].track.as_mut().unwrap();
+            remote_track.metadata = metadata("Song").with_isrc(Some("USRC17607839"));
+            let resolver = TrackFileResolver::new(library_path(&dir));
+            let isrcs = LocalIsrcs::new(&resolver);
+            read_open_isrcs(&entries.local, &isrcs).await;
+            let mut mappings = MappingStore::default();
+            match_within_playlists(&mut mappings, &entries, &isrcs, &MatchThresholds::default());
+            assert_eq!(
+                mappings.find_by_remote("r").and_then(Mapping::pair),
+                Some(pair_key("../a.flac", "r")),
+                "{title}"
+            );
+        }
     }
 
     #[tokio::test]
