@@ -75,7 +75,8 @@ pub enum RelocationOutcome {
         /// The file content has probably changed and the track has been
         /// marked for reanalysis and metadata import by Engine DJ.
         ///
-        /// Determined by comparing the file size with the stored size.
+        /// Determined by comparing the file size, and the file type and
+        /// duration if the size differs.
         reanalyze: bool,
     },
 
@@ -129,7 +130,8 @@ pub struct RelocateMissingTracksSummary {
 /// base directory and its subdirectories that are not referenced by any
 /// track. Files that are already referenced are never used, even if they
 /// match better. The default [`RELOCATION_MATCH_THRESHOLDS`] are stricter
-/// than for synchronizing playlists. Only unambiguous matches are relocated, and
+/// than for synchronizing playlists. Files of a different version according
+/// to the title, e.g. live or instrumental, are never used. Only unambiguous matches are relocated, and
 /// only if the file is neither matched by another missing track nor a
 /// candidate of an ambiguous match. The path, file name, file type, and file
 /// size of relocated tracks are updated in a single, exclusive transaction.
@@ -138,12 +140,16 @@ pub struct RelocateMissingTracksSummary {
 /// Tracks whose nearest existing directory is empty are skipped, because it
 /// might be the mount point of an unmounted volume.
 ///
-/// Relocated tracks whose file size differs from the stored size, or have no
-/// stored size, are marked as not analyzed and their metadata as not imported
-/// to be reanalyzed and reimported by Engine DJ. Tracks with an identical file
-/// size keep their analysis results and metadata, because reanalysis would
-/// discard manual adjustments like a corrected beat grid and reimport would
-/// overwrite metadata edited in Engine DJ.
+/// Relocated tracks whose audio has probably changed are marked as not analyzed
+/// and their metadata as not imported to be reanalyzed and reimported by
+/// Engine DJ. All other tracks keep their analysis results and metadata, because
+/// reanalysis would discard manual adjustments like a corrected beat grid and
+/// reimport would overwrite metadata edited in Engine DJ.
+///
+/// The audio is considered as unchanged if the file size equals the stored
+/// size. Otherwise the file type and the duration must be the same, because
+/// writing tags might also change the file size, e.g. when exporting cues and
+/// loops. Tracks without a stored size are always reanalyzed.
 ///
 /// The database is backed up before into the given file, if any, but only
 /// if tracks are relocated. The database is neither modified nor backed up
@@ -197,7 +203,7 @@ pub async fn relocate_missing_tracks(
         map_concurrently(&missing, |(_, _, metadata)| {
             metadata
                 .is_matchable()
-                .then(|| index.find(metadata, thresholds))
+                .then(|| index.find_same_version(metadata, thresholds))
         })
     });
     let matched = missing
@@ -220,6 +226,34 @@ pub async fn relocate_missing_tracks(
         update_track_paths(pool, backup_file_path, &summary.tracks).await?;
     }
     Ok(summary)
+}
+
+/// Maximum duration difference in seconds of the same audio.
+///
+/// The durations in the database are whole seconds.
+const SAME_AUDIO_DURATION_TOLERANCE_SECS: f64 = 1.0;
+
+/// Checks if the audio of a relocated track has probably changed.
+fn is_audio_changed(
+    old_track_path: &str,
+    old_file_bytes: Option<u64>,
+    file: &RelocationFile,
+    duration_diff_secs: Option<f64>,
+) -> bool {
+    let Some(old_file_bytes) = old_file_bytes else {
+        return true;
+    };
+    if old_file_bytes == file.file_bytes {
+        return false;
+    }
+    // The size also changes when writing tags.
+    let is_same_file_type = Path::new(old_track_path)
+        .extension()
+        .zip(file.file_path.extension())
+        .is_some_and(|(old, new)| old.eq_ignore_ascii_case(new));
+    let is_same_duration =
+        duration_diff_secs.is_some_and(|diff| diff <= SAME_AUDIO_DURATION_TOLERANCE_SECS);
+    !(is_same_file_type && is_same_duration)
 }
 
 /// Determines the relocation outcomes from the match outcomes.
@@ -257,7 +291,12 @@ fn relocation_outcomes(
                         .collect::<Vec<_>>();
                     let file = files[index].clone();
                     if other_track_ids.is_empty() {
-                        let reanalyze = file_bytes != Some(file.file_bytes);
+                        let reanalyze = is_audio_changed(
+                            &track.path,
+                            file_bytes,
+                            &file,
+                            score.duration_diff_secs,
+                        );
                         RelocationOutcome::Relocated {
                             file,
                             score: score.score,
@@ -599,8 +638,8 @@ mod tests {
 
     use super::{
         MissingTrack, RELOCATION_MATCH_THRESHOLDS, RelocatedTrack, RelocationFile,
-        RelocationOutcome, collect_audio_files, relocate_missing_tracks, relocation_outcomes,
-        track_path_key,
+        RelocationOutcome, collect_audio_files, is_audio_changed, relocate_missing_tracks,
+        relocation_outcomes, track_path_key,
     };
     use crate::{
         TrackFileResolver, TrackId,
@@ -706,6 +745,86 @@ mod tests {
                 "{file_bytes:?}"
             );
         }
+    }
+
+    #[test]
+    fn audio_is_unchanged_after_writing_tags() {
+        let file = file("x.mp3");
+        for (old_path, old_file_bytes, duration_diff_secs, expected) in [
+            // Only the tags have changed.
+            ("../a.mp3", Some(999), Some(0.0), false),
+            ("../a.MP3", Some(999), Some(0.9), false),
+            // Different duration or file type.
+            ("../a.mp3", Some(999), Some(1.1), true),
+            ("../a.flac", Some(999), Some(0.0), true),
+            // Unknown duration or size.
+            ("../a.mp3", Some(999), None, true),
+            ("../a.mp3", None, Some(0.0), true),
+            // Same size.
+            ("../a.mp3", Some(1000), None, false),
+        ] {
+            assert_eq!(
+                is_audio_changed(old_path, old_file_bytes, &file, duration_diff_secs),
+                expected,
+                "{old_path} {old_file_bytes:?} {duration_diff_secs:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relocate_only_to_same_version() {
+        const TITLE: &str = "Everybody Wants to Rule the World";
+        let dir = TestDir::new("version");
+        let music_dir = dir.join("Music");
+        fs::create_dir_all(&music_dir).unwrap();
+        let write_file = |file_name: &str, title: &str| {
+            fs::write(
+                music_dir.join(file_name),
+                flac_file(&[&format!("TITLE={title}"), "ARTIST=Artist"]),
+            )
+            .unwrap();
+        };
+        write_file("studio.flac", TITLE);
+        let pool = empty_database().await;
+        insert_track(&pool, 1, "../Music/missing.flac").await;
+        let relocate = async |title: &str| {
+            sqlx::query(r#"UPDATE "Track" SET "title"=?1,"artist"='Artist' WHERE "id"=1"#)
+                .bind(title)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut tracks = relocate_missing_tracks(
+                &pool,
+                &TrackFileResolver::new(library_path(&dir)),
+                &dir,
+                &RELOCATION_MATCH_THRESHOLDS,
+                None,
+                true,
+            )
+            .await
+            .unwrap()
+            .tracks;
+            assert_eq!(tracks.len(), 1);
+            match tracks.remove(0).outcome {
+                RelocationOutcome::Relocated { file, .. } => Some(file.track_path),
+                _ => None,
+            }
+        };
+
+        for version in ["Live", "Instrumental", "With Vocals"] {
+            assert_eq!(relocate(&format!("{TITLE} ({version})")).await, None);
+        }
+        assert_eq!(
+            relocate(TITLE).await.as_deref(),
+            Some("../Music/studio.flac")
+        );
+
+        // The other version is not an ambiguous candidate.
+        write_file("live.flac", &format!("{TITLE} (Live)"));
+        assert_eq!(
+            relocate(&format!("{TITLE} (Live)")).await.as_deref(),
+            Some("../Music/live.flac")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -5,8 +5,11 @@
 
 use std::collections::HashMap;
 
-use super::matching::{
-    MatchOutcome, MatchThresholds, TrackMetadata, match_score_at_least, select_best_match,
+use super::{
+    matching::{
+        MatchOutcome, MatchThresholds, TrackMetadata, match_score_at_least, select_best_match,
+    },
+    normalize::has_same_version_words,
 };
 
 /// Words that occur in more tracks are not used for finding candidates,
@@ -109,18 +112,24 @@ impl MetadataIndex {
         scored.into_iter().map(|(index, _)| index).collect()
     }
 
-    /// Finds a track by its metadata.
+    /// Finds the same version of a track by its metadata.
     ///
     /// Only the candidates by [`MetadataIndex::candidate_indexes()`]
     /// are compared. The indexes of the outcome refer to
     /// the indexed metadata.
+    ///
+    /// Tracks are ignored if only one of the titles contains a word like
+    /// "live" or "instrumental". Such a word hardly affects the similarity
+    /// of long titles.
     #[must_use]
-    pub(crate) fn find(
+    pub(crate) fn find_same_version(
         &self,
         metadata: &TrackMetadata,
         thresholds: &MatchThresholds,
     ) -> MatchOutcome {
-        let indexes = self.candidate_indexes(metadata);
+        let mut indexes = self.candidate_indexes(metadata);
+        indexes
+            .retain(|&index| has_same_version_words(&metadata.title, &self.metadata[index].title));
         select_best_match(
             metadata,
             indexes.iter().map(|&index| &self.metadata[index]),

@@ -63,7 +63,7 @@ enum LibraryCommand {
     /// Missing tracks are matched by their metadata against audio files
     /// that are not referenced by the database yet. Only unambiguous matches
     /// are relocated, and only if no other missing track matches the same file.
-    /// Relocated tracks whose file size has changed are marked for reanalysis
+    /// Relocated tracks whose audio has probably changed are marked for reanalysis
     /// and metadata import by Engine DJ. Tracks that could not be relocated
     /// are listed at the end with the scores of their potential candidates.
     /// Tracks whose file is missing in an empty directory are skipped,
@@ -573,7 +573,7 @@ fn log_relocation_summary(
                 relocated += 1;
                 let reanalyze_label = if *reanalyze {
                     reanalyze_count += 1;
-                    ", file size changed, reanalyze and reimport metadata"
+                    ", audio probably changed, reanalyze and reimport metadata"
                 } else {
                     ""
                 };

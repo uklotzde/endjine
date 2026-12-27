@@ -82,7 +82,86 @@ pub(crate) fn split_artists(artists: &str) -> Vec<String> {
 }
 
 /// Prefixes of featured artists within titles, all lowercase.
-const FEATURING_PREFIXES: &[&str] = &["feat. ", "feat ", "featuring ", "ft. ", "ft ", "with "];
+const FEATURING_PREFIXES: &[&str] = &["feat. ", "feat ", "featuring ", "ft. ", "ft ", WITH_PREFIX];
+
+/// Prefix of either featured artists or a description of the version.
+const WITH_PREFIX: &str = "with ";
+
+/// Words that describe the version of a track after [`WITH_PREFIX`]
+/// instead of naming an artist, all normalized.
+const ACCOMPANIMENT_WORDS: &[&str] = &[
+    "choir",
+    "drums",
+    "guitar",
+    "intro",
+    "lyrics",
+    "orchestra",
+    "outro",
+    "piano",
+    "strings",
+    "vocal",
+    "vocals",
+];
+
+/// Checks if the text consists only of [`ACCOMPANIMENT_WORDS`], e.g. "Strings and Choir".
+///
+/// Names that only contain such a word are artists, e.g. "London Symphony Orchestra".
+fn is_accompaniment(text: &str) -> bool {
+    let normalized = normalize_text(text);
+    let mut words = normalized
+        .split(' ')
+        .filter(|word| !matches!(*word, "" | "a" | "an" | "and" | "the"))
+        .peekable();
+    words.peek().is_some() && words.all(|word| ACCOMPANIMENT_WORDS.contains(&word))
+}
+
+/// Words that distinguish versions of a track, all normalized.
+///
+/// Supplemented by [`ACCOMPANIMENT_WORDS`].
+const VERSION_WORDS: &[&str] = &[
+    "acapella",
+    "acappella",
+    "acoustic",
+    "bootleg",
+    "capella",
+    "cappella",
+    "club",
+    "cover",
+    "demo",
+    "dub",
+    "edit",
+    "extended",
+    "instrumental",
+    "karaoke",
+    "live",
+    "mashup",
+    "mix",
+    "orchestral",
+    "radio",
+    "remix",
+    "reprise",
+    "rework",
+    "rmx",
+    "unplugged",
+    "version",
+    "vip",
+];
+
+/// Checks if two normalized titles contain the same words that distinguish versions.
+///
+/// Repeated words must occur equally often, e.g. "Live Forever (Live)" is
+/// a different version of "Live Forever".
+#[must_use]
+pub(crate) fn has_same_version_words(lhs: &str, rhs: &str) -> bool {
+    fn version_words(title: &str) -> impl Iterator<Item = &str> {
+        title
+            .split(' ')
+            .filter(|word| VERSION_WORDS.contains(word) || ACCOMPANIMENT_WORDS.contains(word))
+            .sorted_unstable()
+    }
+
+    lhs == rhs || version_words(lhs).eq(version_words(rhs))
+}
 
 /// Decorations of titles that don't distinguish versions, all normalized.
 ///
@@ -131,7 +210,11 @@ pub(crate) fn normalize_title(title: &str) -> NormalizedTitle {
         if let Some(artists) = FEATURING_PREFIXES
             .iter()
             .filter(|_| is_decoration)
-            .find_map(|prefix| lowercase.strip_prefix(prefix))
+            .find_map(|prefix| {
+                lowercase
+                    .strip_prefix(prefix)
+                    .filter(|artists| *prefix != WITH_PREFIX || !is_accompaniment(artists))
+            })
         {
             featured_artists.extend(split_artists(artists));
             continue;
@@ -329,6 +412,44 @@ mod tests {
             normalize_title("A - B - Radio Edit").title,
             "a b radio edit"
         );
+    }
+
+    #[test]
+    fn normalize_title_preserves_accompaniment() {
+        for (title, normalized) in [
+            ("Song (With Vocals)", "song with vocals"),
+            ("Song - with Strings & Choir", "song with strings and choir"),
+            ("Song (with a Piano)", "song with a piano"),
+        ] {
+            assert_eq!(
+                normalize_title(title),
+                NormalizedTitle {
+                    title: normalized.into(),
+                    featured_artists: vec![],
+                }
+            );
+        }
+        assert_eq!(
+            normalize_title("Song (with London Symphony Orchestra)").featured_artists,
+            ["london symphony orchestra"]
+        );
+    }
+
+    #[test]
+    fn version_words_distinguish_titles() {
+        for (lhs, rhs, expected) in [
+            ("song", "sonng", true),
+            ("song live", "live song", true),
+            ("song", "song live", false),
+            ("live forever", "live forever live", false),
+            ("song radio edit", "song extended mix", false),
+            ("song with strings", "song", false),
+            // Only whole words.
+            ("song", "song alive", true),
+        ] {
+            assert_eq!(has_same_version_words(lhs, rhs), expected, "{lhs} {rhs}");
+            assert_eq!(has_same_version_words(rhs, lhs), expected, "{rhs} {lhs}");
+        }
     }
 
     #[test]
