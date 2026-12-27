@@ -4,8 +4,10 @@
 //! Pairing of the tracks of a local and a remote playlist.
 
 use std::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell},
     collections::{HashMap, HashSet},
+    fmt,
+    time::Duration,
 };
 
 use anyhow::Context as _;
@@ -248,6 +250,28 @@ impl SearchTerms {
     }
 }
 
+/// The remote service rejects requests, because its rate limit has been exceeded.
+///
+/// Further requests would also fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RateLimitError {
+    /// When the next request is permitted, if known.
+    pub retry_after: Option<Duration>,
+}
+
+impl fmt::Display for RateLimitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { retry_after } = self;
+        f.write_str("rate limit exceeded")?;
+        if let Some(retry_after) = retry_after {
+            write!(f, ", try again in {retry_after:?}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RateLimitError {}
+
 /// Searches the remote service for local tracks.
 pub(crate) trait RemoteSearch {
     /// Name of the remote service for messages.
@@ -262,6 +286,8 @@ pub(crate) trait RemoteSearch {
     fn text_queries(&self, terms: &SearchTerms, metadata: &TrackMetadata) -> Vec<String>;
 
     /// Searches for tracks.
+    ///
+    /// Fails with a [`RateLimitError`] if further searches would also fail.
     async fn search(&self, query: &str) -> anyhow::Result<Vec<RemoteCandidate>>;
 }
 
@@ -600,6 +626,7 @@ fn match_search_results(
 /// Searches the remote service for unpaired local tracks.
 ///
 /// The searches run concurrently. The best matches are paired first.
+/// The remaining searches are skipped after the rate limit has been exceeded.
 ///
 /// The ISRCs of all open local tracks must have been read before.
 async fn search_local_tracks<K, S>(
@@ -656,8 +683,20 @@ async fn search_local_tracks<K, S>(
         "Searching {remote_name} for {count} local track(s)...",
         count = searched.len()
     );
+    let rate_limit_error = &Cell::new(None::<RateLimitError>);
     let results = stream::iter(&searched)
-        .map(|track| search_candidates(search, &track.terms, &track.metadata))
+        .map(|track| async move {
+            if let Some(err) = rate_limit_error.get() {
+                return Err(err).context("search skipped");
+            }
+            let result = search_candidates(search, &track.terms, &track.metadata).await;
+            if let Err(err) = &result
+                && let Some(err) = err.downcast_ref::<RateLimitError>()
+            {
+                rate_limit_error.set(Some(*err));
+            }
+            result
+        })
         .buffered(MAX_CONCURRENT_SEARCHES)
         .collect::<Vec<_>>()
         .await;
@@ -965,6 +1004,54 @@ mod tests {
                 "{title}"
             );
         }
+    }
+
+    /// Always exceeds the rate limit.
+    #[derive(Default)]
+    struct RateLimitedSearch {
+        count: Cell<usize>,
+    }
+
+    impl RemoteSearch for RateLimitedSearch {
+        const SERVICE: &'static str = "RateLimited";
+
+        fn isrc_query(&self, isrc: &str) -> String {
+            isrc.to_owned()
+        }
+
+        fn text_queries(&self, terms: &SearchTerms, _metadata: &TrackMetadata) -> Vec<String> {
+            vec![terms.title.clone()]
+        }
+
+        async fn search(&self, _query: &str) -> anyhow::Result<Vec<RemoteCandidate>> {
+            self.count.update(|count| count + 1);
+            tokio::task::yield_now().await;
+            Err(RateLimitError { retry_after: None }).context("search")
+        }
+    }
+
+    #[tokio::test]
+    async fn searching_stops_after_exceeding_the_rate_limit() {
+        let tracks = (0..20)
+            .map(|id| local_track(id, &format!("../{id}.mp3"), "Song"))
+            .collect::<Vec<_>>();
+        let mut entries = entries(&tracks, &[]);
+        let search = RateLimitedSearch::default();
+        let pool = empty_database().await;
+        let params = PairingParams {
+            pool: &pool,
+            resolver: &TrackFileResolver::new(library_path(root_path())),
+            thresholds: MatchThresholds::default(),
+            search: Some(&search),
+        };
+        pair_entries(&params, &mut MappingStore::default(), &mut entries)
+            .await
+            .unwrap();
+        assert_eq!(search.count.get(), MAX_CONCURRENT_SEARCHES);
+        assert!(entries.local.iter().all(|entry| matches!(
+            &entry.status,
+            Status::Unpaired(unpaired) if unpaired.reason == UnpairedReason::Failed
+        )));
     }
 
     #[tokio::test]

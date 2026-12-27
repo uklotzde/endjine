@@ -10,6 +10,8 @@ use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::Mutex;
 
+use crate::playlist_sync::RateLimitError;
+
 use super::{
     auth::{Token, ensure_scopes, http_client, refresh_token},
     model::{Paging, Playlist, PlaylistItem, SearchResponse, SnapshotResponse, Track},
@@ -42,6 +44,9 @@ const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 const MAX_RETRIES: u32 = 5;
 
 /// Upper bound for waiting until a rate-limited request is retried.
+///
+/// The request fails immediately if a longer delay is requested,
+/// because retrying it earlier would fail again.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
 
 /// Client for the Spotify Web API.
@@ -90,6 +95,9 @@ impl SpotifyClient {
     /// rate-limited, or the connection could not be established. Only
     /// `idempotent` requests are also retried after timeouts and server
     /// errors, because the server might have applied them anyway.
+    ///
+    /// Fails with a [`RateLimitError`] if the request is still rate-limited after
+    /// all retries or if the server requests to wait for too long.
     async fn send(
         &self,
         idempotent: bool,
@@ -124,12 +132,22 @@ impl SpotifyClient {
                 rejected = Some(access_token);
                 continue;
             }
+            let is_rate_limited = status == StatusCode::TOO_MANY_REQUESTS;
+            let retry_after = retry_after(&response);
+            if is_rate_limited
+                && (retries >= MAX_RETRIES
+                    || retry_after.is_some_and(|delay| delay > MAX_RETRY_AFTER))
+            {
+                return Err(RateLimitError { retry_after })
+                    .with_context(|| format!("request {url}", url = response.url().path()));
+            }
             if retries < MAX_RETRIES
-                && (status == StatusCode::TOO_MANY_REQUESTS
-                    || (idempotent && status.is_server_error()))
+                && (is_rate_limited || (idempotent && status.is_server_error()))
             {
                 retries += 1;
-                let delay = retry_after(&response).unwrap_or_else(|| backoff(retries));
+                let delay = retry_after
+                    .unwrap_or_else(|| backoff(retries))
+                    .min(MAX_RETRY_AFTER);
                 log::warn!("Request failed with status {status}, retrying in {delay:?}");
                 tokio::time::sleep(delay).await;
                 continue;
@@ -312,6 +330,7 @@ fn backoff(retries: u32) -> Duration {
     Duration::from_secs(1 << retries.min(6))
 }
 
+/// The requested delay before the next request, if any.
 fn retry_after(response: &Response) -> Option<Duration> {
     let secs = response
         .headers()
@@ -321,7 +340,7 @@ fn retry_after(response: &Response) -> Option<Duration> {
         .trim()
         .parse::<u64>()
         .ok()?;
-    Some(Duration::from_secs(secs.saturating_add(1)).min(MAX_RETRY_AFTER))
+    Some(Duration::from_secs(secs.saturating_add(1)))
 }
 
 /// Extracts the id from a Spotify URI, URL, or plain id.
