@@ -227,69 +227,17 @@ impl CuesAndLoops {
     pub fn from_gigtags<'a>(
         tags: impl IntoIterator<Item = &'a GigTag>,
     ) -> anyhow::Result<Option<Self>> {
-        let mut main_cue = None;
-        let mut quick_cues = vec![None; SLOT_COUNT];
-        let mut loops = vec![None; SLOT_COUNT];
-        let mut active_on_load_loops = 0;
-        let mut has_tags = false;
-        for tag in tags.into_iter().filter(|tag| is_gigtag(tag)) {
-            has_tags = true;
-            let context = || format!("tag \"{tag}\"");
-            ensure!(!tag.has_label(), "unexpected label in {}", context());
-            let mut props = Props::new(tag.props()).with_context(context)?;
-            // Informational only.
-            props.take(PROP_AT);
-            let kind = tag.props().first().map(|prop| prop.name().as_str());
-            match kind {
-                Some(PROP_MAIN) => {
-                    ensure!(main_cue.is_none(), "duplicate main cue");
-                    let decoded = props.take_main_cue()?;
-                    props.finish().with_context(context)?;
-                    let Some(decoded) = decoded else {
-                        bail!("incomplete main cue in {}", context());
-                    };
-                    main_cue = Some(decoded);
-                }
-                Some(PROP_CUE) => {
-                    let index = props.take_slot(PROP_CUE).with_context(context)?;
-                    let quick_cue = props.take_quick_cue()?;
-                    props.finish().with_context(context)?;
-                    let slot = &mut quick_cues[index];
-                    ensure!(slot.is_none(), "duplicate quick cue {}", index + 1);
-                    *slot = Some(quick_cue);
-                }
-                Some(PROP_LOOP) => {
-                    let index = props.take_slot(PROP_LOOP).with_context(context)?;
-                    let lp = props.take_loop()?;
-                    if props.take_flag(PROP_ACTIVE)? {
-                        active_on_load_loops |= 1 << index;
-                    }
-                    props.finish().with_context(context)?;
-                    let slot = &mut loops[index];
-                    ensure!(slot.is_none(), "duplicate loop {}", index + 1);
-                    *slot = Some(lp);
-                }
-                _ => bail!("unknown {}", context()),
-            }
-        }
-        if !has_tags {
+        let mut tags = tags.into_iter().filter(|tag| is_gigtag(tag)).peekable();
+        if tags.peek().is_none() {
             return Ok(None);
         }
-        let Some(main_cue) = main_cue else {
-            bail!("missing main cue");
-        };
-        Ok(Some(Self {
-            quick_cues: quick_cues
-                .into_iter()
-                .map(|quick_cue| quick_cue.unwrap_or(QuickCue::EMPTY))
-                .collect(),
-            main_cue,
-            loops: loops
-                .into_iter()
-                .map(|lp| lp.unwrap_or(Loop::EMPTY))
-                .collect(),
-            active_on_load_loops,
-        }))
+        let mut decoder = Decoder::default();
+        for tag in tags {
+            decoder
+                .decode_tag(tag)
+                .with_context(|| format!("tag \"{tag}\""))?;
+        }
+        decoder.finish().map(Some)
     }
 
     /// Replaces all tags of facet [`GIGTAG_FACET`] in a text field, e.g. a comment.
@@ -474,6 +422,83 @@ fn push_color_and_label(
     Ok(())
 }
 
+/// The contents of all tags that have been decoded so far.
+#[derive(Default)]
+struct Decoder {
+    main_cue: Option<MainCue>,
+    quick_cues: [Option<QuickCue>; SLOT_COUNT],
+    loops: [Option<Loop>; SLOT_COUNT],
+    active_on_load_loops: i64,
+}
+
+impl Decoder {
+    /// Decodes a tag of facet [`GIGTAG_FACET`].
+    ///
+    /// The caller is responsible for adding the tag to the error.
+    fn decode_tag(&mut self, tag: &GigTag) -> anyhow::Result<()> {
+        let Self {
+            main_cue,
+            quick_cues,
+            loops,
+            active_on_load_loops,
+        } = self;
+        ensure!(!tag.has_label(), "unexpected label");
+        let mut props = Props::new(tag.props())?;
+        // Informational only.
+        props.take(PROP_AT);
+        match tag.props().first().map(|prop| prop.name().as_str()) {
+            Some(PROP_MAIN) => {
+                ensure!(main_cue.is_none(), "duplicate main cue");
+                let decoded = props.take_main_cue()?;
+                props.finish()?;
+                *main_cue = Some(decoded.context("incomplete main cue")?);
+            }
+            Some(PROP_CUE) => {
+                let index = props.take_slot(PROP_CUE)?;
+                let quick_cue = props.take_quick_cue()?;
+                props.finish()?;
+                let slot = &mut quick_cues[index];
+                ensure!(slot.is_none(), "duplicate quick cue {}", index + 1);
+                *slot = Some(quick_cue);
+            }
+            Some(PROP_LOOP) => {
+                let index = props.take_slot(PROP_LOOP)?;
+                let lp = props.take_loop()?;
+                if props.take_flag(PROP_ACTIVE)? {
+                    *active_on_load_loops |= 1 << index;
+                }
+                props.finish()?;
+                let slot = &mut loops[index];
+                ensure!(slot.is_none(), "duplicate loop {}", index + 1);
+                *slot = Some(lp);
+            }
+            _ => bail!("neither a main cue, a quick cue, nor a loop"),
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> anyhow::Result<CuesAndLoops> {
+        let Self {
+            main_cue,
+            quick_cues,
+            loops,
+            active_on_load_loops,
+        } = self;
+        Ok(CuesAndLoops {
+            quick_cues: quick_cues
+                .into_iter()
+                .map(|quick_cue| quick_cue.unwrap_or(QuickCue::EMPTY))
+                .collect(),
+            main_cue: main_cue.context("missing main cue")?,
+            loops: loops
+                .into_iter()
+                .map(|lp| lp.unwrap_or(Loop::EMPTY))
+                .collect(),
+            active_on_load_loops,
+        })
+    }
+}
+
 /// Properties of a tag by name that are consumed while parsing.
 struct Props<'a> {
     values: HashMap<&'a str, &'a str>,
@@ -617,52 +642,61 @@ mod tests {
 
     #[test]
     fn decoding_errors() {
-        const MAIN: &str = "enginedj?main=1&default=2";
-        for (text, expected) in [
-            ("enginedj?cue=1", "missing main cue"),
+        let decode = |text: &str| {
+            let err = CuesAndLoops::from_gigtags_in_text(text).unwrap_err();
+            format!("{err:#}")
+        };
+        assert_eq!(decode("enginedj?cue=1"), "missing main cue");
+        // All other errors mention the invalid tag.
+        for (valid_tags, invalid_tag, expected) in [
+            ("", "enginedj?main=1", "incomplete main cue"),
             (
-                "enginedj?main=1",
-                "incomplete main cue in tag \"enginedj?main=1\"",
+                "",
+                "enginedj?main=x&default=2",
+                "invalid sample offset \"x\"",
             ),
+            ("", "enginedj?main=1&x=2", "unknown property \"x\""),
+            ("", "enginedj?main=1&main=2", "duplicate property \"main\""),
             (
-                "enginedj?main=1&x=2",
-                "tag \"enginedj?main=1&x=2\": unknown property \"x\"",
-            ),
-            (
-                &format!("{MAIN} enginedj?main=x&default=2"),
+                "enginedj?main=1&default=2",
+                "enginedj?main=x&default=2",
                 "duplicate main cue",
             ),
             (
-                &format!("{MAIN} enginedj?cue=9&sample=x"),
-                "tag \"enginedj?cue=9&sample=x\": invalid slot \"9\"",
+                "enginedj?main=1&default=2",
+                "enginedj?cue=9&sample=x",
+                "invalid slot \"9\"",
             ),
             (
-                &format!("{MAIN} enginedj?cue=1&sample=x&y=z"),
+                "enginedj?main=1&default=2",
+                "enginedj?cue=1&sample=x&y=z",
                 "invalid sample offset \"x\"",
             ),
             (
-                &format!("{MAIN} enginedj?cue=1&y=z"),
-                "tag \"enginedj?cue=1&y=z\": unknown property \"y\"",
-            ),
-            (
-                &format!("{MAIN} enginedj?cue=2 enginedj?cue=2&label=a"),
+                "enginedj?main=1&default=2 enginedj?cue=2",
+                "enginedj?cue=2&label=a",
                 "duplicate quick cue 2",
             ),
             (
-                &format!("{MAIN} enginedj?loop=1&active=0&y=z"),
+                "enginedj?main=1&default=2",
+                "enginedj?loop=1&active=0&y=z",
                 "property \"active\": invalid flag value \"0\"",
             ),
             (
-                &format!("{MAIN} enginedj?loop=3 enginedj?loop=3&active=1"),
+                "enginedj?main=1&default=2 enginedj?loop=3",
+                "enginedj?loop=3&active=1",
                 "duplicate loop 3",
             ),
             (
-                &format!("{MAIN} enginedj?x=1"),
-                "unknown tag \"enginedj?x=1\"",
+                "enginedj?main=1&default=2",
+                "enginedj?x=1",
+                "neither a main cue, a quick cue, nor a loop",
             ),
         ] {
-            let err = CuesAndLoops::from_gigtags_in_text(text).unwrap_err();
-            assert_eq!(format!("{err:#}"), expected, "{text}");
+            assert_eq!(
+                decode(&format!("{valid_tags} {invalid_tag}")),
+                format!("tag \"{invalid_tag}\": {expected}")
+            );
         }
     }
 
