@@ -4,7 +4,7 @@
 # Only add deviations from the default settings!
 
 # Consistently use a single edition for all workspace crates, should match Cargo.toml
-edition = "2021"
+edition = "2024"
 
 # <https://github.com/rust-lang/rustfmt/blob/master/Configurations.md#imports_granularity>
 #imports_granularity = "Crate"

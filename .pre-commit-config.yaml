@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: The engine-dj-library authors
+# SPDX-FileCopyrightText: The endjine authors
 # SPDX-License-Identifier: CC0-1.0
 
 repos:
@@ -30,7 +30,6 @@ repos:
     rev: v0.25.0
     hooks:
       - id: markdownlint-cli2
-        exclude: ^LICENSE\.md$
   - repo: https://github.com/codespell-project/codespell
     rev: v2.4.3
     hooks:
@@ -58,10 +57,11 @@ repos:
           - toml
           - yaml
   # TOML
-  #- repo: https://github.com/ComPWA/taplo-pre-commit
-  #  rev: v0.9.3
-  #  hooks:
-  #    - id: taplo-lint
+  # TODO: Re-enable when fixed or replace/delete.
+  # - repo: https://github.com/ComPWA/taplo-pre-commit
+  #   rev: v0.9.3
+  #   hooks:
+  #     - id: taplo-lint
   # Licensing: https://reuse.software
   - repo: https://github.com/fsfe/reuse-tool
     rev: v6.3.0
@@ -71,7 +71,9 @@ repos:
     rev: v1.0
     hooks:
       - id: fmt
-        args: [--all, --]
+        args: [--all]
+        # Already formats the whole workspace, don't repeat this for each batch of files.
+        pass_filenames: false
       - id: clippy
         args: [--locked, --workspace, --all-targets, --, -D, warnings]
       - id: clippy

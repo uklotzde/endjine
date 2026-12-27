@@ -1,0 +1,33 @@
+{
+  "permissions": {
+    "disableBypassPermissionsMode": "disable",
+    "allow": [
+      "Bash(cargo build *)",
+      "Bash(cargo check *)",
+      "Bash(cargo clippy *)",
+      "Bash(cargo doc *)",
+      "Bash(cargo fmt *)",
+      "Bash(cargo test *)"
+    ],
+    "ask": ["Bash(git commit *)"],
+    "deny": ["Bash(git push *)"]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "autoAllowBashIfSandboxed": false,
+    "allowUnsandboxedCommands": false,
+    "filesystem": {
+      "allowRead": [
+        "~/.cargo/bin",
+        "~/.cargo/config.toml",
+        "~/.cargo/git",
+        "~/.cargo/registry",
+        "~/.rustup"
+      ]
+    }
+  },
+  "enabledPlugins": {
+    "rust-analyzer-lsp@claude-plugins-official": true
+  }
+}

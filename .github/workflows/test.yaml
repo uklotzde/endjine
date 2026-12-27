@@ -16,6 +16,11 @@ on:
       - main
   workflow_dispatch:
 
+# Cancel superseded runs of pull requests, but never those on main.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 env:
   # Disable incremental compilation for faster from-scratch builds.
   CARGO_INCREMENTAL: 0
@@ -23,9 +28,6 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: short
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
 
 jobs:
   run:

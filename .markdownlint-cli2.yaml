@@ -14,8 +14,7 @@ config:
   ol-prefix:
     style: ordered
 
-  # Not wrapping long lines makes diffs easier to read, especially for prose.
-  # Instead, we should follow the "one sentence per line" pattern.
+  # Line wrapping is handled by oxfmt.
   line-length: false
 
   # Dollar signs are useful to indicate shell commands/type and help
