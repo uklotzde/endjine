@@ -34,6 +34,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context as _, bail, ensure};
 use gigtag::{DecodedTags, TagParts};
+use itertools::Itertools as _;
 
 use super::cues_and_loops::{
     Color, CuesAndLoops, Loop, MainCue, QuickCue, SLOT_COUNT, UNSET_SAMPLE_OFFSET,
@@ -189,23 +190,7 @@ impl CuesAndLoops {
             if quick_cue.is_empty() {
                 continue;
             }
-            ensure!(
-                index < SLOT_COUNT,
-                "unsupported quick cue slot {}",
-                index + 1
-            );
-            let QuickCue {
-                label,
-                sample_offset,
-                color,
-            } = quick_cue;
-            let mut props = vec![prop(PROP_CUE, (index + 1).to_string())?];
-            if quick_cue.is_set() {
-                push_at(&mut props, sample_rate, &[Some(*sample_offset)])?;
-                props.push(prop(PROP_SAMPLE, format_sample_offset(*sample_offset)?)?);
-            }
-            push_color_and_label(&mut props, *color, label)?;
-            tags.push(new_tag(props)?);
+            tags.push(quick_cue_tag(index, quick_cue, sample_rate)?);
         }
 
         let mut unhandled_active_on_load_loops = *active_on_load_loops;
@@ -214,40 +199,7 @@ impl CuesAndLoops {
             if lp.is_empty() && !is_active_on_load {
                 continue;
             }
-            ensure!(index < SLOT_COUNT, "unsupported loop slot {}", index + 1);
-            let Loop {
-                label,
-                start_sample_offset,
-                end_sample_offset,
-                is_start_set,
-                is_end_set,
-                color,
-            } = lp;
-            let mut props = vec![prop(PROP_LOOP, (index + 1).to_string())?];
-            push_at(
-                &mut props,
-                sample_rate,
-                &[
-                    is_start_set.then_some(*start_sample_offset),
-                    is_end_set.then_some(*end_sample_offset),
-                ],
-            )?;
-            for (name, is_set, sample_offset) in [
-                (PROP_START, *is_start_set, *start_sample_offset),
-                (PROP_END, *is_end_set, *end_sample_offset),
-            ] {
-                if is_set {
-                    props.push(prop(name, format_sample_offset(sample_offset)?)?);
-                } else {
-                    // Only the sentinel value could be restored.
-                    ensure!(
-                        !is_sample_offset_set(sample_offset),
-                        "unset {name} of loop {slot} has unexpected sample offset {sample_offset}",
-                        slot = index + 1
-                    );
-                }
-            }
-            push_color_and_label(&mut props, *color, label)?;
+            let mut props = loop_props(index, lp, sample_rate)?;
             if is_active_on_load {
                 props.push(prop(PROP_ACTIVE, FLAG_VALUE)?);
                 unhandled_active_on_load_loops &= !(1 << index);
@@ -291,30 +243,16 @@ impl CuesAndLoops {
             match kind {
                 Some(PROP_MAIN) => {
                     ensure!(main_cue.is_none(), "duplicate main cue");
-                    let adjusted_sample_offset = props.take_sample_offset(PROP_MAIN)?;
-                    let default_sample_offset = props.take_sample_offset(PROP_DEFAULT)?;
-                    let is_adjusted = props.take_flag(PROP_ADJUSTED)?;
+                    let decoded = props.take_main_cue()?;
                     props.finish().with_context(context)?;
-                    let (Some(adjusted_sample_offset), Some(default_sample_offset)) =
-                        (adjusted_sample_offset, default_sample_offset)
-                    else {
+                    let Some(decoded) = decoded else {
                         bail!("incomplete main cue in {}", context());
                     };
-                    main_cue = Some(MainCue {
-                        adjusted_sample_offset,
-                        is_adjusted,
-                        default_sample_offset,
-                    });
+                    main_cue = Some(decoded);
                 }
                 Some(PROP_CUE) => {
                     let index = props.take_slot(PROP_CUE).with_context(context)?;
-                    let quick_cue = QuickCue {
-                        sample_offset: props
-                            .take_sample_offset(PROP_SAMPLE)?
-                            .unwrap_or(UNSET_SAMPLE_OFFSET),
-                        color: props.take_color()?.unwrap_or(Color::EMPTY),
-                        label: props.take_label(),
-                    };
+                    let quick_cue = props.take_quick_cue()?;
                     props.finish().with_context(context)?;
                     let slot = &mut quick_cues[index];
                     ensure!(slot.is_none(), "duplicate quick cue {}", index + 1);
@@ -322,16 +260,7 @@ impl CuesAndLoops {
                 }
                 Some(PROP_LOOP) => {
                     let index = props.take_slot(PROP_LOOP).with_context(context)?;
-                    let start_sample_offset = props.take_sample_offset(PROP_START)?;
-                    let end_sample_offset = props.take_sample_offset(PROP_END)?;
-                    let lp = Loop {
-                        is_start_set: start_sample_offset.is_some(),
-                        is_end_set: end_sample_offset.is_some(),
-                        start_sample_offset: start_sample_offset.unwrap_or(UNSET_SAMPLE_OFFSET),
-                        end_sample_offset: end_sample_offset.unwrap_or(UNSET_SAMPLE_OFFSET),
-                        color: props.take_color()?.unwrap_or(Color::EMPTY),
-                        label: props.take_label(),
-                    };
+                    let lp = props.take_loop()?;
                     if props.take_flag(PROP_ACTIVE)? {
                         active_on_load_loops |= 1 << index;
                     }
@@ -434,6 +363,73 @@ fn main_cue_tag(main_cue: &MainCue, sample_rate: Option<f64>) -> anyhow::Result<
     new_tag(props)
 }
 
+/// Encodes the quick cue in the slot with the given (0-based) index.
+fn quick_cue_tag(
+    index: usize,
+    quick_cue: &QuickCue,
+    sample_rate: Option<f64>,
+) -> anyhow::Result<GigTag> {
+    let slot = index + 1;
+    ensure!(slot <= SLOT_COUNT, "unsupported quick cue slot {slot}");
+    let QuickCue {
+        label,
+        sample_offset,
+        color,
+    } = quick_cue;
+    let mut props = vec![prop(PROP_CUE, slot.to_string())?];
+    if quick_cue.is_set() {
+        push_at(&mut props, sample_rate, &[Some(*sample_offset)])?;
+        props.push(prop(PROP_SAMPLE, format_sample_offset(*sample_offset)?)?);
+    }
+    push_color_and_label(&mut props, *color, label)?;
+    new_tag(props)
+}
+
+/// Encodes the loop in the slot with the given (0-based) index.
+///
+/// Without [`PROP_ACTIVE`], which is not part of the loop.
+fn loop_props(
+    index: usize,
+    lp: &Loop,
+    sample_rate: Option<f64>,
+) -> anyhow::Result<Vec<GigTagProperty>> {
+    let slot = index + 1;
+    ensure!(slot <= SLOT_COUNT, "unsupported loop slot {slot}");
+    let Loop {
+        label,
+        start_sample_offset,
+        end_sample_offset,
+        is_start_set,
+        is_end_set,
+        color,
+    } = lp;
+    let mut props = vec![prop(PROP_LOOP, slot.to_string())?];
+    push_at(
+        &mut props,
+        sample_rate,
+        &[
+            is_start_set.then_some(*start_sample_offset),
+            is_end_set.then_some(*end_sample_offset),
+        ],
+    )?;
+    for (name, is_set, sample_offset) in [
+        (PROP_START, *is_start_set, *start_sample_offset),
+        (PROP_END, *is_end_set, *end_sample_offset),
+    ] {
+        if is_set {
+            props.push(prop(name, format_sample_offset(sample_offset)?)?);
+        } else {
+            // Only the sentinel value could be restored.
+            ensure!(
+                !is_sample_offset_set(sample_offset),
+                "unset {name} of loop {slot} has unexpected sample offset {sample_offset}"
+            );
+        }
+    }
+    push_color_and_label(&mut props, *color, label)?;
+    Ok(props)
+}
+
 /// Appends the informational property [`PROP_AT`].
 ///
 /// Multiple positions are joined by `-`, unset positions are left empty.
@@ -459,7 +455,6 @@ fn push_at(
                 format_position(sample_offset, sample_rate)
             })
         })
-        .collect::<Vec<_>>()
         .join("-");
     props.push(prop(PROP_AT, at)?);
     Ok(())
@@ -519,12 +514,53 @@ impl<'a> Props<'a> {
             .with_context(|| format!("property \"{name}\""))
     }
 
-    fn take_color(&mut self) -> anyhow::Result<Option<Color>> {
-        self.take(PROP_COLOR).map(Color::parse_hex).transpose()
+    /// Returns an empty color if not available.
+    fn take_color(&mut self) -> anyhow::Result<Color> {
+        self.take(PROP_COLOR)
+            .map_or(Ok(Color::EMPTY), Color::parse_hex)
     }
 
     fn take_label(&mut self) -> String {
         self.take(PROP_LABEL).unwrap_or_default().to_owned()
+    }
+
+    /// Returns `Ok(None)` if a sample offset is missing.
+    fn take_main_cue(&mut self) -> anyhow::Result<Option<MainCue>> {
+        let adjusted_sample_offset = self.take_sample_offset(PROP_MAIN)?;
+        let default_sample_offset = self.take_sample_offset(PROP_DEFAULT)?;
+        let is_adjusted = self.take_flag(PROP_ADJUSTED)?;
+        Ok(adjusted_sample_offset.zip(default_sample_offset).map(
+            |(adjusted_sample_offset, default_sample_offset)| MainCue {
+                adjusted_sample_offset,
+                is_adjusted,
+                default_sample_offset,
+            },
+        ))
+    }
+
+    /// Takes all properties of a quick cue, except its slot.
+    fn take_quick_cue(&mut self) -> anyhow::Result<QuickCue> {
+        Ok(QuickCue {
+            sample_offset: self
+                .take_sample_offset(PROP_SAMPLE)?
+                .unwrap_or(UNSET_SAMPLE_OFFSET),
+            color: self.take_color()?,
+            label: self.take_label(),
+        })
+    }
+
+    /// Takes all properties of a loop, except its slot and [`PROP_ACTIVE`].
+    fn take_loop(&mut self) -> anyhow::Result<Loop> {
+        let start_sample_offset = self.take_sample_offset(PROP_START)?;
+        let end_sample_offset = self.take_sample_offset(PROP_END)?;
+        Ok(Loop {
+            is_start_set: start_sample_offset.is_some(),
+            is_end_set: end_sample_offset.is_some(),
+            start_sample_offset: start_sample_offset.unwrap_or(UNSET_SAMPLE_OFFSET),
+            end_sample_offset: end_sample_offset.unwrap_or(UNSET_SAMPLE_OFFSET),
+            color: self.take_color()?,
+            label: self.take_label(),
+        })
     }
 
     fn finish(self) -> anyhow::Result<()> {
@@ -576,6 +612,57 @@ mod tests {
             );
             let decoded = CuesAndLoops::from_gigtags(&tags).unwrap().unwrap();
             assert_eq!(decoded, cues_and_loops);
+        }
+    }
+
+    #[test]
+    fn decoding_errors() {
+        const MAIN: &str = "enginedj?main=1&default=2";
+        for (text, expected) in [
+            ("enginedj?cue=1", "missing main cue"),
+            (
+                "enginedj?main=1",
+                "incomplete main cue in tag \"enginedj?main=1\"",
+            ),
+            (
+                "enginedj?main=1&x=2",
+                "tag \"enginedj?main=1&x=2\": unknown property \"x\"",
+            ),
+            (
+                &format!("{MAIN} enginedj?main=x&default=2"),
+                "duplicate main cue",
+            ),
+            (
+                &format!("{MAIN} enginedj?cue=9&sample=x"),
+                "tag \"enginedj?cue=9&sample=x\": invalid slot \"9\"",
+            ),
+            (
+                &format!("{MAIN} enginedj?cue=1&sample=x&y=z"),
+                "invalid sample offset \"x\"",
+            ),
+            (
+                &format!("{MAIN} enginedj?cue=1&y=z"),
+                "tag \"enginedj?cue=1&y=z\": unknown property \"y\"",
+            ),
+            (
+                &format!("{MAIN} enginedj?cue=2 enginedj?cue=2&label=a"),
+                "duplicate quick cue 2",
+            ),
+            (
+                &format!("{MAIN} enginedj?loop=1&active=0&y=z"),
+                "property \"active\": invalid flag value \"0\"",
+            ),
+            (
+                &format!("{MAIN} enginedj?loop=3 enginedj?loop=3&active=1"),
+                "duplicate loop 3",
+            ),
+            (
+                &format!("{MAIN} enginedj?x=1"),
+                "unknown tag \"enginedj?x=1\"",
+            ),
+        ] {
+            let err = CuesAndLoops::from_gigtags_in_text(text).unwrap_err();
+            assert_eq!(format!("{err:#}"), expected, "{text}");
         }
     }
 
