@@ -82,6 +82,8 @@ enum LibraryCommand {
     /// Import playlist from M3U file.
     ImportPlaylist(ImportPlaylistArgs),
     /// Delete all empty playlists.
+    ///
+    /// Playlists that contain or directly follow a smartlist are kept.
     DeleteEmptyPlaylists(DryRunArgs),
     /// Purge all album art for re-import.
     PurgeAlbumArt(DryRunArgs),

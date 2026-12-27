@@ -39,15 +39,17 @@ macro_rules! empty_without_children {
     };
 }
 
-/// Condition for playlists without smartlists as children.
+/// Condition for playlists that no smartlist refers to.
 ///
-/// Smartlists refer to their parent by its path. The separator that
-/// terminates the path is ignored.
+/// Smartlists refer to their parent and to their successor by its path.
+/// The separator that terminates the path is ignored.
 macro_rules! without_smartlists {
     () => {
         r#""id" NOT IN (
             SELECT "id" FROM "PlaylistPath" WHERE RTRIM("path",';') IN (
                 SELECT RTRIM("parentPlaylistPath",';') FROM "Smartlist"
+                UNION ALL
+                SELECT RTRIM("nextPlaylistPath",';') FROM "Smartlist"
             )
         )"#
     };
@@ -126,7 +128,9 @@ impl Playlist {
     /// Deletes all empty [`Playlist`]s.
     ///
     /// Parents whose children are all empty are deleted as well. Parents
-    /// of smartlists are kept.
+    /// and successors of smartlists are kept. The successor cannot be replaced
+    /// reliably, because it is unknown how Engine DJ sorts smartlists among
+    /// playlists.
     ///
     /// Returns the total number of deleted playlists.
     ///
@@ -792,6 +796,32 @@ mod tests {
             Playlist::delete_all_empty(&mut connection).await.unwrap(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn keep_successors_of_smartlists() {
+        let pool = empty_database().await;
+        execute(
+            &pool,
+            r#"INSERT INTO "Playlist" ("id","title","parentListId","isPersisted","nextListId","lastEditTime","isExplicitlyExported") VALUES
+            (1,'Next',0,1,0,'2026-01-01 00:00:00',0),
+            (2,'Empty',0,1,1,'2026-01-01 00:00:00',0);
+            INSERT INTO "Smartlist" ("listUuid","title","parentPlaylistPath","nextPlaylistPath") VALUES
+            ('a','A','','Next;'),('b','B','','');"#,
+        )
+        .await;
+        let mut connection = pool.acquire().await.unwrap();
+
+        assert_eq!(
+            Playlist::delete_all_empty(&mut connection).await.unwrap(),
+            1
+        );
+        let remaining = Playlist::fetch_all(&mut *connection)
+            .map_ok(|playlist| playlist.id)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(remaining, [PlaylistId::new(1)]);
     }
 
     #[test]
