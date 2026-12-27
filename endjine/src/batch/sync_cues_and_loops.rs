@@ -15,8 +15,8 @@ use tokio::task::block_in_place;
 use super::map_concurrently;
 use crate::{
     CuesAndLoops, CuesAndLoopsColumns, FileWriteMode, PerformanceData, TrackFileResolver, TrackId,
-    database::begin_exclusive_unless_dry_run, decode_track_data_sample_rate,
-    read_audio_file_comment, update_audio_file_comment,
+    audio_file_comment::verify_audio_file_tag, database::begin_exclusive_unless_dry_run,
+    decode_track_data_sample_rate, read_audio_file_comment, update_audio_file_comment,
 };
 
 /// Number of files that are read concurrently in advance.
@@ -209,7 +209,8 @@ fn verify_columns(cues_and_loops: &CuesAndLoops) -> anyhow::Result<()> {
 ///
 /// Tracks that have not been analyzed yet are skipped.
 ///
-/// With `dry_run` no files are modified. Otherwise files are modified
+/// With `dry_run` no files are modified, but files with tags that could not
+/// be written back losslessly are also counted as failed. Otherwise files are modified
 /// according to `write_mode`.
 ///
 /// Setting `abort` stops the operation before the next track, but only after
@@ -223,15 +224,21 @@ pub async fn export_cues_and_loops_to_file_tags(
     abort: &AtomicBool,
 ) -> sqlx::Result<SyncCuesAndLoopsSummary> {
     let rows = TrackRow::fetch_all(executor).await?;
+    let prepare = |row: &TrackRow, file_path: &Path| {
+        let prepared = prepare_export(row, file_path)?;
+        if dry_run && matches!(prepared, Prepared::Update(_)) {
+            // Otherwise verified when writing the file.
+            verify_audio_file_tag(file_path)?;
+        }
+        Ok(prepared)
+    };
     let mut summary = SyncCuesAndLoopsSummary::default();
     'chunks: for rows in rows.chunks(CHUNK_SIZE) {
         if is_aborted(abort, &mut summary) {
             break;
         }
         // Most files are usually up to date and only need to be read.
-        for (row, file_path, prepared) in
-            prepare_chunk(rows, resolver, &mut summary, prepare_export)
-        {
+        for (row, file_path, prepared) in prepare_chunk(rows, resolver, &mut summary, prepare) {
             if is_aborted(abort, &mut summary) {
                 break 'chunks;
             }
@@ -400,7 +407,7 @@ mod tests {
 
     use crate::{
         Loop, MainCue, QuickCue, SLOT_COUNT,
-        audio_file_comment::tests::flac_file,
+        audio_file_comment::tests::{flac_file, flac_file_with_invalid_cover_art},
         test_db::{empty_database, execute, insert_track},
         test_dir::TestDir,
         tests::library_path,
@@ -498,6 +505,44 @@ mod tests {
         };
         assert_eq!(export(false, false).await, up_to_date);
         assert_eq!(read_comment(), comment);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dry_run_of_export_reports_unwritable_files() {
+        let dir = TestDir::new("export-unwritable");
+        let file_path = dir.join("a.flac");
+        let resolver = TrackFileResolver::new(library_path(&dir));
+        let pool = empty_database().await;
+        let cues_and_loops = cues_and_loops();
+        insert_track(&pool, 1, "../a.flac").await;
+        insert_performance_data(&pool, 1, Some(&[0]), &cues_and_loops.encode().unwrap()).await;
+        let up_to_date = cues_and_loops.update_gigtags_in_text("", None).unwrap();
+        // Unwritable files only fail if they need to be updated.
+        for (comment, unchanged, failed) in [("outdated", 0, 1), (up_to_date.as_str(), 1, 0)] {
+            let contents = flac_file_with_invalid_cover_art(&[&format!("COMMENT={comment}")]);
+            fs::write(&file_path, &contents).unwrap();
+            for dry_run in [true, false] {
+                let summary = export_cues_and_loops_to_file_tags(
+                    &pool,
+                    &resolver,
+                    dry_run,
+                    FileWriteMode::default(),
+                    &AtomicBool::new(false),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    summary,
+                    SyncCuesAndLoopsSummary {
+                        unchanged,
+                        failed,
+                        ..Default::default()
+                    },
+                    "{comment} {dry_run}"
+                );
+                assert_eq!(fs::read(&file_path).unwrap(), contents);
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

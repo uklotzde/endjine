@@ -99,6 +99,15 @@ pub fn update_audio_file_comment(
     Ok(true)
 }
 
+/// Verifies that the tag with the comment could be modified without losing content.
+///
+/// Only reads the file. Writing might still fail for other reasons, e.g.
+/// missing permissions.
+#[cfg(feature = "batch")]
+pub(crate) fn verify_audio_file_tag(path: &Path) -> anyhow::Result<()> {
+    read_tag(path, parse_options()).map(drop)
+}
+
 fn save_copy_and_replace(tag: &CommentTag, path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
@@ -395,14 +404,9 @@ pub(crate) mod tests {
 
     #[test]
     fn invalid_cover_art_only_prevents_writing() {
-        // Behind the marker and the stream info block.
-        const PICTURE_POSITION: usize = 4 + 4 + 34;
-        // A picture block of 4 bytes that ends after the picture type.
-        const INVALID_PICTURE: [u8; 8] = [6, 0, 0, 4, 0, 0, 0, 3];
         let dir = crate::test_dir::TestDir::new("invalid-cover-art");
         let path = dir.join("a.flac");
-        let mut contents = flac_file(&["COMMENT=text"]);
-        contents.splice(PICTURE_POSITION..PICTURE_POSITION, INVALID_PICTURE);
+        let contents = flac_file_with_invalid_cover_art(&["COMMENT=text"]);
         fs::write(&path, &contents).unwrap();
         assert_eq!(
             read_audio_file_comment(&path).unwrap().as_deref(),
@@ -414,6 +418,17 @@ pub(crate) mod tests {
             );
             assert_eq!(fs::read(&path).unwrap(), contents);
         }
+    }
+
+    /// A FLAC file whose comment can only be read, but not be written.
+    pub(crate) fn flac_file_with_invalid_cover_art(comments: &[&str]) -> Vec<u8> {
+        // Behind the marker and the stream info block.
+        const PICTURE_POSITION: usize = 4 + 4 + 34;
+        // A picture block of 4 bytes that ends after the picture type.
+        const INVALID_PICTURE: [u8; 8] = [6, 0, 0, 4, 0, 0, 0, 3];
+        let mut contents = flac_file(comments);
+        contents.splice(PICTURE_POSITION..PICTURE_POSITION, INVALID_PICTURE);
+        contents
     }
 
     /// A FLAC file without audio data.
