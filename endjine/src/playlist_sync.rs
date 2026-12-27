@@ -29,10 +29,10 @@ mod library;
 pub(crate) use self::library::LocalLibrary;
 
 mod local;
-pub use self::local::local_track_key;
 pub(crate) use self::local::{
     LocalPlaylistItem, LocalTrack, load_local_playlist, load_local_playlist_keys, load_local_tracks,
 };
+pub use self::local::{local_track_key, update_mapped_local_tracks};
 
 pub(crate) use crate::track_matching::{
     MatchOutcome, MatchThresholds, TrackMetadata, score_candidates, select_best_match,

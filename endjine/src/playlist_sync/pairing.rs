@@ -354,7 +354,8 @@ pub(crate) struct PairingParams<'a, S> {
 ///
 /// Finally, paired remote tracks must be available locally. New
 /// automatic matches are added to `mappings`. They replace automatic
-/// mappings whose local track no longer exists in the library.
+/// mappings whose local track no longer exists in the library. Mappings
+/// of relocated local tracks are updated before.
 ///
 /// Returns the local library.
 pub(crate) async fn pair_entries<K, S>(
@@ -369,6 +370,7 @@ where
     let isrcs = &LocalIsrcs::new(params.resolver);
     let library = load_library(params).await?;
 
+    mappings.update_local_tracks(&library);
     for (id, _) in entries.remote.iter().filter_map(RemoteEntry::track) {
         remove_outdated_mapping(mappings, &library, id);
     }
@@ -384,6 +386,8 @@ where
     search_local_tracks(params, mappings, entries, &library, isrcs).await;
     entries.apply_mappings(mappings);
     ensure_local_availability(entries, &library);
+    // Store the references of new mappings.
+    mappings.update_local_tracks(&library);
     Ok(library)
 }
 
@@ -1111,6 +1115,26 @@ mod tests {
             mappings.find_by_remote("ra").and_then(Mapping::pair),
             Some(pair_key("../new/a.mp3", "ra"))
         );
+    }
+
+    #[tokio::test]
+    async fn relocated_track_is_still_ignored() {
+        let mut mappings = MappingStore::default();
+        mappings.ignore_local("../old/a.mp3");
+        for path in ["../old/a.mp3", "../new/a.mp3"] {
+            let track = local_track(1, path, "Song");
+            let mut entries = entries(std::slice::from_ref(&track), &[]);
+            pair(
+                std::slice::from_ref(&track),
+                Some(&FakeSearch(vec![("ra", metadata("Song"))])),
+                &mut mappings,
+                &mut entries,
+            )
+            .await;
+            assert!(matches!(entries.local[0].status, Status::Ignored), "{path}");
+            assert!(mappings.find_by_remote("ra").is_none());
+        }
+        assert!(mappings.find_by_local("../new/a.mp3").is_some());
     }
 
     #[tokio::test]

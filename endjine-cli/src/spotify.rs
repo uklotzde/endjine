@@ -13,6 +13,7 @@ use endjine::{
     LibraryPath, MatchThresholds,
     playlist_sync::{
         InitialSync, MappingStore, Side, SyncParams, SyncReport, UnpairedTrack, local_track_key,
+        update_mapped_local_tracks,
     },
     spotify::{
         DEFAULT_REDIRECT_PORT, SpotifyClient, login as login_spotify, parse_spotify_id,
@@ -439,6 +440,8 @@ async fn map(
         .transpose()?;
     let mapping_file = args.mapping_file()?;
     let mut mappings = MappingStore::load(&mapping_file).context("load mappings")?;
+    // The given track might have been relocated since it has been mapped.
+    update_mapped_local_tracks(pool, &mut mappings).await?;
     match (local.as_deref(), spotify.as_deref()) {
         (Some(local), Some(spotify)) => {
             ensure!(
@@ -474,6 +477,8 @@ async fn map(
         }
         (None, None) => unreachable!("required by clap"),
     }
+    // Store the reference of a new mapping.
+    update_mapped_local_tracks(pool, &mut mappings).await?;
     mappings.save_if_modified(&mapping_file)?;
     Ok(())
 }

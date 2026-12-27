@@ -18,7 +18,7 @@ use crate::{
 
 use crate::track_matching::{TrackMetadata, full_title, track_metadata};
 
-use super::report::ReportTrack;
+use super::{LocalLibrary, MappingStore, report::ReportTrack};
 
 /// A track of the local library.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +74,12 @@ impl LocalTrack {
         if let Some(uri) = uri.filter(|uri| !uri.is_empty()) {
             return format!("{URI_KEY_PREFIX}{uri}");
         }
+        Self::ref_key(track_ref)
+    }
+
+    /// The key of a track without a path and URI.
+    #[must_use]
+    pub(crate) fn ref_key(track_ref: &OriginTrackRef) -> String {
         let OriginTrackRef { id, db_uuid } = track_ref;
         format!("{TRACK_KEY_PREFIX}{db_uuid}:{id}")
     }
@@ -208,6 +214,19 @@ pub async fn local_track_key(
     }
     let path = imported.with_context(context)?;
     bail!("track \"{path}\" not found in the library");
+}
+
+/// Updates the mappings of local tracks whose path has changed.
+///
+/// Also stores the references that are needed for finding the tracks
+/// after their path has changed.
+pub async fn update_mapped_local_tracks(
+    pool: &SqlitePool,
+    mappings: &mut MappingStore,
+) -> sqlx::Result<()> {
+    let library = LocalLibrary::new(load_local_tracks(pool).await?);
+    mappings.update_local_tracks(&library);
+    Ok(())
 }
 
 /// An entry of a local playlist.

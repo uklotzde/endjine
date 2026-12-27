@@ -4,14 +4,17 @@
 //! Persistent mappings between local and remote tracks and the state
 //! of a synchronized playlist.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::json_file::{read_json_file, write_json_file};
 
-use super::Side;
+use super::{LocalLibrary, LocalTrack, Side};
 
 /// Identifies a paired track by both its local and remote key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -52,6 +55,13 @@ pub enum MappingStatus {
 pub struct Mapping {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<String>,
+
+    /// Identifies the local track after its key has changed.
+    ///
+    /// The key changes when the file of the track is relocated. Unknown
+    /// until the mapping has been compared with the library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_ref: Option<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
@@ -163,6 +173,61 @@ impl MappingStore {
             .map(|&index| &self.mappings[index])
     }
 
+    /// Updates the keys of local tracks that have changed, e.g. after relocating files.
+    ///
+    /// The tracks are identified by their reference, which is stored for all
+    /// mapped tracks that are found by their key. An outdated mapping is removed
+    /// if the new key of its track has already been mapped again.
+    pub(crate) fn update_local_tracks(&mut self, library: &LocalLibrary) {
+        // `None` if multiple tracks share the same reference.
+        let mut keys_by_ref = HashMap::<String, Option<&str>>::new();
+        for track in library.tracks() {
+            keys_by_ref
+                .entry(LocalTrack::ref_key(&track.track_ref))
+                .and_modify(|key| *key = None)
+                .or_insert(Some(&track.key));
+        }
+        let new_key = |mapping: &Mapping| {
+            let local_ref = mapping.local_ref.as_deref()?;
+            let key = keys_by_ref.get(local_ref).copied().flatten()?;
+            (mapping.local.as_deref() != Some(key)).then_some(key)
+        };
+        // Mappings with an up to date key take precedence.
+        let mut seen_keys = self
+            .mappings
+            .iter()
+            .filter(|mapping| new_key(mapping).is_none())
+            .filter_map(|mapping| mapping.local.clone())
+            .collect::<HashSet<_>>();
+        let mut modified = self.modified;
+        let mut updated = Self::default();
+        for mut mapping in std::mem::take(&mut self.mappings) {
+            if let Some(key) = new_key(&mapping) {
+                let old_key = mapping.local.as_deref().unwrap_or_default();
+                modified = true;
+                if !seen_keys.insert(key.to_owned()) {
+                    log::info!("Removed the outdated mapping of local track \"{old_key}\"");
+                    continue;
+                }
+                log::info!("Mapped local track \"{old_key}\" has been relocated to \"{key}\"");
+                mapping.local = Some(key.to_owned());
+            } else if let Some(track_ref) = mapping
+                .local
+                .as_deref()
+                .and_then(|local| library.track_ref(local))
+            {
+                let local_ref = Some(LocalTrack::ref_key(&track_ref));
+                if mapping.local_ref != local_ref {
+                    mapping.local_ref = local_ref;
+                    modified = true;
+                }
+            }
+            updated.insert(mapping);
+        }
+        updated.modified = modified;
+        *self = updated;
+    }
+
     /// Adds an automatic mapping if neither key is mapped yet.
     ///
     /// Returns `false` if one of the keys is already mapped.
@@ -172,6 +237,7 @@ impl MappingStore {
         }
         self.insert(Mapping {
             local: Some(local.to_owned()),
+            local_ref: None,
             remote: Some(remote.to_owned()),
             status: MappingStatus::Auto,
             score: Some(score),
@@ -207,6 +273,7 @@ impl MappingStore {
     pub fn set_manual(&mut self, local: &str, remote: &str) {
         self.insert(Mapping {
             local: Some(local.to_owned()),
+            local_ref: None,
             remote: Some(remote.to_owned()),
             status: MappingStatus::Manual,
             score: None,
@@ -219,6 +286,7 @@ impl MappingStore {
     pub fn ignore_local(&mut self, local: &str) {
         self.insert(Mapping {
             local: Some(local.to_owned()),
+            local_ref: None,
             remote: None,
             status: MappingStatus::Ignored,
             score: None,
@@ -231,6 +299,7 @@ impl MappingStore {
     pub fn ignore_remote(&mut self, remote: &str) {
         self.insert(Mapping {
             local: None,
+            local_ref: None,
             remote: Some(remote.to_owned()),
             status: MappingStatus::Ignored,
             score: None,
@@ -374,6 +443,8 @@ impl SyncState {
 
 #[cfg(test)]
 mod tests {
+    use crate::{DbUuid, OriginTrackRef, TrackId};
+
     use super::*;
 
     #[test]
@@ -414,6 +485,74 @@ mod tests {
         assert!(store.remove_outdated_auto("r1", |_| false));
         assert!(store.find_by_local("l1").is_none());
         assert!(store.find_by_remote("r1").is_none());
+    }
+
+    fn library(tracks: &[(i64, &str)]) -> LocalLibrary {
+        let tracks = tracks
+            .iter()
+            .map(|(id, path)| {
+                let track_ref = OriginTrackRef {
+                    id: TrackId::new(*id),
+                    db_uuid: DbUuid::nil(),
+                };
+                LocalTrack {
+                    key: LocalTrack::key(Some(path), None, &track_ref),
+                    track_ref,
+                    path: Some((*path).to_owned()),
+                    title: None,
+                    artist: None,
+                    album: None,
+                    remixer: None,
+                    length: None,
+                }
+            })
+            .collect();
+        LocalLibrary::new(tracks)
+    }
+
+    #[test]
+    fn update_local_tracks() {
+        let mut store = MappingStore::default();
+        store.ignore_local("../a.mp3");
+        store.set_manual("../b.mp3", "rb");
+        store.set_manual("../missing.mp3", "r");
+        store.ignore_remote("ignored");
+        let before = library(&[(1, "../a.mp3"), (2, "../b.mp3")]);
+        store.update_local_tracks(&before);
+        assert_eq!(store.mappings().len(), 4);
+        store.modified = false;
+        store.update_local_tracks(&before);
+        assert!(!store.is_modified());
+
+        // Relocated, even if another track now has the previous path.
+        store.update_local_tracks(&library(&[
+            (1, "../new/a.mp3"),
+            (2, "../a.mp3"),
+            (3, "../b.mp3"),
+        ]));
+        assert!(store.is_modified());
+        assert_eq!(store.mappings().len(), 4);
+        let status = |store: &MappingStore, local: &str| {
+            store.find_by_local(local).map(|mapping| mapping.status)
+        };
+        let remote = |store: &MappingStore, local: &str| {
+            store
+                .find_by_local(local)
+                .and_then(|mapping| mapping.remote.clone())
+        };
+        assert_eq!(status(&store, "../new/a.mp3"), Some(MappingStatus::Ignored));
+        assert_eq!(remote(&store, "../a.mp3").as_deref(), Some("rb"));
+        assert!(store.find_by_local("../b.mp3").is_none());
+
+        // The relocated track has already been mapped again.
+        store.set_manual("../c.mp3", "rc");
+        store.update_local_tracks(&library(&[(1, "../new/a.mp3"), (2, "../c.mp3")]));
+        assert_eq!(remote(&store, "../c.mp3").as_deref(), Some("rc"));
+        assert!(store.find_by_remote("rb").is_none());
+
+        // Ambiguous references are ignored.
+        store.update_local_tracks(&library(&[(1, "../x.mp3"), (1, "../y.mp3")]));
+        assert!(store.find_by_local("../new/a.mp3").is_some());
     }
 
     #[test]
