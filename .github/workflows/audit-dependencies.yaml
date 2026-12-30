@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: The endjine authors
+# SPDX-License-Identifier: CC0-1.0
+
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow
+
+# Same as file name.
+name: audit-dependencies
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    # The audit check should only look at crates and their specific versions
+    # which are defined through the manifests, according to the rules in the
+    # cargo-deny configuration. Since the `pull_request` trigger runs on every
+    # commit for every open pull request, we want to avoid unnecessary runs.
+    paths:
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - .deny.toml
+  push:
+    branches:
+      - main
+  schedule:
+    # Weekly, i.e. on Sunday at 13:37 UTC.
+    - cron: "37 13 * * 0"
+  workflow_dispatch:
+
+# Cancel superseded runs of pull requests, but never those on main.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          # Keep in sync with `Cargo.toml`.
+          rust-version: "1.101"
+          command: check
+          arguments: >-
+            --all-features
+            --locked

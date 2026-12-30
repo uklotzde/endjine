@@ -67,6 +67,9 @@ jobs:
           # using the default target of the runner.
           target: ${{ matrix.target }}
 
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@cargo-hack
+
       - name: Check out repository
         uses: actions/checkout@v7
         with:
@@ -80,5 +83,15 @@ jobs:
           shared-key: ${{ github.workflow }}-${{ github.job }}-${{ matrix.target }}
 
       - name: Run tests
+        if: matrix.target != 'aarch64-pc-windows-msvc'
+        run: cargo test --locked --workspace
+
+      # cargo-hack tests each package separately. Otherwise, workspace members
+      # could re-enable the default features of each other.
+      - name: Run tests (no default features)
+        if: matrix.target != 'aarch64-pc-windows-msvc'
+        run: cargo hack test --locked --workspace --no-default-features
+
+      - name: Run tests (all features)
         if: matrix.target != 'aarch64-pc-windows-msvc'
         run: cargo test --locked --workspace --all-features

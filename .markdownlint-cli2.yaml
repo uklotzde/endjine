@@ -5,37 +5,31 @@
 config:
   default: true
 
-  # The same headline in different nested sections is okay (and necessary for
-  # CHANGELOG.md).
-  no-duplicate-header:
-    allow_different_nesting: true
-
-  # We use ordered lists to make stuff easier to read in a text editor.
-  ol-prefix:
-    style: ordered
-
-  # Line wrapping is handled by oxfmt.
-  line-length: false
-
-  # Dollar signs are useful to indicate shell commands/type and help
-  # distinguishing wrapped lines from new commands.
-  commands-show-output: false
-
   # Indented code blocks are easier to read in a text editor, but don't allow
   # specifying a language for syntax highlighting. Therefore both indented and
   # fenced code block should be allowed depending on the use case.
   code-block-style: false
 
-  # MD024/no-duplicate-heading: Multiple headings with the same content
-  # Used in CHANGELOG.md
-  no-duplicate-heading: false
+  # Dollar signs are useful to indicate shell commands/type and help
+  # distinguishing wrapped lines from new commands.
+  commands-show-output: false
 
-  # MD026/no-trailing-punctuation: Trailing punctuation in heading
-  # Used in README.md
+  # Line wrapping is handled by oxfmt.
+  line-length: false
+
+  # The same headline in different nested sections is okay, necessary for CHANGELOG.md.
+  no-duplicate-heading:
+    siblings_only: true
+
+  # <br> is needed for line breaks in tables,
+  no-inline-html: false
+
+  # Trailing punctuation in heading, used in README.md.
   no-trailing-punctuation: false
 
-  # MD033/no-inline-html: <br> is needed for line breaks in tables
-  no-inline-html: false
+  # We use ordered lists to make stuff easier to read in a text editor.
+  ol-prefix:
+    style: ordered
 
 # Fix any fixable errors
 fix: true

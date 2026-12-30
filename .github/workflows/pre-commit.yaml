@@ -24,6 +24,8 @@ concurrency:
 env:
   # Disable incremental compilation for faster from-scratch builds.
   CARGO_INCREMENTAL: 0
+  # Disable debug info to improve cache efficiency
+  CARGO_PROFILE_TEST_DEBUG: 0
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: short
 
@@ -40,6 +42,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@cargo-hack
+
       - name: Check out repository
         uses: actions/checkout@v7
         with:
@@ -52,8 +57,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           # The cache should not be shared between different workflows and jobs.
-          # Use separate cache per target so that faster runner does not get exclusive cache.
-          shared-key: ${{ github.workflow }}-${{ github.job }}-${{ matrix.target }}
+          shared-key: ${{ github.workflow }}-${{ github.job }}
 
       - name: Detect code style issues
         uses: pre-commit/action@v3.0.1
