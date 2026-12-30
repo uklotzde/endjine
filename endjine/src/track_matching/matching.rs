@@ -144,6 +144,12 @@ impl MatchScore {
             .then_with(|| other.score.total_cmp(&self.score))
             .then_with(|| compare_duration_diff(self.duration_diff_secs, other.duration_diff_secs))
     }
+
+    /// Checks if the durations are known and differ by too much.
+    fn is_duration_mismatch(&self) -> bool {
+        self.duration_diff_secs
+            .is_some_and(|diff| diff >= DURATION_MISMATCH_SECS)
+    }
 }
 
 /// Compares two tracks.
@@ -552,11 +558,7 @@ pub(crate) fn select_best_scored(
         } else {
             select_closest_duration(&contenders)
         };
-        if let Some(&(index, score)) = selected.filter(|(_, score)| {
-            score
-                .duration_diff_secs
-                .is_none_or(|diff| diff < DURATION_MISMATCH_SECS)
-        }) {
+        if let Some(&(index, score)) = selected.filter(|(_, score)| !score.is_duration_mismatch()) {
             return MatchOutcome::Matched { index, score };
         }
     }
@@ -570,6 +572,32 @@ pub(crate) fn select_best_scored(
     } else {
         MatchOutcome::Ambiguous { candidates }
     }
+}
+
+/// Selects the best of the preferred candidates.
+///
+/// Only considers candidates that are acceptable on their own and whose
+/// score is within the margin of `best_score`, the score of the best
+/// candidate including those that are not preferred. A shared ISRC of
+/// a candidate that is not preferred is irrelevant.
+#[must_use]
+pub(crate) fn select_best_preferred(
+    scored: &[(usize, MatchScore)],
+    best_score: f64,
+    thresholds: &MatchThresholds,
+    is_preferred: impl Fn(usize) -> bool,
+) -> Option<(usize, MatchScore)> {
+    scored
+        .iter()
+        .filter(|(index, score)| {
+            score.score >= thresholds.accept
+                && best_score - score.score < thresholds.margin
+                && (score.isrc_match || !score.is_duration_mismatch())
+                && is_preferred(*index)
+        })
+        // Returns the first of equal candidates.
+        .min_by(|(_, lhs), (_, rhs)| lhs.cmp_best_first(rhs))
+        .copied()
 }
 
 /// Selects the candidate with a clearly closer duration than all others.

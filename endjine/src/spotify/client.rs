@@ -14,7 +14,7 @@ use crate::playlist_sync::RateLimitError;
 
 use super::{
     auth::{Token, ensure_scopes, http_client, refresh_token},
-    model::{Paging, Playlist, PlaylistItem, SearchResponse, SnapshotResponse, Track},
+    model::{Paging, Playlist, PlaylistItem, SavedTrack, SearchResponse, SnapshotResponse, Track},
 };
 
 const API_BASE_URL: &str = "https://api.spotify.com/v1";
@@ -24,6 +24,9 @@ pub(crate) const MAX_ITEMS_PER_REQUEST: usize = 100;
 
 /// Maximum number of items per page when reading playlists.
 const PLAYLIST_ITEMS_PAGE_SIZE: usize = 100;
+
+/// Maximum number of items per page when reading the liked tracks.
+const SAVED_TRACKS_PAGE_SIZE: usize = 50;
 
 /// Fields of a playlist item that are deserialized, see [`PlaylistItem`].
 ///
@@ -183,6 +186,18 @@ impl SpotifyClient {
             .await
     }
 
+    /// Fetches the items of all pages, starting with the page at `url`.
+    async fn get_all<T: DeserializeOwned>(&self, url: String) -> anyhow::Result<Vec<T>> {
+        let mut all_items = Vec::new();
+        let mut next_url = Some(url);
+        while let Some(url) = next_url {
+            let Paging { items, next } = self.get(&url).await?;
+            all_items.extend(items);
+            next_url = next;
+        }
+        Ok(all_items)
+    }
+
     /// Modifies the items of a playlist.
     ///
     /// Only idempotent requests are retried after ambiguous failures.
@@ -215,16 +230,20 @@ impl SpotifyClient {
         &self,
         playlist_id: &str,
     ) -> anyhow::Result<Vec<PlaylistItem>> {
-        let mut items = Vec::new();
-        let mut next = Some(format!(
+        self.get_all(format!(
             "{API_BASE_URL}/playlists/{playlist_id}/items?limit={PLAYLIST_ITEMS_PAGE_SIZE}&additional_types=track,episode&market=from_token&fields=next,items({PLAYLIST_ITEM_FIELDS})"
-        ));
-        while let Some(url) = next {
-            let page: Paging<PlaylistItem> = self.get(&url).await.context("get playlist items")?;
-            items.extend(page.items);
-            next = page.next;
-        }
-        Ok(items)
+        ))
+        .await
+        .context("get playlist items")
+    }
+
+    /// Fetches all tracks that the user has liked.
+    pub(crate) async fn saved_tracks(&self) -> anyhow::Result<Vec<SavedTrack>> {
+        self.get_all(format!(
+            "{API_BASE_URL}/me/tracks?limit={SAVED_TRACKS_PAGE_SIZE}&market=from_token"
+        ))
+        .await
+        .context("get liked tracks")
     }
 
     /// Searches for tracks.

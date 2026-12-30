@@ -68,7 +68,8 @@ enum SpotifyCommand {
     /// Merges additions, removals, and reordering of both playlists since the
     /// last synchronization. Tracks without a counterpart on the other side
     /// stay in place and are reported for manual post-processing, see the
-    /// "map" command.
+    /// "map" command. Versions that you have liked on Spotify are preferred
+    /// when adding tracks to the Spotify playlist.
     ///
     /// Engine DJ must be closed, unless --dry-run is given.
     Sync(SyncArgs),

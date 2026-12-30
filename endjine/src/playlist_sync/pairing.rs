@@ -18,9 +18,10 @@ use crate::{OriginTrackRef, TrackFileResolver};
 
 use super::{
     LocalLibrary, LocalPlaylistItem, LocalTrack, Mapping, MappingStatus, MappingStore,
-    MatchOutcome, MatchThresholds, PairKey, ReportCandidate, ReportTrack, SideItem, SideKey,
-    SyncReport, SyncState, TrackMetadata, UnpairedReason, UnpairedTrack, VersionMatching,
-    isrc::LocalIsrcs, load_local_tracks, score_candidates, select_best_match, select_best_scored,
+    MatchOutcome, MatchScore, MatchThresholds, PairKey, ReportCandidate, ReportTrack, SideItem,
+    SideKey, SyncReport, SyncState, TrackMetadata, UnpairedReason, UnpairedTrack, VersionMatching,
+    isrc::LocalIsrcs, load_local_tracks, score_candidates, select_best_preferred,
+    select_best_scored,
 };
 
 /// Maximum number of concurrent searches of the remote service.
@@ -304,6 +305,9 @@ pub(crate) trait RemoteSearch {
     ///
     /// Fails with a [`RateLimitError`] if further searches would also fail.
     async fn search(&self, query: &str) -> anyhow::Result<Vec<RemoteCandidate>>;
+
+    /// All tracks that the user has liked, which are preferred over other versions.
+    async fn liked_tracks(&self) -> anyhow::Result<Vec<RemoteCandidate>>;
 }
 
 /// Maximum number of ISRCs of a local track that are searched for.
@@ -363,7 +367,8 @@ pub(crate) struct PairingParams<'a, S> {
 /// 1. Existing mappings.
 /// 2. Matching within both playlists.
 /// 3. Matching remote tracks with the local library.
-/// 4. Searching the remote service for local tracks.
+/// 4. Matching local tracks with the liked tracks of the remote service.
+/// 5. Searching the remote service for local tracks.
 ///
 /// Finally, paired remote tracks must be available locally. New
 /// automatic matches are added to `mappings`. They replace automatic
@@ -485,11 +490,6 @@ pub(crate) fn rekey_base(
 
 /// Matches unpaired tracks within both playlists.
 ///
-/// The best matches are paired first, regardless of the order of the tracks.
-/// Otherwise a track could be paired with a similar track although another
-/// track matches exactly. The remaining tracks are then matched again with
-/// the remaining candidates.
-///
 /// The ISRCs of all open local tracks must have been read before.
 fn match_within_playlists<K: SideKey>(
     mappings: &mut MappingStore,
@@ -504,10 +504,7 @@ fn match_within_playlists<K: SideKey>(
         .filter_map(RemoteEntry::track)
         .filter(|(id, _)| mappings.find_by_remote(id).is_none())
         .collect::<Vec<_>>();
-    // Comparing all tracks is expensive and only needed once.
-    let min_score = thresholds.min_relevant_score();
-    let version_matching = thresholds.version_matching;
-    let mut unpaired = entries
+    let local_tracks = entries
         .local
         .iter()
         .filter(|entry| entry.status.is_open())
@@ -516,13 +513,74 @@ fn match_within_playlists<K: SideKey>(
             let metadata = entry
                 .metadata(isrcs)
                 .filter(|metadata| metadata.is_matchable())?;
+            Some((entry.key.as_str(), metadata))
+        });
+    pair_best_matches(
+        mappings,
+        local_tracks,
+        &candidates,
+        thresholds.min_relevant_score(),
+        thresholds.version_matching,
+        |scored| match select_best_scored(scored.to_vec(), thresholds) {
+            MatchOutcome::Matched { index, score } => Some((index, score)),
+            MatchOutcome::Ambiguous { .. } | MatchOutcome::Unmatched => None,
+        },
+    );
+}
+
+/// Matches local tracks with the liked tracks of the remote service.
+///
+/// Only accepts matches that no other version could surpass by more than the
+/// margin, i.e. searching for other versions is not needed.
+fn match_with_liked_tracks<'a>(
+    mappings: &mut MappingStore,
+    local_tracks: impl IntoIterator<Item = (&'a str, &'a TrackMetadata)>,
+    liked_tracks: &[RemoteCandidate],
+    thresholds: &MatchThresholds,
+) {
+    const MAX_SCORE: f64 = 1.0;
+    let candidates = liked_tracks
+        .iter()
+        .filter(|track| mappings.find_by_remote(&track.id).is_none())
+        .map(|track| (track.id.as_str(), &track.metadata))
+        .collect::<Vec<_>>();
+    pair_best_matches(
+        mappings,
+        local_tracks,
+        &candidates,
+        thresholds.accept.max(MAX_SCORE - thresholds.margin),
+        thresholds.version_matching,
+        |scored| select_best_preferred(scored, MAX_SCORE, thresholds, |_| true),
+    );
+}
+
+/// Pairs local tracks with remote candidates.
+///
+/// The best matches are paired first, regardless of the order of the tracks.
+/// Otherwise a track could be paired with a similar track although another
+/// track matches exactly. The remaining tracks are then matched again with
+/// the remaining candidates.
+///
+/// `select` chooses among the candidates that reach the minimum score.
+fn pair_best_matches<'a>(
+    mappings: &mut MappingStore,
+    local_tracks: impl IntoIterator<Item = (&'a str, &'a TrackMetadata)>,
+    candidates: &[(&str, &TrackMetadata)],
+    min_score: f64,
+    version_matching: VersionMatching,
+    select: impl Fn(&[(usize, MatchScore)]) -> Option<(usize, MatchScore)>,
+) {
+    // Comparing all tracks is expensive and only needed once.
+    let mut unpaired = local_tracks
+        .into_iter()
+        .filter_map(|(key, metadata)| {
             let scored = score_candidates(
                 metadata,
                 candidates.iter().map(|(_, metadata)| *metadata),
                 min_score,
                 version_matching,
             );
-            (!scored.is_empty()).then_some((entry.key.as_str(), scored))
+            (!scored.is_empty()).then_some((key, scored))
         })
         .collect::<Vec<_>>();
     loop {
@@ -530,10 +588,7 @@ fn match_within_playlists<K: SideKey>(
             .iter()
             .enumerate()
             .filter_map(|(local, (_, scored))| {
-                match select_best_scored(scored.clone(), thresholds) {
-                    MatchOutcome::Matched { index, score } => Some((local, index, score)),
-                    MatchOutcome::Ambiguous { .. } | MatchOutcome::Unmatched => None,
-                }
+                select(scored).map(|(index, score)| (local, index, score))
             })
             .collect::<Vec<_>>();
         // Stable sort preserves the order of equal matches.
@@ -641,11 +696,33 @@ struct SearchedTrack {
 type SearchResult = anyhow::Result<Vec<RemoteCandidate>>;
 
 /// Matches the searched tracks with their candidates, best matches first.
+///
+/// Among similar candidates those with a preferred id are selected.
 fn match_search_results(
     searched: Vec<SearchedTrack>,
     results: Vec<SearchResult>,
     thresholds: &MatchThresholds,
+    is_preferred: impl Fn(&str) -> bool,
 ) -> Vec<(SearchedTrack, SearchResult, MatchOutcome)> {
+    let select = |metadata: &TrackMetadata, candidates: &[RemoteCandidate]| {
+        let scored = score_candidates(
+            metadata,
+            candidates.iter().map(|candidate| &candidate.metadata),
+            thresholds.min_relevant_score(),
+            thresholds.version_matching,
+        );
+        let best_score = scored
+            .iter()
+            .map(|(_, score)| score.score)
+            .fold(0.0, f64::max);
+        select_best_preferred(&scored, best_score, thresholds, |index| {
+            is_preferred(&candidates[index].id)
+        })
+        .map_or_else(
+            || select_best_scored(scored, thresholds),
+            |(index, score)| MatchOutcome::Matched { index, score },
+        )
+    };
     let mut results = searched
         .into_iter()
         .zip(results)
@@ -653,11 +730,7 @@ fn match_search_results(
             let outcome = result
                 .as_ref()
                 .map_or(MatchOutcome::Unmatched, |candidates| {
-                    select_best_match(
-                        &track.metadata,
-                        candidates.iter().map(|candidate| &candidate.metadata),
-                        thresholds,
-                    )
+                    select(&track.metadata, candidates)
                 });
             (track, result, outcome)
         })
@@ -707,6 +780,25 @@ fn collect_searchable(
     searchable
 }
 
+/// Marks the entries of all searched tracks as unpaired for the same reason.
+fn mark_unpaired(
+    entries: &mut [LocalEntry],
+    searched: Vec<SearchedTrack>,
+    reason: UnpairedReason,
+    message: &str,
+) {
+    for SearchedTrack {
+        position,
+        report,
+        terms: _,
+        metadata: _,
+    } in searched
+    {
+        entries[position].status =
+            Status::Unpaired(UnpairedTrack::new(report, reason).with_message(message));
+    }
+}
+
 /// Searches for the candidates of multiple tracks concurrently.
 ///
 /// The remaining searches are skipped after the rate limit has been exceeded.
@@ -735,7 +827,8 @@ async fn run_searches<S: RemoteSearch>(
 
 /// Searches the remote service for unpaired local tracks.
 ///
-/// The best matches are paired first.
+/// Versions that the user has liked are preferred. The best matches are
+/// paired first.
 ///
 /// The ISRCs of all open local tracks must have been read before.
 async fn search_local_tracks<K, S>(
@@ -751,29 +844,64 @@ async fn search_local_tracks<K, S>(
         thresholds, search, ..
     } = *params;
     let remote_name = S::SERVICE;
-    let searched = collect_searchable(&mut entries.local, isrcs, thresholds.version_matching);
+    let mut searched = collect_searchable(&mut entries.local, isrcs, thresholds.version_matching);
     let Some(search) = search else {
-        for SearchedTrack {
-            position, report, ..
-        } in searched
-        {
-            entries.local[position].status = Status::Unpaired(
-                UnpairedTrack::new(report, UnpairedReason::NotFound).with_message(format!(
-                    "not found in the {remote_name} playlist, searching is disabled"
-                )),
-            );
-        }
+        let message = format!("not found in the {remote_name} playlist, searching is disabled");
+        mark_unpaired(
+            &mut entries.local,
+            searched,
+            UnpairedReason::NotFound,
+            &message,
+        );
         return;
     };
     if searched.is_empty() {
         return;
     }
+    log::info!("Loading liked {remote_name} tracks...");
+    let liked_tracks = match search.liked_tracks().await {
+        Ok(liked_tracks) => liked_tracks,
+        Err(err) => {
+            // Mappings are permanent, i.e. don't choose other versions instead.
+            log::warn!("Failed to load liked {remote_name} tracks: {err:#}");
+            mark_unpaired(
+                &mut entries.local,
+                searched,
+                UnpairedReason::Failed,
+                &format!("{err:#}"),
+            );
+            return;
+        }
+    };
+    match_with_liked_tracks(
+        mappings,
+        searched
+            .iter()
+            .map(|track| (entries.local[track.position].key.as_str(), &track.metadata)),
+        &liked_tracks,
+        &thresholds,
+    );
+    // Matched tracks remain open until their new mapping is applied.
+    searched.retain(|track| {
+        mappings
+            .find_by_local(&entries.local[track.position].key)
+            .is_none()
+    });
+    if searched.is_empty() {
+        return;
+    }
+    let liked_ids = liked_tracks
+        .iter()
+        .map(|track| track.id.as_str())
+        .collect::<HashSet<_>>();
     log::info!(
         "Searching {remote_name} for {count} local track(s)...",
         count = searched.len()
     );
     let results = run_searches(search, &searched).await;
-    let results = match_search_results(searched, results, &thresholds);
+    let results = match_search_results(searched, results, &thresholds, |id| {
+        liked_ids.contains(id) && mappings.find_by_remote(id).is_none()
+    });
     for (track, result, outcome) in results {
         let SearchedTrack {
             position, report, ..
@@ -892,7 +1020,32 @@ mod tests {
     use super::*;
 
     /// Finds the same tracks for any query.
-    struct FakeSearch(Vec<(&'static str, TrackMetadata)>);
+    #[derive(Default)]
+    struct FakeSearch {
+        found: Vec<(&'static str, TrackMetadata)>,
+        liked: Vec<(&'static str, TrackMetadata)>,
+        count: Cell<usize>,
+    }
+
+    impl FakeSearch {
+        fn new(found: Vec<(&'static str, TrackMetadata)>) -> Self {
+            Self {
+                found,
+                ..Default::default()
+            }
+        }
+    }
+
+    fn remote_candidates(tracks: &[(&str, TrackMetadata)]) -> Vec<RemoteCandidate> {
+        tracks
+            .iter()
+            .map(|(id, metadata)| RemoteCandidate {
+                id: (*id).to_owned(),
+                metadata: metadata.clone(),
+                report: ReportTrack::default(),
+            })
+            .collect()
+    }
 
     impl RemoteSearch for FakeSearch {
         const SERVICE: &'static str = "Fake";
@@ -906,16 +1059,12 @@ mod tests {
         }
 
         async fn search(&self, _query: &str) -> anyhow::Result<Vec<RemoteCandidate>> {
-            let candidates = self
-                .0
-                .iter()
-                .map(|(id, metadata)| RemoteCandidate {
-                    id: (*id).to_owned(),
-                    metadata: metadata.clone(),
-                    report: ReportTrack::default(),
-                })
-                .collect();
-            future::ready(Ok(candidates)).await
+            self.count.update(|count| count + 1);
+            future::ready(Ok(remote_candidates(&self.found))).await
+        }
+
+        async fn liked_tracks(&self) -> anyhow::Result<Vec<RemoteCandidate>> {
+            future::ready(Ok(remote_candidates(&self.liked))).await
         }
     }
 
@@ -1048,7 +1197,7 @@ mod tests {
             local_track(1, "../a.mp3", "Wonderful Songs"),
             local_track(2, "../b.mp3", "Wonderful Song"),
         ];
-        let search = FakeSearch(vec![("r", metadata("Wonderful Song"))]);
+        let search = FakeSearch::new(vec![("r", metadata("Wonderful Song"))]);
         for (remote, search) in [
             // Within both playlists.
             (&[("r", "Wonderful Song")][..], None),
@@ -1118,6 +1267,144 @@ mod tests {
             tokio::task::yield_now().await;
             Err(RateLimitError { retry_after: None }).context("search")
         }
+
+        async fn liked_tracks(&self) -> anyhow::Result<Vec<RemoteCandidate>> {
+            future::ready(Ok(Vec::new())).await
+        }
+    }
+
+    /// Fails to load the liked tracks.
+    struct FailingLikedTracks;
+
+    impl RemoteSearch for FailingLikedTracks {
+        const SERVICE: &'static str = "Failing";
+
+        fn isrc_query(&self, isrc: &str) -> String {
+            isrc.to_owned()
+        }
+
+        fn text_queries(&self, terms: &SearchTerms, _metadata: &TrackMetadata) -> Vec<String> {
+            vec![terms.title.clone()]
+        }
+
+        async fn search(&self, _query: &str) -> anyhow::Result<Vec<RemoteCandidate>> {
+            future::ready(Ok(remote_candidates(&[("other", metadata("Song"))]))).await
+        }
+
+        async fn liked_tracks(&self) -> anyhow::Result<Vec<RemoteCandidate>> {
+            future::ready(Err(anyhow::anyhow!("liked"))).await
+        }
+    }
+
+    #[tokio::test]
+    async fn no_other_version_is_chosen_if_liked_tracks_are_unknown() {
+        let mut mappings = MappingStore::default();
+        let mut entries = entries(&[local_track(1, "../a.mp3", "Song")], &[]);
+        let pool = empty_database().await;
+        let params = PairingParams {
+            pool: &pool,
+            resolver: &TrackFileResolver::new(library_path(root_path())),
+            thresholds: MatchThresholds::default(),
+            search: Some(&FailingLikedTracks),
+        };
+        pair_entries(&params, &mut mappings, &mut entries)
+            .await
+            .unwrap();
+        assert_eq!(mappings.mappings(), []);
+        assert!(matches!(
+            &entries.local[0].status,
+            Status::Unpaired(unpaired) if unpaired.reason == UnpairedReason::Failed
+        ));
+    }
+
+    /// Pairs local tracks by searching and returns the pairs and the number of searches.
+    async fn pair_by_search(tracks: &[LocalTrack], search: FakeSearch) -> (Vec<PairKey>, usize) {
+        let mut mappings = MappingStore::default();
+        let mut entries = entries(tracks, &[]);
+        pair(tracks, Some(&search), &mut mappings, &mut entries).await;
+        let pairs = entries
+            .local
+            .iter()
+            .filter_map(|entry| entry.status.pair().cloned())
+            .collect();
+        (pairs, search.count.get())
+    }
+
+    #[tokio::test]
+    async fn liked_versions_are_preferred() {
+        let tracks = [local_track(1, "../a.mp3", "Song")];
+        // The duration of the other version is closer.
+        let mut liked_version = metadata("Song");
+        liked_version.duration_secs = Some(210.0);
+        let search = FakeSearch {
+            found: vec![("other", metadata("Song"))],
+            liked: vec![("liked", liked_version)],
+            ..Default::default()
+        };
+        assert_eq!(
+            pair_by_search(&tracks, search).await,
+            (vec![pair_key("../a.mp3", "liked")], 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn liked_versions_are_preferred_among_similar_search_results() {
+        // Neither version matches exactly, i.e. searching is needed.
+        let tracks = [local_track(1, "../a.mp3", "Wonderful Song Tonight")];
+        let version = metadata("Wonderful Songs Tonite");
+        let thresholds = MatchThresholds::default();
+        let wanted = metadata("Wonderful Song Tonight");
+        let scored = score_candidates(&wanted, [&version], 0.0, thresholds.version_matching);
+        let score = scored[0].1.score;
+        assert!(
+            score >= thresholds.accept && score < 1.0 - thresholds.margin,
+            "{score}"
+        );
+        let search = FakeSearch {
+            found: vec![("other", version.clone()), ("liked", version.clone())],
+            liked: vec![("liked", version)],
+            ..Default::default()
+        };
+        assert_eq!(
+            pair_by_search(&tracks, search).await,
+            (vec![pair_key("../a.mp3", "liked")], 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn different_liked_tracks_are_not_preferred() {
+        let tracks = [local_track(1, "../a.mp3", "Song")];
+        let mut other_edit = metadata("Song");
+        other_edit.duration_secs = Some(300.0);
+        let search = FakeSearch {
+            found: vec![("other", metadata("Song"))],
+            liked: vec![("live", metadata("Song (Live)")), ("edit", other_edit)],
+            ..Default::default()
+        };
+        assert_eq!(
+            pair_by_search(&tracks, search).await,
+            (vec![pair_key("../a.mp3", "other")], 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn liked_version_is_only_paired_once() {
+        let tracks = [
+            local_track(1, "../a.mp3", "Song"),
+            local_track(2, "../b.mp3", "Song"),
+        ];
+        let search = FakeSearch {
+            found: vec![("other", metadata("Song"))],
+            liked: vec![("liked", metadata("Song"))],
+            ..Default::default()
+        };
+        assert_eq!(
+            pair_by_search(&tracks, search).await,
+            (
+                vec![pair_key("../a.mp3", "liked"), pair_key("../b.mp3", "other")],
+                1
+            )
+        );
     }
 
     #[tokio::test]
@@ -1198,7 +1485,7 @@ mod tests {
             let mut entries = entries(std::slice::from_ref(&track), &[]);
             pair(
                 std::slice::from_ref(&track),
-                Some(&FakeSearch(vec![("ra", metadata("Song"))])),
+                Some(&FakeSearch::new(vec![("ra", metadata("Song"))])),
                 &mut mappings,
                 &mut entries,
             )
@@ -1225,7 +1512,7 @@ mod tests {
         // Removed from the remote playlist.
         let (local, remote) = sync_with_base(
             std::slice::from_ref(&track),
-            Some(&FakeSearch(vec![("ra", metadata("Song"))])),
+            Some(&FakeSearch::new(vec![("ra", metadata("Song"))])),
             &mut auto_mapping(),
             entries(std::slice::from_ref(&track), &[]),
         )

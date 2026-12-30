@@ -28,8 +28,8 @@ use crate::{
 const AUTHORIZE_URL: &str = "https://accounts.spotify.com/authorize";
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 
-/// Scopes for reading and modifying the user's playlists.
-const SCOPES: &str = "playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public";
+/// Scopes for reading and modifying the user's playlists and for reading the liked tracks.
+const SCOPES: &str = "playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public user-library-read";
 
 /// Default port of the redirect URI.
 pub const DEFAULT_REDIRECT_PORT: u16 = 8888;

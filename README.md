@@ -59,6 +59,12 @@ Subsequent synchronizations merge the additions, removals, and reordering of bot
 previous synchronization. The source-independent parts are available with the feature
 `playlist-sync`.
 
+When a local track is added to the Spotify playlist, versions that you have already liked on Spotify
+are preferred over equally suitable versions, even if another version has the same ISRC or a closer
+duration. Tracks that are already in the Spotify playlist or have been mapped before are not
+replaced. This needs an additional permission: run `endjine spotify login` again if missing scopes
+are reported.
+
 Limitations:
 
 - Apps in development mode only have access to the playlists that are owned by the user who logged

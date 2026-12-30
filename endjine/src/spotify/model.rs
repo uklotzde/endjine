@@ -53,6 +53,13 @@ impl PlaylistItem {
     }
 }
 
+/// A track that the user has liked.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct SavedTrack {
+    #[serde(default)]
+    pub(crate) track: Option<Track>,
+}
+
 /// The contents of a playlist item.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -83,6 +90,10 @@ pub(crate) struct Track {
 
     #[serde(default)]
     pub(crate) is_local: bool,
+
+    /// Whether the track is playable in the user's market, if known.
+    #[serde(default)]
+    pub(crate) is_playable: Option<bool>,
 
     /// The original track in a playlist if Spotify has replaced it by
     /// this track that is playable in the user's market.

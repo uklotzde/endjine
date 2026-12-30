@@ -11,12 +11,14 @@ mod index;
 pub(crate) use self::index::MetadataIndex;
 
 mod matching;
-#[cfg(test)]
+#[cfg(any(test, feature = "playlist-sync"))]
 pub(crate) use self::matching::MatchScore;
 pub(crate) use self::matching::{MatchOutcome, TrackMetadata};
 pub use self::matching::{MatchThresholds, VersionMatching};
 #[cfg(feature = "playlist-sync")]
-pub(crate) use self::matching::{score_candidates, select_best_match, select_best_scored};
+pub(crate) use self::matching::{
+    score_candidates, select_best_match, select_best_preferred, select_best_scored,
+};
 
 mod normalize;
 use self::normalize::normalize_text;

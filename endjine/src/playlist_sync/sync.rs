@@ -610,6 +610,10 @@ mod tests {
         async fn search(&self, _query: &str) -> anyhow::Result<Vec<RemoteCandidate>> {
             future::ready(Ok(Vec::new())).await
         }
+
+        async fn liked_tracks(&self) -> anyhow::Result<Vec<RemoteCandidate>> {
+            future::ready(Ok(Vec::new())).await
+        }
     }
 
     impl RemotePlaylist for FakePlaylist {

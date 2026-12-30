@@ -35,8 +35,8 @@ pub(crate) use self::local::{
 pub use self::local::{edit_mappings, local_track_key};
 
 pub(crate) use crate::track_matching::{
-    MatchOutcome, MatchThresholds, TrackMetadata, VersionMatching, score_candidates,
-    select_best_match, select_best_scored,
+    MatchOutcome, MatchScore, MatchThresholds, TrackMetadata, VersionMatching, score_candidates,
+    select_best_preferred, select_best_scored,
 };
 
 mod merge;

@@ -15,7 +15,7 @@ use crate::playlist_sync::{
 
 use super::{
     client::{MAX_ITEMS_PER_REQUEST, SpotifyClient},
-    model::{PlayableItem, PlaylistItem, Track},
+    model::{PlayableItem, PlaylistItem, SavedTrack, Track},
 };
 
 /// Identifies an item of the Spotify playlist.
@@ -175,16 +175,31 @@ impl RemoteSearch for SpotifyPlaylist<'_> {
 
     async fn search(&self, query: &str) -> anyhow::Result<Vec<RemoteCandidate>> {
         let tracks = self.client.search_tracks(query).await?;
-        let candidates = tracks
-            .into_iter()
-            .map(|track| RemoteCandidate {
-                metadata: spotify_metadata(&track),
-                report: spotify_report_track(&track, None),
-                id: track.original_uri().to_owned(),
-            })
-            .collect();
-        Ok(candidates)
+        Ok(tracks.iter().map(remote_candidate).collect())
     }
+
+    async fn liked_tracks(&self) -> anyhow::Result<Vec<RemoteCandidate>> {
+        let saved_tracks = self.client.saved_tracks().await?;
+        Ok(liked_candidates(&saved_tracks))
+    }
+}
+
+fn remote_candidate(track: &Track) -> RemoteCandidate {
+    RemoteCandidate {
+        id: track.original_uri().to_owned(),
+        metadata: spotify_metadata(track),
+        report: spotify_report_track(track, None),
+    }
+}
+
+/// The liked tracks that could be added to a playlist and played.
+fn liked_candidates(saved_tracks: &[SavedTrack]) -> Vec<RemoteCandidate> {
+    saved_tracks
+        .iter()
+        .filter_map(|SavedTrack { track }| track.as_ref())
+        .filter(|track| !track.is_local && track.is_playable != Some(false))
+        .map(remote_candidate)
+        .collect()
 }
 
 /// Identifies an item of the Spotify playlist at a position.
@@ -398,6 +413,25 @@ mod tests {
         assert_eq!(keys, [uri("a")]);
         assert_eq!(entries[0].track().unwrap().0, "spotify:track:a");
         assert_eq!(entries[0].report.key, "spotify:track:a");
+    }
+
+    #[test]
+    fn unusable_liked_tracks_are_skipped() {
+        let saved_tracks: Vec<SavedTrack> = serde_json::from_str(
+            r#"[
+                {"added_at": "2026-01-01T00:00:00Z", "track": {"uri": "spotify:track:a", "name": "A"}},
+                {"track": {"uri": "spotify:track:b", "name": "B", "is_playable": true}},
+                {"track": {"uri": "spotify:track:c", "name": "C", "is_playable": false}},
+                {"track": {"uri": "spotify:local:d", "name": "D", "is_local": true}},
+                {"track": null}
+            ]"#,
+        )
+        .unwrap();
+        let ids = liked_candidates(&saved_tracks)
+            .into_iter()
+            .map(|candidate| candidate.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["spotify:track:a", "spotify:track:b"]);
     }
 
     fn pair(id: &str) -> PairKey {
