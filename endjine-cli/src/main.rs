@@ -4,7 +4,7 @@
 use std::{
     borrow::Cow,
     fs::File,
-    io::{self, BufRead, BufReader, Read as _},
+    io::{self, BufRead, BufReader},
     path::{self, Path, PathBuf},
     sync::{
         Arc,
@@ -36,6 +36,7 @@ const DEFAULT_LOG_FILTER_LEVEL: LevelFilter = LevelFilter::Debug;
 #[cfg(not(debug_assertions))]
 const DEFAULT_LOG_FILTER_LEVEL: LevelFilter = LevelFilter::Info;
 
+mod m3u;
 #[cfg(feature = "spotify")]
 mod spotify;
 
@@ -852,31 +853,14 @@ fn import_m3u(
     reader: impl BufRead,
     entry_base_path: Option<&Path>,
 ) -> anyhow::Result<Vec<FilePath<'static>>> {
-    let reader = skip_utf8_bom(reader).context("read M3U file")?;
-    m3u::Reader::new(reader)
-        .entries()
-        .map(|entry| import_m3u_entry(&entry?, entry_base_path))
+    m3u::read_entries(reader)
+        .context("read M3U file")?
+        .map(|entry| import_m3u_entry(entry?, entry_base_path))
         .collect()
 }
 
-/// Skips a leading UTF-8 byte order mark, if any.
-///
-/// Written by some Windows applications. It would become part of the first line.
-fn skip_utf8_bom(mut reader: impl BufRead) -> io::Result<impl BufRead> {
-    const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
-    let mut head = Vec::with_capacity(UTF8_BOM.len());
-    reader
-        .by_ref()
-        .take(UTF8_BOM.len() as u64)
-        .read_to_end(&mut head)?;
-    if head == UTF8_BOM {
-        head.clear();
-    }
-    Ok(io::Cursor::new(head).chain(reader))
-}
-
 fn import_m3u_entry(
-    entry: &m3u::Entry,
+    entry: m3u::Entry,
     entry_base_path: Option<&Path>,
 ) -> anyhow::Result<FilePath<'static>> {
     let mut file_path = m3u_entry_to_file_path(entry).context("M3U entry file path")?;
@@ -887,37 +871,21 @@ fn import_m3u_entry(
                 file_path = file_path.display()
             );
         };
-        file_path = Cow::Owned(entry_base_path.join(file_path));
+        file_path = entry_base_path.join(file_path);
     }
     FilePath::import_path(&file_path).map_err(Into::into)
 }
 
-fn m3u_entry_to_file_path(entry: &m3u::Entry) -> anyhow::Result<Cow<'_, Path>> {
+fn m3u_entry_to_file_path(entry: m3u::Entry) -> anyhow::Result<PathBuf> {
     match entry {
-        m3u::Entry::Path(file_path) => {
-            // URLs without a host are not recognized as such.
-            if let Some(url) = file_path.to_str().filter(|path| is_file_url(path)) {
-                let url = m3u::Url::parse(url).with_context(|| format!("invalid URL \"{url}\""))?;
-                return file_url_to_path(&url).map(Cow::Owned);
-            }
-            Ok(Cow::Borrowed(file_path))
+        m3u::Entry::Path(file_path) => Ok(file_path),
+        m3u::Entry::Url(url) => {
+            let Ok(file_path) = url.to_file_path() else {
+                bail!("URL \"{url}\" is not a (local) file path");
+            };
+            Ok(file_path)
         }
-        m3u::Entry::Url(url) => file_url_to_path(url).map(Cow::Owned),
     }
-}
-
-/// Checks for an absolute file URL, e.g. `file:///path` or `file:/path`.
-fn is_file_url(path: &str) -> bool {
-    const PREFIX: &str = "file:/";
-    path.get(..PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
-}
-
-fn file_url_to_path(url: &m3u::Url) -> anyhow::Result<PathBuf> {
-    let Ok(file_path) = url.to_file_path() else {
-        bail!("URL \"{url}\" is not a (local) file path");
-    };
-    Ok(file_path)
 }
 
 /// Reads the track file paths from an M3U file or stdin.
