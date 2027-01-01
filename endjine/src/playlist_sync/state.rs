@@ -74,10 +74,19 @@ pub struct Mapping {
 }
 
 impl Mapping {
+    /// Checks if the track should not be synchronized.
+    #[must_use]
+    pub const fn is_ignored(&self) -> bool {
+        match self.status {
+            MappingStatus::Ignored => true,
+            MappingStatus::Auto | MappingStatus::Manual => false,
+        }
+    }
+
     /// The pair of a non-ignored mapping.
     #[must_use]
     pub fn pair(&self) -> Option<PairKey> {
-        if self.status == MappingStatus::Ignored {
+        if self.is_ignored() {
             return None;
         }
         Some(PairKey {
@@ -159,6 +168,16 @@ impl MappingStore {
     #[must_use]
     pub(crate) fn mappings(&self) -> &[Mapping] {
         &self.mappings
+    }
+
+    /// Checks if any track of a pair should not be synchronized.
+    #[must_use]
+    pub(crate) fn is_pair_ignored(&self, pair: &PairKey) -> bool {
+        let PairKey { local, remote } = pair;
+        self.find_by_local(local)
+            .into_iter()
+            .chain(self.find_by_remote(remote))
+            .any(Mapping::is_ignored)
     }
 
     #[must_use]

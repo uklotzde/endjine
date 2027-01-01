@@ -17,11 +17,10 @@ use sqlx::SqlitePool;
 use crate::{OriginTrackRef, TrackFileResolver};
 
 use super::{
-    LocalLibrary, LocalPlaylistItem, LocalTrack, Mapping, MappingStatus, MappingStore,
-    MatchOutcome, MatchScore, MatchThresholds, PairKey, ReportCandidate, ReportTrack, SideItem,
-    SideKey, SyncReport, SyncState, TrackMetadata, UnpairedReason, UnpairedTrack, VersionMatching,
-    isrc::LocalIsrcs, load_local_tracks, score_candidates, select_best_preferred,
-    select_best_scored,
+    LocalLibrary, LocalPlaylistItem, LocalTrack, Mapping, MappingStore, MatchOutcome, MatchScore,
+    MatchThresholds, PairKey, ReportCandidate, ReportTrack, SideItem, SideKey, SyncReport,
+    SyncState, TrackMetadata, UnpairedReason, UnpairedTrack, VersionMatching, isrc::LocalIsrcs,
+    load_local_tracks, score_candidates, select_best_preferred, select_best_scored,
 };
 
 /// Maximum number of concurrent searches of the remote service.
@@ -62,7 +61,7 @@ impl Status {
         let Some(mapping) = mapping.filter(|_| self.is_open()) else {
             return;
         };
-        if mapping.status == MappingStatus::Ignored {
+        if mapping.is_ignored() {
             *self = Self::Ignored;
         } else if let Some(pair) = mapping.pair() {
             *self = Self::Paired(pair);
@@ -427,6 +426,9 @@ fn remove_outdated_mapping(mappings: &mut MappingStore, library: &LocalLibrary, 
 /// its remote track. Otherwise it is dropped, because its absence does not
 /// indicate that the track has been removed from the local playlist. The
 /// remote track is then kept as an unpaired track.
+///
+/// Pairs with an ignored track are also dropped. Otherwise removing one of
+/// the tracks would be propagated to the other side.
 #[must_use]
 pub(crate) fn rekey_base(
     state: &SyncState,
@@ -485,6 +487,7 @@ pub(crate) fn rekey_base(
             );
             rekeyed
         })
+        .filter(|pair| !mappings.is_pair_ignored(pair))
         .collect()
 }
 
@@ -1494,6 +1497,41 @@ mod tests {
             assert!(mappings.find_by_remote("ra").is_none());
         }
         assert!(mappings.find_by_local("../new/a.mp3").is_some());
+    }
+
+    #[tokio::test]
+    async fn ignored_track_is_kept_after_removing_its_counterpart() {
+        let track = local_track(1, "../old/a.mp3", "Song");
+        let tracks = std::slice::from_ref(&track);
+        let mut local_ignored = auto_mapping();
+        local_ignored.ignore_local("../old/a.mp3");
+        let mut remote_ignored = auto_mapping();
+        remote_ignored.ignore_remote("ra");
+        for (mut mappings, is_remote_removed) in [(local_ignored, true), (remote_ignored, false)] {
+            // Both tracks are still present.
+            let (local, remote) = sync_with_base(
+                tracks,
+                None,
+                &mut mappings,
+                entries(tracks, &[("ra", "Song")]),
+            )
+            .await;
+            assert_eq!(local, ["../old/a.mp3"]);
+            assert_eq!(remote, ["ra"]);
+
+            if is_remote_removed {
+                let (local, remote) =
+                    sync_with_base(tracks, None, &mut mappings, entries(tracks, &[])).await;
+                assert_eq!(local, ["../old/a.mp3"]);
+                assert!(remote.is_empty(), "{remote:?}");
+            } else {
+                let (local, remote) =
+                    sync_with_base(tracks, None, &mut mappings, entries(&[], &[("ra", "Song")]))
+                        .await;
+                assert!(local.is_empty(), "{local:?}");
+                assert_eq!(remote, ["ra"]);
+            }
+        }
     }
 
     #[tokio::test]

@@ -126,7 +126,7 @@ pub(crate) struct SyncPlan<L, R> {
 /// - Unpaired items whose keys are no longer paired as in the base,
 ///   e.g. after remapping one of the keys, are removed.
 /// - Unpaired items that are still paired as in the base, e.g. after
-///   ignoring the mapping, are considered as paired.
+///   removing the mapping, are considered as paired.
 /// - Pairs of the base that might be hidden by [unknown](SideItem::Unknown)
 ///   items are considered as present on that side.
 ///
@@ -246,8 +246,10 @@ fn remove_unpaired<K: SideKey>(items: &mut Vec<SideItem<K>>, keys: &HashSet<Stri
 /// Prevents removals of pairs of the base that the user did not cause.
 ///
 /// A pair of the base might no longer be paired on a side although its item
-/// is still present, e.g. if the mapping is ignored now. Such items are
+/// is still present, e.g. if the mapping has been removed. Such items are
 /// considered as kept, unless their keys are paired differently by now.
+///
+/// The base must not contain pairs with ignored tracks.
 fn protect_base_pairs<L, R>(base: &[PairKey], local: &mut [SideItem<L>], remote: &mut [SideItem<R>])
 where
     L: SideKey,
