@@ -192,7 +192,8 @@ struct SyncArgs {
     /// File with the state of the last synchronization.
     ///
     /// Optional. Defaults to `spotify/playlists/<id>.json` in the "endjine"
-    /// data directory.
+    /// data directory. Synchronizing a Spotify playlist with multiple databases
+    /// requires a separate file for each of them.
     #[arg(long)]
     state_file: Option<PathBuf>,
 

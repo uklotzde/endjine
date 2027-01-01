@@ -388,7 +388,13 @@ const SYNC_STATE_VERSION: u32 = 1;
 pub struct SyncState {
     pub version: u32,
 
-    /// Identifies the local playlist.
+    /// UUID of the database with the local playlist.
+    ///
+    /// Missing in files of previous versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_database: Option<String>,
+
+    /// Identifies the local playlist within the database.
     pub local_playlist: String,
 
     /// Identifies the remote playlist.
@@ -411,6 +417,7 @@ pub struct SyncState {
 impl SyncState {
     #[must_use]
     pub const fn new(
+        local_database: String,
         local_playlist: String,
         remote_playlist: String,
         remote_version: Option<String>,
@@ -418,6 +425,7 @@ impl SyncState {
     ) -> Self {
         Self {
             version: SYNC_STATE_VERSION,
+            local_database: Some(local_database),
             local_playlist,
             remote_playlist,
             remote_version,
@@ -454,11 +462,21 @@ impl SyncState {
     }
 
     /// Ensures that the state belongs to the given playlists.
+    ///
+    /// Otherwise all tracks that are missing in an unrelated playlist would
+    /// be considered as removed.
     pub fn ensure_playlists(
         &self,
+        local_database: &str,
         local_playlist: &str,
         remote_playlist: &str,
     ) -> anyhow::Result<()> {
+        if let Some(state_database) = &self.local_database {
+            ensure!(
+                state_database == local_database,
+                "the sync state belongs to the database {state_database} instead of {local_database}, please use a separate state file for each database"
+            );
+        }
         ensure!(
             self.local_playlist == local_playlist && self.remote_playlist == remote_playlist,
             "the sync state belongs to the playlists \"{}\" and \"{}\"",

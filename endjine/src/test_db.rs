@@ -5,6 +5,8 @@
 
 use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
 
+use crate::{SCHEMA_VERSION_MAJOR, SCHEMA_VERSION_MINOR, SCHEMA_VERSION_PATCH};
+
 /// The statement that prevents executing the schema dump as is.
 ///
 /// The table is created implicitly and its name is reserved.
@@ -36,6 +38,21 @@ pub(crate) async fn execute(pool: &SqlitePool, sql: &str) {
         .execute(pool)
         .await
         .unwrap();
+}
+
+/// Inserts the database information with the current schema version.
+pub(crate) async fn insert_information(pool: &SqlitePool, uuid: &str) {
+    sqlx::query(
+        r#"INSERT INTO "Information" ("uuid","schemaVersionMajor","schemaVersionMinor","schemaVersionPatch","currentPlayedIndiciator","lastRekordBoxLibraryImportReadCounter")
+        VALUES (?1,?2,?3,?4,0,0)"#,
+    )
+    .bind(uuid)
+    .bind(SCHEMA_VERSION_MAJOR)
+    .bind(SCHEMA_VERSION_MINOR)
+    .bind(SCHEMA_VERSION_PATCH)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 /// Inserts a track with a path.

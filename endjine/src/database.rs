@@ -153,8 +153,7 @@ mod tests {
     use std::fs;
 
     use crate::{
-        SCHEMA_VERSION_MAJOR, SCHEMA_VERSION_MINOR, SCHEMA_VERSION_PATCH,
-        test_db::{create_schema, execute},
+        test_db::{create_schema, insert_information},
         test_dir::TestDir,
     };
 
@@ -168,14 +167,7 @@ mod tests {
             .create_if_missing(true);
         let pool = SqlitePool::connect_with(options).await.unwrap();
         create_schema(&pool).await;
-        execute(
-            &pool,
-            &format!(
-                r#"INSERT INTO "Information" ("uuid","schemaVersionMajor","schemaVersionMinor","schemaVersionPatch","currentPlayedIndiciator","lastRekordBoxLibraryImportReadCounter")
-                VALUES ('00000000-0000-0000-0000-000000000001',{SCHEMA_VERSION_MAJOR},{SCHEMA_VERSION_MINOR},{SCHEMA_VERSION_PATCH},0,0)"#
-            ),
-        )
-        .await;
+        insert_information(&pool, "00000000-0000-0000-0000-000000000001").await;
         // Question marks are not supported on Windows.
         let dir_names: &[_] = if cfg!(windows) {
             &["My%20Drive", "a#b"]

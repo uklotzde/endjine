@@ -10,7 +10,8 @@ use itertools::Itertools as _;
 use sqlx::SqlitePool;
 
 use crate::{
-    OriginTrackRef, Playlist, PlaylistId, RunMode, TrackFileResolver, database::begin_exclusive,
+    Information, OriginTrackRef, Playlist, PlaylistId, RunMode, TrackFileResolver,
+    database::begin_exclusive,
 };
 
 use super::{
@@ -144,7 +145,6 @@ async fn sync<R: RemotePlaylist>(
 ) -> anyhow::Result<SyncReport> {
     let SyncParams {
         local_playlist_path,
-        initial,
         preferred,
         run_mode,
         state_file,
@@ -154,17 +154,13 @@ async fn sync<R: RemotePlaylist>(
         ..
     } = *params;
     let remote_playlist_id = remote.id();
+    let local_database = Information::load(&mut *pool.acquire().await?)
+        .await
+        .context("load database information record")?
+        .uuid()
+        .to_string();
 
-    let state = SyncState::load(state_file).context("load sync state")?;
-    let initial = if let Some(state) = &state {
-        state.ensure_playlists(local_playlist_path, remote_playlist_id)?;
-        // Irrelevant with a common base.
-        InitialSync::default()
-    } else {
-        initial.context(
-            "first synchronization of this playlist: specify how to combine both playlists with the \"initial\" option",
-        )?
-    };
+    let (state, initial) = load_state(params, &local_database, remote_playlist_id)?;
     let local_playlist_id = Playlist::load_id_by_path(pool, local_playlist_path).await?;
 
     let mut report = SyncReport {
@@ -237,6 +233,7 @@ async fn sync<R: RemotePlaylist>(
     report.applied = true;
 
     SyncState::new(
+        local_database,
         local_playlist_path.to_owned(),
         remote_playlist_id.to_owned(),
         Some(version),
@@ -250,6 +247,33 @@ async fn sync<R: RemotePlaylist>(
         state_file = state_file.display()
     );
     Ok(report)
+}
+
+/// Loads the state of the previous synchronization, if any.
+///
+/// Also returns how to combine both playlists without a common base.
+fn load_state(
+    params: &SyncParams<'_>,
+    local_database: &str,
+    remote_playlist_id: &str,
+) -> anyhow::Result<(Option<SyncState>, InitialSync)> {
+    let SyncParams {
+        local_playlist_path,
+        initial,
+        state_file,
+        ..
+    } = *params;
+    let state = SyncState::load(state_file).context("load sync state")?;
+    let initial = if let Some(state) = &state {
+        state.ensure_playlists(local_database, local_playlist_path, remote_playlist_id)?;
+        // Irrelevant with a common base.
+        InitialSync::default()
+    } else {
+        initial.context(
+            "first synchronization of this playlist: specify how to combine both playlists with the \"initial\" option",
+        )?
+    };
+    Ok((state, initial))
 }
 
 /// Reads both playlists.
@@ -618,7 +642,7 @@ mod tests {
         playlist_sync::{
             PairKey, RemoteCandidate, RemoteSearch, SearchTerms, apply_list_edit, load_local_tracks,
         },
-        test_db::{empty_database, execute, insert_track},
+        test_db::{empty_database, execute, insert_information, insert_track},
         test_dir::TestDir,
         test_path::library_path,
     };
@@ -730,11 +754,14 @@ mod tests {
     }
 
     impl SyncedPlaylist {
+        const DATABASE: &str = "00000000-0000-0000-0000-000000000001";
+
         async fn new(test_name: &str) -> Self {
             let dir = TestDir::new(test_name);
             let state_file = dir.join("state.json");
             let mapping_file = dir.join("mappings.json");
             let pool = empty_database().await;
+            insert_information(&pool, Self::DATABASE).await;
             execute(
                 &pool,
                 r#"INSERT INTO "Playlist" ("id","title","parentListId","isPersisted","nextListId","lastEditTime","isExplicitlyExported") VALUES
@@ -753,12 +780,6 @@ mod tests {
                 base.push(pair);
             }
             mappings.save(&mapping_file).unwrap();
-            // A nil UUID is replaced by a trigger.
-            execute(
-                &pool,
-                r#"UPDATE "Track" SET "originDatabaseUuid"='00000000-0000-0000-0000-000000000001'"#,
-            )
-            .await;
             let track_refs = load_local_tracks(&pool)
                 .await
                 .unwrap()
@@ -771,9 +792,15 @@ mod tests {
             )
             .await
             .unwrap();
-            SyncState::new("local".into(), "remote".into(), None, base.clone())
-                .save(&state_file)
-                .unwrap();
+            SyncState::new(
+                Self::DATABASE.into(),
+                "local".into(),
+                "remote".into(),
+                None,
+                base.clone(),
+            )
+            .save(&state_file)
+            .unwrap();
             Self {
                 pool,
                 resolver: TrackFileResolver::new(library_path(&dir)),
@@ -807,8 +834,12 @@ mod tests {
                 .unwrap()
         }
 
+        fn stored_state(&self) -> SyncState {
+            SyncState::load(&self.state_file).unwrap().unwrap()
+        }
+
         fn stored_base(&self) -> Vec<PairKey> {
-            SyncState::load(&self.state_file).unwrap().unwrap().base
+            self.stored_state().base
         }
     }
 
@@ -850,6 +881,35 @@ mod tests {
         // The user has removed all items.
         synced.sync(&FakePlaylist::new(&[])).await.unwrap();
         assert_eq!(synced.local_keys().await, [] as [&str; 0]);
+    }
+
+    #[tokio::test]
+    async fn state_of_another_database_is_rejected() {
+        let synced = SyncedPlaylist::new("sync-database").await;
+        let keys = ["ra", "rx", "rb"];
+        let remote = FakePlaylist::new(&keys);
+
+        // The database is unknown in files of previous versions.
+        let mut state = synced.stored_state();
+        state.local_database = None;
+        state.save(&synced.state_file).unwrap();
+        synced.sync(&remote).await.unwrap();
+        let state = synced.stored_state();
+        assert_eq!(
+            state.local_database.as_deref(),
+            Some(SyncedPlaylist::DATABASE)
+        );
+
+        // Another library with an empty playlist at the same path.
+        execute(
+            &synced.pool,
+            r#"DELETE FROM "PlaylistEntity";
+            UPDATE "Information" SET "uuid"='00000000-0000-0000-0000-000000000002';"#,
+        )
+        .await;
+        assert!(synced.sync(&remote).await.is_err());
+        assert_eq!(*remote.items.borrow(), keys);
+        assert_eq!(synced.stored_state(), state);
     }
 
     #[test]

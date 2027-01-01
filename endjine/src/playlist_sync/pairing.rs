@@ -1148,7 +1148,13 @@ mod tests {
     }
 
     fn sync_state(base: Vec<PairKey>) -> SyncState {
-        SyncState::new("local".to_owned(), "remote".to_owned(), None, base)
+        SyncState::new(
+            "database".to_owned(),
+            "local".to_owned(),
+            "remote".to_owned(),
+            None,
+            base,
+        )
     }
 
     #[test]
