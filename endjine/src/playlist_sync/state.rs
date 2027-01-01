@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::json_file::{read_json_file, write_json_file};
 
-use super::{LocalLibrary, LocalTrack, Side};
+use super::{CurrentKey, LocalLibrary, LocalTrack, Side};
 
 /// Identifies a paired track by both its local and remote key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -196,38 +196,41 @@ impl MappingStore {
     ///
     /// The tracks are identified by their reference, which is stored for all
     /// mapped tracks that are found by their key. An outdated mapping is removed
-    /// if the new key of its track has already been mapped again.
+    /// if the new key of its track has already been mapped again, or if its track
+    /// no longer exists and another mapped track has taken over the key.
     pub(crate) fn update_local_tracks(&mut self, library: &LocalLibrary) {
         let keys_by_ref = library.keys_by_ref();
-        let new_key = |mapping: &Mapping| {
-            let local_ref = mapping.local_ref.as_deref()?;
-            let key = keys_by_ref.get(local_ref).copied().flatten()?;
-            (mapping.local.as_deref() != Some(key)).then_some(key)
+        let current_key = |mapping: &Mapping| {
+            let local = mapping.local.as_deref()?;
+            Some(keys_by_ref.current_key(local, mapping.local_ref.as_deref()))
         };
         // Mappings with an up to date key take precedence.
         let mut seen_keys = self
             .mappings
             .iter()
-            .filter(|mapping| new_key(mapping).is_none())
+            .filter(|mapping| current_key(mapping) == Some(CurrentKey::Unchanged))
             .filter_map(|mapping| mapping.local.clone())
             .collect::<HashSet<_>>();
         let mut modified = self.modified;
         let mut updated = Self::default();
         for mut mapping in std::mem::take(&mut self.mappings) {
-            if let Some(key) = new_key(&mapping) {
-                let old_key = mapping.local.as_deref().unwrap_or_default();
+            let old_key = mapping.local.as_deref().unwrap_or_default();
+            let is_outdated = match current_key(&mapping) {
+                Some(CurrentKey::Changed(key)) => !seen_keys.insert(key.to_owned()),
+                // Replaced when inserting the other mapping if that follows later.
+                Some(CurrentKey::Orphaned) => seen_keys.contains(old_key),
+                Some(CurrentKey::Unchanged) | None => false,
+            };
+            if is_outdated {
+                log::info!("Removed the outdated mapping of local track \"{old_key}\"");
                 modified = true;
-                if !seen_keys.insert(key.to_owned()) {
-                    log::info!("Removed the outdated mapping of local track \"{old_key}\"");
-                    continue;
-                }
+                continue;
+            }
+            if let Some(CurrentKey::Changed(key)) = current_key(&mapping) {
                 log::info!("Mapped local track \"{old_key}\" has been relocated to \"{key}\"");
                 mapping.local = Some(key.to_owned());
-            } else if let Some(track_ref) = mapping
-                .local
-                .as_deref()
-                .and_then(|local| library.track_ref(local))
-            {
+                modified = true;
+            } else if let Some(track_ref) = library.track_ref(old_key) {
                 let local_ref = Some(LocalTrack::ref_key(&track_ref));
                 if mapping.local_ref != local_ref {
                     mapping.local_ref = local_ref;
@@ -604,6 +607,44 @@ mod tests {
         // Ambiguous references are ignored.
         store.update_local_tracks(&library(&[(1, "../x.mp3"), (1, "../y.mp3")]));
         assert!(store.find_by_local("../new/a.mp3").is_some());
+    }
+
+    #[test]
+    fn relocated_track_replaces_deleted_track() {
+        for is_deleted_first in [true, false] {
+            let mut store = MappingStore::default();
+            let (deleted, relocated) = (("../a.mp3", "ra"), ("../b.mp3", "rb"));
+            let (first, second) = if is_deleted_first {
+                (deleted, relocated)
+            } else {
+                (relocated, deleted)
+            };
+            store.set_manual(first.0, first.1);
+            store.set_manual(second.0, second.1);
+            store.update_local_tracks(&library(&[(1, "../a.mp3"), (2, "../b.mp3")]));
+
+            // The first track has been deleted before moving the file of the second track.
+            store.update_local_tracks(&library(&[(2, "../a.mp3")]));
+            assert_eq!(
+                store
+                    .mappings()
+                    .iter()
+                    .filter_map(Mapping::pair)
+                    .collect::<Vec<_>>(),
+                [PairKey {
+                    local: "../a.mp3".into(),
+                    remote: "rb".into()
+                }]
+            );
+
+            // A track that has been imported again is still found by its path.
+            store.update_local_tracks(&library(&[(3, "../a.mp3")]));
+            let mapping = store.find_by_remote("rb").unwrap();
+            assert_eq!(mapping.local.as_deref(), Some("../a.mp3"));
+            store.update_local_tracks(&library(&[(3, "../c.mp3")]));
+            let mapping = store.find_by_remote("rb").unwrap();
+            assert_eq!(mapping.local.as_deref(), Some("../c.mp3"));
+        }
     }
 
     #[test]

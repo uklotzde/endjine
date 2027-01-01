@@ -17,10 +17,11 @@ use sqlx::SqlitePool;
 use crate::{OriginTrackRef, TrackFileResolver};
 
 use super::{
-    LocalLibrary, LocalPlaylistItem, LocalTrack, Mapping, MappingStore, MatchOutcome, MatchScore,
-    MatchThresholds, PairKey, ReportCandidate, ReportTrack, SideItem, SideKey, SyncReport,
-    SyncState, TrackMetadata, UnpairedReason, UnpairedTrack, VersionMatching, isrc::LocalIsrcs,
-    load_local_tracks, score_candidates, select_best_preferred, select_best_scored,
+    CurrentKey, LocalLibrary, LocalPlaylistItem, LocalTrack, Mapping, MappingStore, MatchOutcome,
+    MatchScore, MatchThresholds, PairKey, ReportCandidate, ReportTrack, SideItem, SideKey,
+    SyncReport, SyncState, TrackMetadata, UnpairedReason, UnpairedTrack, VersionMatching,
+    isrc::LocalIsrcs, load_local_tracks, score_candidates, select_best_preferred,
+    select_best_scored,
 };
 
 /// Maximum number of concurrent searches of the remote service.
@@ -436,23 +437,29 @@ pub(crate) fn rekey_base(
     library: &LocalLibrary,
 ) -> Vec<PairKey> {
     let keys_by_ref = library.keys_by_ref();
-    let relocated_key = |local: &str| {
-        let local_ref = state.local_refs.get(local)?;
-        let key = keys_by_ref.get(local_ref).copied().flatten()?;
-        (key != local).then_some(key)
+    let current_key = |local: &str| {
+        keys_by_ref.current_key(local, state.local_refs.get(local).map(String::as_str))
     };
-    // Pairs with an up to date key take precedence.
-    let mut used_locals = state
-        .base
-        .iter()
-        .map(|pair| pair.local.as_str())
-        .filter(|local| library.contains(local) && relocated_key(local).is_none())
-        .collect::<HashSet<_>>();
+    let found_locals = |expected| {
+        state
+            .base
+            .iter()
+            .map(|pair| pair.local.as_str())
+            .filter(move |local| library.contains(local) && current_key(local) == expected)
+    };
+    // Pairs with an up to date key take precedence, followed by relocated tracks.
+    // The key of a deleted track might belong to one of them by now.
+    let mut unchanged = found_locals(CurrentKey::Unchanged).collect::<HashSet<_>>();
+    let mut used_locals = unchanged.clone();
     let relocated = state
         .base
         .iter()
-        .map(|pair| relocated_key(&pair.local).filter(|key| used_locals.insert(key)))
+        .map(|pair| match current_key(&pair.local) {
+            CurrentKey::Changed(key) => Some(key).filter(|key| used_locals.insert(key)),
+            CurrentKey::Unchanged | CurrentKey::Orphaned => None,
+        })
         .collect::<Vec<_>>();
+    unchanged.extend(found_locals(CurrentKey::Orphaned).filter(|local| used_locals.insert(local)));
     state
         .base
         .iter()
@@ -468,7 +475,7 @@ pub(crate) fn rekey_base(
                     remote: pair.remote.clone(),
                 });
             }
-            if library.contains(&pair.local) && relocated_key(&pair.local).is_none() {
+            if unchanged.contains(pair.local.as_str()) {
                 return Some(pair.clone());
             }
             let rekeyed = mappings
@@ -1174,6 +1181,21 @@ mod tests {
         assert_eq!(
             rekey_base(&state, &MappingStore::default(), &after),
             [pair_key("../new/a.mp3", "ra"), pair_key("../b.mp3", "rb")]
+        );
+        // The second track has taken over the path of the deleted first track.
+        let after = LocalLibrary::new(vec![local_track(2, "../a.mp3", "b")]);
+        assert_eq!(
+            rekey_base(&state, &MappingStore::default(), &after),
+            [pair_key("../a.mp3", "rb")]
+        );
+        // Tracks that have been imported again are still found by their path.
+        let after = LocalLibrary::new(vec![
+            local_track(3, "../a.mp3", "a"),
+            local_track(4, "../b.mp3", "b"),
+        ]);
+        assert_eq!(
+            rekey_base(&state, &MappingStore::default(), &after),
+            state.base
         );
     }
 

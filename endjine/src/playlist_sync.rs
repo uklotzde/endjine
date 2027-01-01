@@ -26,7 +26,7 @@ pub(crate) use self::edit::{ListEdit, plan_list_edits, plan_missing_inserts};
 mod isrc;
 
 mod library;
-pub(crate) use self::library::LocalLibrary;
+pub(crate) use self::library::{CurrentKey, LocalLibrary};
 
 mod local;
 pub(crate) use self::local::{

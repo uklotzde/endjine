@@ -18,6 +18,43 @@ use super::{isrc::LocalIsrcs, local::LocalTrack};
 /// Number of the best candidates whose ISRC is compared.
 const MAX_ISRC_CANDIDATES: usize = 5;
 
+/// The current key of a local track that has been stored with its reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CurrentKey<'a> {
+    /// The key has not changed, or the reference is either unknown or ambiguous.
+    Unchanged,
+
+    /// The same track has a different key, e.g. after relocating its file.
+    Changed(&'a str),
+
+    /// The library no longer contains the referenced track.
+    ///
+    /// The key might belong to a different track by now.
+    Orphaned,
+}
+
+/// The keys of all tracks by their [`LocalTrack::ref_key()`].
+///
+/// The key is `None` if multiple tracks share the same reference.
+#[derive(Debug)]
+pub(crate) struct KeysByRef<'a>(HashMap<String, Option<&'a str>>);
+
+impl<'a> KeysByRef<'a> {
+    /// Finds the current key of a track by its stored key and reference.
+    #[must_use]
+    pub(crate) fn current_key(&self, key: &str, local_ref: Option<&str>) -> CurrentKey<'a> {
+        let Self(keys_by_ref) = self;
+        let Some(local_ref) = local_ref else {
+            return CurrentKey::Unchanged;
+        };
+        match keys_by_ref.get(local_ref) {
+            Some(Some(current)) if *current != key => CurrentKey::Changed(current),
+            Some(_) => CurrentKey::Unchanged,
+            None => CurrentKey::Orphaned,
+        }
+    }
+}
+
 /// The local library, prepared for matching.
 #[derive(Debug)]
 pub(crate) struct LocalLibrary {
@@ -54,11 +91,8 @@ impl LocalLibrary {
             .map(|&index| self.tracks[index].track_ref)
     }
 
-    /// The keys of all tracks by their [`LocalTrack::ref_key()`].
-    ///
-    /// The key is `None` if multiple tracks share the same reference.
     #[must_use]
-    pub(crate) fn keys_by_ref(&self) -> HashMap<String, Option<&str>> {
+    pub(crate) fn keys_by_ref(&self) -> KeysByRef<'_> {
         let mut keys_by_ref = HashMap::<String, Option<&str>>::new();
         for track in &self.tracks {
             keys_by_ref
@@ -66,7 +100,7 @@ impl LocalLibrary {
                 .and_modify(|key| *key = None)
                 .or_insert(Some(&track.key));
         }
-        keys_by_ref
+        KeysByRef(keys_by_ref)
     }
 
     /// Checks if the library contains a track with the given key.
