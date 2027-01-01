@@ -143,7 +143,8 @@ struct TrackRow {
     artist: Option<String>,
     album: Option<String>,
     remixer: Option<String>,
-    length: Option<u64>,
+    /// Might be invalid, i.e. not positive.
+    length: Option<i64>,
 }
 
 impl From<TrackRow> for LocalTrack {
@@ -171,7 +172,9 @@ impl From<TrackRow> for LocalTrack {
             artist,
             album,
             remixer,
-            length,
+            length: length
+                .and_then(|length| u64::try_from(length).ok())
+                .filter(|length| *length > 0),
         }
     }
 }
@@ -322,11 +325,29 @@ pub(crate) async fn load_local_playlist_keys(
 #[cfg(test)]
 mod tests {
     use crate::{
-        test_db::{empty_database, insert_track},
+        test_db::{empty_database, execute, insert_track},
         test_path::library_path,
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn load_tracks_with_invalid_length() {
+        let pool = empty_database().await;
+        for id in 1..=4 {
+            insert_track(&pool, id, &format!("../{id}.mp3")).await;
+        }
+        execute(
+            &pool,
+            r#"UPDATE "Track" SET "length"=CASE "id" WHEN 1 THEN 200 WHEN 2 THEN -1 WHEN 3 THEN 0 END"#,
+        )
+        .await;
+        let tracks = load_local_tracks(&pool).await.unwrap();
+        assert_eq!(
+            tracks.iter().map(|track| track.length).collect::<Vec<_>>(),
+            [Some(200), None, None, None]
+        );
+    }
 
     #[tokio::test]
     async fn local_track_key_of_paths() {
