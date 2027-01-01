@@ -1,6 +1,20 @@
 # SPDX-FileCopyrightText: The endjine authors
 # SPDX-License-Identifier: CC0-1.0
 
+# Configuration file for https://pre-commit.com/
+#
+# Install or update pre-commit:
+# pip install -U pre-commit
+#
+# Update all pre-commit hooks that are used in this config (pinned to commit hashes):
+# pre-commit autoupdate --freeze
+#
+# Run pre-commit manually:
+# pre-commit run --all-files
+#
+# Install Git hooks:
+# pre-commit install --hook-type commit-msg --hook-type pre-commit
+
 default_stages:
   # Prevent that hooks run twice, triggered by both
   # the Git commit-msg and the pre-commit hook.
@@ -8,7 +22,7 @@ default_stages:
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v6.0.0
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # frozen: v6.0.0
     hooks:
       - id: check-case-conflict
       - id: check-json
@@ -27,25 +41,25 @@ repos:
         # Keep the extracted database schema unmodified.
         exclude: ^endjine/test-data/
   - repo: https://github.com/alessandrojcm/commitlint-pre-commit-hook
-    rev: v9.27.0
+    rev: 1f1ac45c93d1c2ce36b71330252c489a5f4f2724 # frozen: v9.27.0
     hooks:
       - id: commitlint
         stages: [commit-msg]
   - repo: https://github.com/codespell-project/codespell
-    rev: v2.4.3
+    rev: 57b21406f092110c18776e39b0bda50d37c945c8 # frozen: v2.4.3
     hooks:
       - id: codespell
         args: [--ignore-words=.codespellignore]
         # Misspelled identifiers in the extracted database schema.
         exclude: ^endjine/test-data/
   - repo: https://github.com/sirosen/check-jsonschema
-    rev: 0.40.0
+    rev: d1da4c0f8c655437c971dd11256394e34b4dbedd # frozen: 0.40.0
     hooks:
       - id: check-github-actions
       - id: check-github-workflows
   # Format code with oxfmt for supported file types.
   - repo: https://github.com/oxc-project/mirrors-oxfmt
-    rev: v0.85.0
+    rev: 196d7f63a29e2249986aaeb14e469442a0e73c85 # frozen: v0.85.0
     hooks:
       - id: oxfmt
         types_or:
@@ -55,12 +69,12 @@ repos:
           - yaml
   # JSON
   - repo: https://gitlab.com/bmares/check-json5
-    rev: v1.0.1
+    rev: bd4737432a2175617a9eeaa510ab369cbc1cbd3d # frozen: v1.0.1
     hooks:
       - id: check-json5
   # Markdown
   - repo: https://github.com/DavidAnson/markdownlint-cli2
-    rev: v0.25.0
+    rev: f9ea9a3fc0aa417e7aa0eef0d2477acbc75278c3 # frozen: v0.25.0
     hooks:
       - id: markdownlint-cli2
   # TOML
@@ -71,7 +85,7 @@ repos:
   #     - id: taplo-lint
   # Licensing: https://reuse.software
   - repo: https://github.com/fsfe/reuse-tool
-    rev: v6.3.0
+    rev: bffd9abdccdd86e7926c871a31564913547552c9 # frozen: v6.3.0
     hooks:
       - id: reuse
   - repo: local

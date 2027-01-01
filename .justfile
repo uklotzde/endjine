@@ -32,7 +32,7 @@ setup:
 
 # Upgrade (and update) dependencies
 upgrade: setup
-    pre-commit autoupdate
+    pre-commit autoupdate --freeze
     cargo upgrade --incompatible --pinned
     cargo update
 

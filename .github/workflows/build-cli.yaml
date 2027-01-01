@@ -69,13 +69,15 @@ jobs:
 
     steps:
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        # Pinning to a commit hash requires an explicit toolchain.
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           # The build target will be selected implicitly by setup-cross-toolchain-action (see below).
           targets: ${{ matrix.target }}
 
       - name: Install cross-compilation tools
-        uses: taiki-e/setup-cross-toolchain-action@v1
+        uses: taiki-e/setup-cross-toolchain-action@be8cad6b026df20e8391bf21ae06f34a569cf34a # v1.46.1
         with:
           # Setting the target sets the `CARGO_BUILD_TARGET` environment variable,
           # so there is no need for an explicit `--target` flag in each build step.
@@ -86,12 +88,12 @@ jobs:
       # Check out the repository before the remaining steps that depend on it.
       # All preceding steps are independent of the repository contents.
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Cache Rust toolchain and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # The cache should not be shared between different workflows and jobs.
           # Use separate cache per target so that faster runner does not get exclusive cache.
@@ -112,7 +114,7 @@ jobs:
           mv target/${{ matrix.target }}/release/endjine${{ matrix.cli_ext }} .
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: endjine-cli-${{ matrix.cli_arch }}
           path: endjine${{ matrix.cli_ext }}
