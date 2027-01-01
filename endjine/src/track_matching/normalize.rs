@@ -314,7 +314,7 @@ fn split_version_names(decoration: &str) -> Vec<String> {
     split_artists(&names)
 }
 
-fn is_year(word: &str) -> bool {
+pub(super) fn is_year(word: &str) -> bool {
     word.len() == 4 && word.chars().all(|c| c.is_ascii_digit())
 }
 

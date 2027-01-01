@@ -8,7 +8,9 @@ use std::{cmp::Ordering, collections::HashSet};
 use itertools::Itertools as _;
 use strsim::sorensen_dice;
 
-use super::normalize::{has_same_version_words, normalize_title, parse_isrcs, split_artists};
+use super::normalize::{
+    has_same_version_words, is_year, normalize_title, parse_isrcs, split_artists,
+};
 
 /// Metadata of a track for matching.
 ///
@@ -253,7 +255,7 @@ fn compare_titles(
     let compare = |lhs: &str, rhs: &str, penalty| {
         let similarity = text_similarity(lhs, rhs);
         let is_mismatch = similarity < MIN_TITLE_SIMILARITY
-            || has_conflicting_numbers(lhs, rhs)
+            || has_conflicting_numbers(lhs, rhs, version_words)
             || (version_words != VersionWords::Ignore
                 && (!has_same_version_words(lhs, rhs) || has_conflicting_version_names));
         TitleComparison {
@@ -284,12 +286,13 @@ fn has_conflicting_version_names(lhs: &[String], rhs: &[String]) -> bool {
     !lhs.is_empty() && !rhs.is_empty() && artist_similarity(lhs, rhs) < MIN_ARTIST_SIMILARITY
 }
 
-/// Checks if both titles contain numbers that are missing in the other title.
+/// Checks if the titles contain different numbers.
 ///
 /// Distinguishes the parts of a series like "No. 1" and "No. 2", whose
 /// titles are very similar. Additional numbers in only one of the titles
-/// are accepted, e.g. a year.
-fn has_conflicting_numbers(lhs: &str, rhs: &str) -> bool {
+/// are only accepted if all of them are years, e.g. "Song" and "Song, Pt. 2"
+/// are different tracks. With [`VersionWords::Ignore`] all of them are accepted.
+fn has_conflicting_numbers(lhs: &str, rhs: &str, version_words: VersionWords) -> bool {
     fn numbers(title: &str) -> HashSet<&str> {
         title
             .split(|c: char| !c.is_ascii_digit())
@@ -302,7 +305,15 @@ fn has_conflicting_numbers(lhs: &str, rhs: &str) -> bool {
         return false;
     }
     let (lhs, rhs) = (numbers(lhs), numbers(rhs));
-    !lhs.is_subset(&rhs) && !rhs.is_subset(&lhs)
+    if !lhs.is_subset(&rhs) && !rhs.is_subset(&lhs) {
+        return true;
+    }
+    match version_words {
+        VersionWords::Distinguish | VersionWords::Tolerate => lhs
+            .symmetric_difference(&rhs)
+            .any(|number| !is_year(number)),
+        VersionWords::Ignore => false,
+    }
 }
 
 /// Similarity of two normalized strings.
@@ -806,12 +817,19 @@ mod tests {
             ("Symphony No. 1", "Symphony No. 2"),
             ("Symphony No. 1 in C, Op. 21", "Symphony No. 2 in D, Op. 36"),
             ("Song, Pt. 1 (2020)", "Song, Pt. 2 (2020)"),
+            (
+                "Papa Was a Rollin' Stone",
+                "Papa Was a Rollin' Stone, Pt. 2",
+            ),
+            ("Song", "Song 2"),
+            ("Song", "Song 2 (2023)"),
         ] {
-            let score = match_score(
-                &track(lhs, "Artist", Some(200.0)),
-                &track(rhs, "Artist", Some(200.0)),
-            );
-            assert!(score.score <= MISMATCH_SCORE, "{lhs} {rhs} {score:?}");
+            let lhs = track(lhs, "Artist", Some(200.0));
+            let rhs = track(rhs, "Artist", Some(200.0));
+            for (lhs, rhs) in [(&lhs, &rhs), (&rhs, &lhs)] {
+                let score = match_score(lhs, rhs);
+                assert!(score.score <= MISMATCH_SCORE, "{lhs:?} {rhs:?} {score:?}");
+            }
         }
         for (lhs, rhs) in [
             ("Symphony No. 01", "Symphony No. 1"),
@@ -823,6 +841,14 @@ mod tests {
             );
             assert!(score.score >= 0.85, "{lhs} {rhs} {score:?}");
         }
+        // Additional numbers are accepted if the ISRC still needs to be read.
+        let preselected = match_score_at_least(
+            &track("Symphony No. 1", "Artist", None),
+            &track("Symphony No. 1, Op. 21", "Artist", None),
+            MatchThresholds::default().candidate,
+            VersionWords::Ignore,
+        );
+        assert!(preselected.is_some());
     }
 
     #[test]
