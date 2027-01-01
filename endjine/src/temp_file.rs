@@ -125,13 +125,14 @@ impl TempFile {
 
     /// Atomically replaces the given file with this file.
     ///
-    /// The contents are flushed to the storage device before.
+    /// The contents are flushed to the storage device before. Only returns an
+    /// error if the given file has not been replaced.
     pub(crate) fn replace(mut self, path: &Path) -> anyhow::Result<()> {
         sync_file(self.path())?;
         fs::rename(self.path(), path).context("replace file")?;
         // Nothing left to delete when dropped.
         self.path = None;
-        // Persist the rename.
+        // Persist the rename. Some network and FUSE file systems don't support this.
         #[cfg(unix)]
         {
             // A bare file name has an empty parent, i.e. the current directory.
@@ -139,9 +140,12 @@ impl TempFile {
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            File::open(dir_path)
-                .and_then(|dir| dir.sync_all())
-                .context("sync directory")?;
+            if let Err(err) = File::open(dir_path).and_then(|dir| dir.sync_all()) {
+                log::warn!(
+                    "Failed to sync directory \"{dir_path}\" after replacing a file: {err}",
+                    dir_path = dir_path.display()
+                );
+            }
         }
         Ok(())
     }
@@ -176,5 +180,26 @@ mod tests {
         // Must not create a missing file.
         assert!(sync_file(&path).is_err());
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_file_in_directory_that_cannot_be_synced() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = crate::test_dir::TestDir::new("replace");
+        let set_mode = |mode| {
+            fs::set_permissions(dir.join(""), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let path = dir.join("file");
+        fs::write(&path, b"old").unwrap();
+        // Files can be replaced, but the directory cannot be opened, except by root.
+        set_mode(0o300);
+        let temp_file = TempFile::copy_from(&path).unwrap();
+        fs::write(temp_file.path(), b"new").unwrap();
+        let result = temp_file.replace(&path);
+        set_mode(0o700);
+        result.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
     }
 }
