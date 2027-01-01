@@ -108,7 +108,7 @@ enum LibraryCommand {
     /// Engine DJ must be closed.
     ///
     /// Press Ctrl+C once to abort, the database then remains unmodified.
-    RestoreCuesAndLoops(SyncCuesAndLoopsArgs),
+    RestoreCuesAndLoops(RestoreCuesAndLoopsArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -122,6 +122,16 @@ struct ExportCuesAndLoopsArgs {
     /// corrupt if the export is killed or the system crashes while writing.
     #[arg(long)]
     in_place: bool,
+}
+
+#[derive(Debug, Parser)]
+struct RestoreCuesAndLoopsArgs {
+    #[command(flatten)]
+    sync: SyncCuesAndLoopsArgs,
+
+    /// Don't create a backup of the database before restoring cue points and loops.
+    #[arg(long, conflicts_with = "dry_run")]
+    no_backup: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -402,7 +412,7 @@ async fn run_library_command(db_file_path: &Path, command: LibraryCommand) -> an
             export_cues_and_loops(&pool, library_path, args).await?;
         }
         LibraryCommand::RestoreCuesAndLoops(args) => {
-            restore_cues_and_loops(&pool, library_path, &args).await?;
+            restore_cues_and_loops(&pool, db_file_path, library_path, &args).await?;
         }
     }
 
@@ -1047,18 +1057,17 @@ async fn export_cues_and_loops(
 
 async fn restore_cues_and_loops(
     pool: &SqlitePool,
+    db_file_path: &Path,
     library_path: LibraryPath,
-    args: &SyncCuesAndLoopsArgs,
+    args: &RestoreCuesAndLoopsArgs,
 ) -> anyhow::Result<()> {
-    let resolver = args.music_dir.track_file_resolver(library_path)?;
-    let dry_run = args.dry_run;
-    let run_mode = if dry_run {
-        RunMode::DryRun
-    } else {
-        RunMode::Apply {
-            backup_file_path: None,
-        }
-    };
+    let RestoreCuesAndLoopsArgs {
+        sync: SyncCuesAndLoopsArgs { dry_run, music_dir },
+        no_backup,
+    } = args;
+    let dry_run = *dry_run;
+    let resolver = music_dir.track_file_resolver(library_path)?;
+    let run_mode = run_mode(db_file_path, dry_run, *no_backup)?;
     let abort = install_abort_handler();
     log::info!("Restoring cue points and loops from file tags...");
     let summary = batch::restore_cues_and_loops_from_file_tags(pool, &resolver, &run_mode, &abort)
@@ -1131,6 +1140,10 @@ async fn optimize_database(pool: &SqlitePool) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use sqlx::sqlite::SqliteConnectOptions;
+
     use super::*;
 
     #[test]
@@ -1211,6 +1224,56 @@ mod tests {
         };
         assert_eq!(args.base_dir, current_dir.join("new"));
         assert_eq!(args.music_dir.music_dir, Some(current_dir.join("music")));
+    }
+
+    #[tokio::test]
+    async fn back_up_database_before_restoring_cues_and_loops() {
+        let base_dir =
+            std::env::temp_dir().join(format!("endjine-cli-test-restore-{}", std::process::id()));
+        for (extra_args, backup_count) in [(&[][..], 1), (&["--no-backup"], 0), (&["--dry-run"], 0)]
+        {
+            let db_dir = base_dir.join("Engine Library").join("Database2");
+            fs::create_dir_all(&db_dir).unwrap();
+            let db_file_path = db_dir.join(DEFAULT_DB_FILE);
+            let options = SqliteConnectOptions::new()
+                .filename(&db_file_path)
+                .create_if_missing(true);
+            let pool = SqlitePool::connect_with(options).await.unwrap();
+            sqlx::raw_sql(
+                r#"CREATE TABLE "Track" ("id" INTEGER,"path" TEXT);
+                CREATE TABLE "PerformanceData" ("trackId" INTEGER,"trackData" BLOB,"quickCues" BLOB,"loops" BLOB,"activeOnLoadLoops" INTEGER);"#,
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let library_path =
+                LibraryPath::new(&FilePath::import_path(&db_file_path).unwrap()).unwrap();
+            let args = Args::parse_from(
+                ["endjine", "restore-cues-and-loops"]
+                    .iter()
+                    .chain(extra_args),
+            );
+            let Command::Library(LibraryCommand::RestoreCuesAndLoops(args)) = args.command else {
+                unreachable!();
+            };
+
+            let result = restore_cues_and_loops(&pool, &db_file_path, library_path, &args).await;
+            pool.close().await;
+            let file_count = fs::read_dir(&db_dir).unwrap().count();
+            fs::remove_dir_all(&base_dir).unwrap();
+            result.unwrap();
+            assert_eq!(file_count, 1 + backup_count, "{extra_args:?}");
+        }
+        // Nothing is modified by a dry run.
+        assert!(
+            Args::try_parse_from([
+                "endjine",
+                "restore-cues-and-loops",
+                "--dry-run",
+                "--no-backup"
+            ])
+            .is_err()
+        );
     }
 
     #[tokio::test]
