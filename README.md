@@ -79,10 +79,10 @@ Limitations:
   among equally similar tracks, and a match without a shared ISRC whose duration differs by 45 s or
   more is not accepted automatically but reported as ambiguous. Titles with differing numbers like
   "No. 1" and "No. 2" do not match, and neither do different versions like "Song" and "Song (Live)"
-  or "Song - Extended Mix", unless both share an ISRC. Suffixes like "Radio Edit" or "Album Version"
-  are always ignored. With `--versions lenient` the suffix "Long Version" is also ignored, with a
-  lower score. Such matches are kept as mappings until removed with `spotify map --unmap`. A local
-  track without a title is matched by its file name.
+  or "Song - Extended Mix", or the remixes of different remixers, unless both share an ISRC.
+  Suffixes like "Radio Edit" or "Album Version" are always ignored. With `--versions lenient` the
+  suffix "Long Version" is also ignored, with a lower score. Such matches are kept as mappings until
+  removed with `spotify map --unmap`. A local track without a title is matched by its file name.
 
 ## Naming
 

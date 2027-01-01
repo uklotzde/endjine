@@ -221,6 +221,11 @@ pub(crate) struct NormalizedTitle {
     /// The title without [`TOLERATED_TITLE_DECORATIONS`], if it contains any.
     pub base_title: Option<String>,
 
+    /// Normalized names that distinguish versions, e.g. of the remixers.
+    ///
+    /// Also part of the title.
+    pub version_names: Vec<String>,
+
     /// Normalized names of featured artists that have been extracted from the title.
     pub featured_artists: Vec<String>,
 }
@@ -232,6 +237,7 @@ pub(crate) struct NormalizedTitle {
 #[must_use]
 pub(crate) fn normalize_title(title: &str) -> NormalizedTitle {
     let mut featured_artists = Vec::new();
+    let mut version_names = Vec::new();
     let mut kept_parts = Vec::new();
     let mut base_parts = Vec::new();
     for (part, is_decoration) in split_title_parts(title) {
@@ -264,6 +270,7 @@ pub(crate) fn normalize_title(title: &str) -> NormalizedTitle {
             } else if is_ignored_decoration(decoration) {
                 continue;
             }
+            version_names.extend(split_version_names(&part));
             if TOLERATED_TITLE_DECORATIONS.contains(&decoration) {
                 kept_parts.push(part);
                 continue;
@@ -277,8 +284,34 @@ pub(crate) fn normalize_title(title: &str) -> NormalizedTitle {
     NormalizedTitle {
         title: normalize_text(&kept_parts.join(" ")),
         base_title,
+        version_names: version_names.into_iter().unique().collect(),
         featured_artists: featured_artists.into_iter().unique().collect(),
     }
+}
+
+/// Extracts the normalized names from the description of a version.
+///
+/// All words before the last of the [`VERSION_WORDS`], e.g. "Tiësto" and "Hardwell" from
+/// "Tiësto & Hardwell Extended Remix". Returns no names for other decorations
+/// or if the names follow, e.g. "Live at Wembley".
+fn split_version_names(decoration: &str) -> Vec<String> {
+    let words = decoration
+        .split_whitespace()
+        .map(|word| (word, normalize_text(word)))
+        .collect::<Vec<_>>();
+    let Some(last_version_word) = words
+        .iter()
+        .rposition(|(_, normalized)| VERSION_WORDS.contains(&normalized.as_str()))
+    else {
+        return Vec::new();
+    };
+    // The original words still contain the separators between the names.
+    let names = words[..last_version_word]
+        .iter()
+        .filter(|(_, normalized)| !is_version_word(normalized) && !is_year(normalized))
+        .map(|(word, _)| word)
+        .join(" ");
+    split_artists(&names)
 }
 
 fn is_year(word: &str) -> bool {
@@ -467,6 +500,7 @@ mod tests {
             NormalizedTitle {
                 title: "song".into(),
                 base_title: None,
+                version_names: vec![],
                 featured_artists: vec![],
             }
         );
@@ -487,6 +521,7 @@ mod tests {
             NormalizedTitle {
                 title: "song extended mix".into(),
                 base_title: None,
+                version_names: vec![],
                 featured_artists: vec!["b".into(), "c".into()],
             }
         );
@@ -498,6 +533,7 @@ mod tests {
             NormalizedTitle {
                 title: "with or without you".into(),
                 base_title: None,
+                version_names: vec![],
                 featured_artists: vec![],
             }
         );
@@ -578,6 +614,7 @@ mod tests {
                 NormalizedTitle {
                     title: normalized.into(),
                     base_title: None,
+                    version_names: vec![],
                     featured_artists: vec![],
                 }
             );
@@ -602,6 +639,30 @@ mod tests {
         ] {
             assert_eq!(has_same_version_words(lhs, rhs), expected, "{lhs} {rhs}");
             assert_eq!(has_same_version_words(rhs, lhs), expected, "{rhs} {lhs}");
+        }
+    }
+
+    #[test]
+    fn normalize_title_extracts_version_names() {
+        for (title, names) in [
+            ("Song (Tiësto Remix)", &["tiesto"][..]),
+            (
+                "Song - Tiësto & Hardwell Extended Remix",
+                &["tiesto", "hardwell"],
+            ),
+            ("Song (A, B Remix) [C Edit]", &["a", "b", "c"]),
+            ("Song (2011 XYZ Mix / Remastered)", &["xyz"]),
+            ("Song (Long Version)", &["long"]),
+            ("Song (Extended Mix)", &[]),
+            ("Song (Radio Edit)", &[]),
+            ("Song (Live at Wembley)", &[]),
+            ("Song (Tiësto Remix with Vocals)", &["tiesto"]),
+            ("Song (With Strings & Choir)", &[]),
+            ("Song (Subtitle)", &[]),
+            // Not a decoration.
+            ("Tiësto Remix", &[]),
+        ] {
+            assert_eq!(normalize_title(title).version_names, names, "{title}");
         }
     }
 

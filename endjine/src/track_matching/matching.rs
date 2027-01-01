@@ -22,6 +22,9 @@ pub(crate) struct TrackMetadata {
     /// if it contains any.
     pub base_title: Option<String>,
 
+    /// Normalized names in the title that distinguish versions, e.g. of the remixers.
+    pub version_names: Vec<String>,
+
     /// Normalized artist names, including featured artists from the title.
     pub artists: Vec<String>,
 
@@ -73,6 +76,7 @@ impl TrackMetadata {
         Self {
             title: title.title,
             base_title: title.base_title,
+            version_names: title.version_names,
             artists,
             duration_secs: duration_secs.filter(|secs| *secs > 0.0),
             isrcs: Vec::new(),
@@ -244,11 +248,14 @@ fn compare_titles(
     rhs: &TrackMetadata,
     version_words: VersionWords,
 ) -> TitleComparison {
+    let has_conflicting_version_names =
+        has_conflicting_version_names(&lhs.version_names, &rhs.version_names);
     let compare = |lhs: &str, rhs: &str, penalty| {
         let similarity = text_similarity(lhs, rhs);
         let is_mismatch = similarity < MIN_TITLE_SIMILARITY
             || has_conflicting_numbers(lhs, rhs)
-            || (version_words != VersionWords::Ignore && !has_same_version_words(lhs, rhs));
+            || (version_words != VersionWords::Ignore
+                && (!has_same_version_words(lhs, rhs) || has_conflicting_version_names));
         TitleComparison {
             similarity,
             is_mismatch,
@@ -267,6 +274,14 @@ fn compare_titles(
         rhs.base_title.as_ref().unwrap_or(&rhs.title),
         TOLERATED_VERSION_PENALTY,
     )
+}
+
+/// Checks if both titles name different persons for their version.
+///
+/// Distinguishes remixes by different remixers, whose names hardly affect the
+/// similarity of long titles. A name in only one of the titles is accepted.
+fn has_conflicting_version_names(lhs: &[String], rhs: &[String]) -> bool {
+    !lhs.is_empty() && !rhs.is_empty() && artist_similarity(lhs, rhs) < MIN_ARTIST_SIMILARITY
 }
 
 /// Checks if both titles contain numbers that are missing in the other title.
@@ -758,6 +773,31 @@ mod tests {
         let radio = track("Song (Radio Edit)", "Artist", Some(200.0));
         let extended = track("Song (Extended Mix)", "Artist", Some(380.0));
         assert!(match_score(&radio, &extended).score <= MISMATCH_SCORE);
+    }
+
+    #[test]
+    fn different_remixers_do_not_match() {
+        const TITLE: &str = "Everybody Wants to Rule the World";
+        for (lhs, rhs, expected) in [
+            ("Tiesto Remix", "Armin Remix", false),
+            ("Tiesto Extended Mix", "Armin Extended Mix", false),
+            ("Long Version", "Short Version", false),
+            ("Tiesto Remix", "DJ Tiësto Remix", true),
+            ("Tiesto & Hardwell Remix", "Hardwell Remix", true),
+            ("Tiesto Remix", "Remix", true),
+        ] {
+            let lhs = track(&format!("{TITLE} ({lhs})"), "Artist", None);
+            let rhs = track(&format!("{TITLE} ({rhs})"), "Artist", None);
+            for (lhs, rhs) in [(&lhs, &rhs), (&rhs, &lhs)] {
+                let score = match_score(lhs, rhs);
+                assert_eq!(score.score > MISMATCH_SCORE, expected, "{lhs:?} {rhs:?}");
+            }
+            // The ISRC might still be the same.
+            assert!(
+                match_score_at_least(&lhs, &rhs, 0.85, VersionWords::Ignore).is_some(),
+                "{lhs:?} {rhs:?}"
+            );
+        }
     }
 
     #[test]
