@@ -14,7 +14,9 @@ use crate::playlist_sync::RateLimitError;
 
 use super::{
     auth::{Token, ensure_scopes, http_client, refresh_token},
-    model::{Paging, Playlist, PlaylistItem, SavedTrack, SearchResponse, SnapshotResponse, Track},
+    model::{
+        Paging, Playlist, PlaylistItem, SavedTrack, SearchResponse, SnapshotResponse, Track, User,
+    },
 };
 
 const API_BASE_URL: &str = "https://api.spotify.com/v1";
@@ -27,6 +29,11 @@ const PLAYLIST_ITEMS_PAGE_SIZE: usize = 100;
 
 /// Maximum number of items per page when reading the liked tracks.
 const SAVED_TRACKS_PAGE_SIZE: usize = 50;
+
+/// Fields of a playlist that are deserialized, see [`Playlist`].
+///
+/// Both the items and their deprecated alias are requested.
+const PLAYLIST_FIELDS: &str = "name,snapshot_id,owner(id),items(total),tracks(total)";
 
 /// Fields of a playlist item that are deserialized, see [`PlaylistItem`].
 ///
@@ -219,9 +226,15 @@ impl SpotifyClient {
         Ok(response.snapshot_id)
     }
 
+    /// Fetches the user who has logged in.
+    pub(crate) async fn current_user(&self) -> anyhow::Result<User> {
+        let url = format!("{API_BASE_URL}/me");
+        self.get(&url).await.context("get current user")
+    }
+
     /// Fetches the metadata of a playlist.
     pub(crate) async fn playlist(&self, playlist_id: &str) -> anyhow::Result<Playlist> {
-        let url = format!("{API_BASE_URL}/playlists/{playlist_id}?fields=name,snapshot_id");
+        let url = format!("{API_BASE_URL}/playlists/{playlist_id}?fields={PLAYLIST_FIELDS}");
         self.get(&url).await.context("get playlist")
     }
 

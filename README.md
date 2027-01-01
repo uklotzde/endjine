@@ -67,8 +67,8 @@ are reported.
 
 Limitations:
 
-- Apps in development mode only have access to the playlists that are owned by the user who logged
-  in. Collaborative or followed playlists appear empty.
+- Only playlists that are owned by the user who logged in can be synchronized. Collaborative or
+  followed playlists are rejected, because they appear empty for apps in development mode.
 - Local files, podcast episodes, and unavailable items in a Spotify playlist are never paired. They
   remain in place and are reported as unsupported. Unavailable items cannot be removed through the
   Spotify API.

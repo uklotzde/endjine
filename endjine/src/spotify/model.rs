@@ -23,6 +23,38 @@ pub(crate) struct Paging<T> {
 pub(crate) struct Playlist {
     pub(crate) name: String,
     pub(crate) snapshot_id: String,
+    pub(crate) owner: User,
+
+    /// Missing if the items are not accessible.
+    #[serde(default)]
+    items: Option<PlaylistItems>,
+
+    /// Deprecated alias of `items` that is still returned.
+    #[serde(default)]
+    tracks: Option<PlaylistItems>,
+}
+
+impl Playlist {
+    /// The total number of items, if known.
+    #[must_use]
+    pub(crate) fn item_count(&self) -> Option<usize> {
+        self.items
+            .as_ref()
+            .or(self.tracks.as_ref())
+            .map(|items| items.total)
+    }
+}
+
+/// Summary of the items of a playlist.
+#[derive(Debug, Clone, Deserialize)]
+struct PlaylistItems {
+    total: usize,
+}
+
+/// A Spotify user.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct User {
+    pub(crate) id: String,
 }
 
 /// An item of a playlist.
@@ -180,6 +212,23 @@ pub(crate) struct SnapshotResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deserialize_playlist() {
+        for (items, item_count) in [
+            (r#","items": {"total": 3}"#, Some(3)),
+            (r#","tracks": {"total": 3}"#, Some(3)),
+            (r#","items": {"total": 3}, "tracks": {"total": 3}"#, Some(3)),
+            (r#","items": null"#, None),
+            ("", None),
+        ] {
+            let json =
+                format!(r#"{{"name": "N", "snapshot_id": "S", "owner": {{"id": "me"}}{items}}}"#);
+            let playlist: Playlist = serde_json::from_str(&json).unwrap();
+            assert_eq!(playlist.owner.id, "me");
+            assert_eq!(playlist.item_count(), item_count, "{json}");
+        }
+    }
 
     #[test]
     fn deserialize_playlist_items() {

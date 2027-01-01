@@ -15,7 +15,7 @@ use crate::playlist_sync::{
 
 use super::{
     client::{MAX_ITEMS_PER_REQUEST, SpotifyClient},
-    model::{PlayableItem, PlaylistItem, SavedTrack, Track},
+    model::{PlayableItem, Playlist, PlaylistItem, SavedTrack, Track, User},
 };
 
 /// Identifies an item of the Spotify playlist.
@@ -77,6 +77,8 @@ impl fmt::Display for RemoteKey {
 
 /// Synchronizes a local playlist with a Spotify playlist.
 ///
+/// Fails if the playlist is not owned by the user who has logged in.
+///
 /// See [`SyncParams`] for the parameters.
 pub async fn sync_spotify_playlist(
     pool: &SqlitePool,
@@ -84,11 +86,29 @@ pub async fn sync_spotify_playlist(
     spotify_playlist_id: &str,
     params: &SyncParams<'_>,
 ) -> anyhow::Result<SyncReport> {
+    let (playlist, user) =
+        futures_util::try_join!(client.playlist(spotify_playlist_id), client.current_user())?;
+    ensure_owner(&playlist, &user)?;
     let playlist = SpotifyPlaylist {
         client,
         id: spotify_playlist_id,
     };
     sync_playlist(pool, &playlist, params).await
+}
+
+/// Ensures that a playlist is owned by the given user.
+///
+/// The playlists of other users might appear empty, as if all items had
+/// been removed.
+fn ensure_owner(playlist: &Playlist, user: &User) -> anyhow::Result<()> {
+    ensure!(
+        playlist.owner.id == user.id,
+        "the Spotify playlist \"{name}\" is owned by the user \"{owner}\", but you are logged in as \"{user}\"",
+        name = playlist.name,
+        owner = playlist.owner.id,
+        user = user.id
+    );
+    Ok(())
 }
 
 /// A Spotify playlist.
@@ -109,6 +129,7 @@ impl RemotePlaylist for SpotifyPlaylist<'_> {
     async fn info(&self) -> anyhow::Result<RemotePlaylistInfo> {
         let playlist = self.client.playlist(self.id).await?;
         Ok(RemotePlaylistInfo {
+            item_count: playlist.item_count(),
             name: playlist.name,
             version: playlist.snapshot_id,
         })
@@ -364,6 +385,16 @@ mod tests {
             apply_list_edit(&mut uris, &edit);
         }
         uris
+    }
+
+    #[test]
+    fn playlists_of_other_users_are_rejected() {
+        let playlist: Playlist =
+            serde_json::from_str(r#"{"name": "N", "snapshot_id": "S", "owner": {"id": "a"}}"#)
+                .unwrap();
+        let user = |id: &str| User { id: id.to_owned() };
+        assert!(ensure_owner(&playlist, &user("a")).is_ok());
+        assert!(ensure_owner(&playlist, &user("b")).is_err());
     }
 
     #[test]

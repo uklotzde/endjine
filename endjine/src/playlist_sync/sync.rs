@@ -21,9 +21,12 @@ use super::{
     rekey_base, target_keys,
 };
 
-/// Name and version of a remote playlist.
+/// Metadata of a remote playlist.
 pub(crate) struct RemotePlaylistInfo {
     pub name: String,
+
+    /// The number of items, if known.
+    pub item_count: Option<usize>,
 
     /// Changes whenever the playlist is modified.
     pub version: String,
@@ -49,7 +52,7 @@ pub(crate) trait RemotePlaylist: RemoteSearch {
     /// Identifies the playlist.
     fn id(&self) -> &str;
 
-    /// Reads the name and the current version.
+    /// Reads the metadata with the current version.
     async fn info(&self) -> anyhow::Result<RemotePlaylistInfo>;
 
     /// Reads all items in order.
@@ -273,6 +276,7 @@ async fn read_playlists<R: RemotePlaylist>(
             "the {service} playlist has been modified while reading it, please try again",
             service = R::SERVICE
         );
+        ensure_all_items_read(R::SERVICE, &info, items.len())?;
         Ok((info, items))
     };
     let (local_items, (remote_info, remote_items)) =
@@ -295,6 +299,34 @@ async fn read_playlists<R: RemotePlaylist>(
         remote_current_keys,
         remote_info.version,
     ))
+}
+
+/// Ensures that all items of the remote playlist have been read.
+///
+/// Missing items would be mistaken for removals by the user. An empty
+/// playlist is only accepted if it is known to be empty.
+fn ensure_all_items_read(
+    service: &str,
+    info: &RemotePlaylistInfo,
+    read_count: usize,
+) -> anyhow::Result<()> {
+    let RemotePlaylistInfo {
+        name,
+        item_count,
+        version: _,
+    } = info;
+    if let Some(item_count) = *item_count {
+        ensure!(
+            read_count >= item_count,
+            "only {read_count} of {item_count} item(s) of the {service} playlist \"{name}\" are accessible"
+        );
+    } else {
+        ensure!(
+            read_count > 0,
+            "the items of the {service} playlist \"{name}\" are not accessible"
+        );
+    }
+    Ok(())
 }
 
 /// Classifies the items of the remote playlist.
@@ -577,6 +609,7 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         future,
+        path::PathBuf,
     };
 
     use anyhow::bail;
@@ -596,6 +629,18 @@ mod tests {
     struct FakePlaylist {
         items: RefCell<Vec<String>>,
         failing_inserts: Cell<usize>,
+        /// Whether the items are returned when reading the playlist.
+        is_accessible: bool,
+    }
+
+    impl FakePlaylist {
+        fn new(items: &[&str]) -> Self {
+            Self {
+                items: RefCell::new(items.iter().copied().map(ToOwned::to_owned).collect()),
+                failing_inserts: Cell::new(0),
+                is_accessible: true,
+            }
+        }
     }
 
     impl RemoteSearch for FakePlaylist {
@@ -630,6 +675,7 @@ mod tests {
         async fn info(&self) -> anyhow::Result<RemotePlaylistInfo> {
             let info = RemotePlaylistInfo {
                 name: String::new(),
+                item_count: Some(self.items.borrow().len()),
                 version: String::new(),
             };
             future::ready(Ok(info)).await
@@ -640,6 +686,7 @@ mod tests {
                 .items
                 .borrow()
                 .iter()
+                .filter(|_| self.is_accessible)
                 .map(|id| RemoteItem {
                     key: id.clone(),
                     metadata: Ok(TrackMetadata::default()),
@@ -670,13 +717,21 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn failed_reinsertion_of_duplicates_is_not_a_removal() {
-        // The first insert fails, then also the insert for restoring the items.
-        for (failing_inserts, expected_after_failure) in
-            [(1, &["ra", "rx", "rb"][..]), (2, &["ra", "rb"])]
-        {
-            let dir = TestDir::new(&format!("sync-reinsert-{failing_inserts}"));
+    /// A local playlist that has been synchronized before.
+    ///
+    /// Contains the tracks "a", "x", and "b", which are mapped manually.
+    struct SyncedPlaylist {
+        pool: SqlitePool,
+        resolver: TrackFileResolver,
+        state_file: PathBuf,
+        mapping_file: PathBuf,
+        base: Vec<PairKey>,
+        _dir: TestDir,
+    }
+
+    impl SyncedPlaylist {
+        async fn new(test_name: &str) -> Self {
+            let dir = TestDir::new(test_name);
             let state_file = dir.join("state.json");
             let mapping_file = dir.join("mappings.json");
             let pool = empty_database().await;
@@ -719,13 +774,19 @@ mod tests {
             SyncState::new("local".into(), "remote".into(), None, base.clone())
                 .save(&state_file)
                 .unwrap();
-            let remote = FakePlaylist {
-                items: RefCell::new(["ra", "rx", "rb", "rx"].map(ToOwned::to_owned).into()),
-                failing_inserts: Cell::new(failing_inserts),
-            };
-            let resolver = TrackFileResolver::new(library_path(&dir));
+            Self {
+                pool,
+                resolver: TrackFileResolver::new(library_path(&dir)),
+                state_file,
+                mapping_file,
+                base,
+                _dir: dir,
+            }
+        }
+
+        async fn sync(&self, remote: &FakePlaylist) -> anyhow::Result<SyncReport> {
             let params = SyncParams {
-                resolver: &resolver,
+                resolver: &self.resolver,
                 local_playlist_path: "local",
                 initial: None,
                 preferred: Side::Local,
@@ -734,21 +795,82 @@ mod tests {
                 run_mode: &RunMode::Apply {
                     backup_file_path: None,
                 },
-                state_file: &state_file,
-                mapping_file: &mapping_file,
+                state_file: &self.state_file,
+                mapping_file: &self.mapping_file,
+            };
+            sync_playlist(&self.pool, remote, &params).await
+        }
+
+        async fn local_keys(&self) -> Vec<String> {
+            load_local_playlist_keys(&mut self.pool.acquire().await.unwrap(), PlaylistId::new(1))
+                .await
+                .unwrap()
+        }
+
+        fn stored_base(&self) -> Vec<PairKey> {
+            SyncState::load(&self.state_file).unwrap().unwrap().base
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_reinsertion_of_duplicates_is_not_a_removal() {
+        // The first insert fails, then also the insert for restoring the items.
+        for (failing_inserts, expected_after_failure) in
+            [(1, &["ra", "rx", "rb"][..]), (2, &["ra", "rb"])]
+        {
+            let synced = SyncedPlaylist::new(&format!("sync-reinsert-{failing_inserts}")).await;
+            let remote = FakePlaylist {
+                failing_inserts: Cell::new(failing_inserts),
+                ..FakePlaylist::new(&["ra", "rx", "rb", "rx"])
             };
 
-            assert!(sync_playlist(&pool, &remote, &params).await.is_err());
+            assert!(synced.sync(&remote).await.is_err());
             assert_eq!(*remote.items.borrow(), expected_after_failure);
 
-            sync_playlist(&pool, &remote, &params).await.unwrap();
+            synced.sync(&remote).await.unwrap();
             assert_eq!(*remote.items.borrow(), ["ra", "rx", "rb"]);
-            let local_keys =
-                load_local_playlist_keys(&mut pool.acquire().await.unwrap(), PlaylistId::new(1))
-                    .await
-                    .unwrap();
-            assert_eq!(local_keys, ["../a.mp3", "../x.mp3", "../b.mp3"]);
-            assert_eq!(SyncState::load(&state_file).unwrap().unwrap().base, base);
+            assert_eq!(
+                synced.local_keys().await,
+                ["../a.mp3", "../x.mp3", "../b.mp3"]
+            );
+            assert_eq!(synced.stored_base(), synced.base);
+        }
+    }
+
+    #[tokio::test]
+    async fn inaccessible_items_are_not_removed() {
+        let synced = SyncedPlaylist::new("sync-inaccessible").await;
+        let local_keys = synced.local_keys().await;
+        let mut remote = FakePlaylist::new(&["ra", "rx", "rb"]);
+        remote.is_accessible = false;
+        assert!(synced.sync(&remote).await.is_err());
+        assert_eq!(synced.local_keys().await, local_keys);
+        assert_eq!(synced.stored_base(), synced.base);
+
+        // The user has removed all items.
+        synced.sync(&FakePlaylist::new(&[])).await.unwrap();
+        assert_eq!(synced.local_keys().await, [] as [&str; 0]);
+    }
+
+    #[test]
+    fn empty_playlist_must_be_known_to_be_empty() {
+        for (item_count, read_count, expected) in [
+            (Some(0), 0, true),
+            (Some(2), 2, true),
+            (Some(2), 1, false),
+            (None, 0, false),
+            (None, 1, true),
+        ] {
+            let info = RemotePlaylistInfo {
+                name: String::new(),
+                item_count,
+                version: String::new(),
+            };
+            assert_eq!(
+                ensure_all_items_read("Fake", &info, read_count).is_ok(),
+                expected,
+                "{item_count:?} {read_count}"
+            );
         }
     }
 }
