@@ -1014,7 +1014,7 @@ mod tests {
         playlist_sync::{InitialSync, Side, plan_sync, target_keys},
         test_db::empty_database,
         test_dir::TestDir,
-        tests::{library_path, root_path},
+        test_path::{library_path, root_path},
     };
 
     use super::*;

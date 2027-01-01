@@ -125,7 +125,7 @@ mod tests {
 
     use crate::{
         DbUuid, TrackFileResolver, TrackId,
-        tests::{library_path, root_path},
+        test_path::{library_path, root_path},
     };
 
     use super::*;

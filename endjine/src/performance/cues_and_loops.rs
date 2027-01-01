@@ -79,13 +79,7 @@ impl Color {
 
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        let Self {
-            alpha,
-            red,
-            green,
-            blue,
-        } = self;
-        alpha == 0 && red == 0 && green == 0 && blue == 0
+        matches!(self, Self::EMPTY)
     }
 
     /// Parses hex digits, either `rrggbb` (opaque) or `aarrggbb`.
@@ -96,18 +90,15 @@ impl Color {
         );
         let value =
             u32::from_str_radix(hex, 16).with_context(|| format!("invalid hex color \"{hex}\""))?;
-        let [alpha, red, green, blue] = value.to_be_bytes();
-        let alpha = match hex.len() {
-            6 => u8::MAX,
-            8 => alpha,
+        let color = Self::from_argb_bytes(value.to_be_bytes());
+        match hex.len() {
+            6 => Ok(Self {
+                alpha: u8::MAX,
+                ..color
+            }),
+            8 => Ok(color),
             _ => bail!("invalid hex color \"{hex}\""),
-        };
-        Ok(Self {
-            alpha,
-            red,
-            green,
-            blue,
-        })
+        }
     }
 }
 

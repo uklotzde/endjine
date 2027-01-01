@@ -1,10 +1,7 @@
 // SPDX-FileCopyrightText: The endjine authors
 // SPDX-License-Identifier: MPL-2.0
 
-use std::{
-    borrow::Cow,
-    path::{Component, Path, PathBuf},
-};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, bail, ensure};
 use futures_util::stream::BoxStream;
@@ -73,53 +70,22 @@ pub struct Track {
 
 impl Track {
     #[must_use]
-    pub const fn to_ref(&self) -> TrackRef {
-        let Self {
-            id,
-            origin_track_id,
-            origin_database_uuid,
-            ..
-        } = self;
-        TrackRef {
-            id: *id,
-            origin_track_id: *origin_track_id,
-            origin_database_uuid: *origin_database_uuid,
+    pub const fn to_ref(&self) -> OriginTrackRef {
+        OriginTrackRef {
+            id: self.origin_track_id,
+            db_uuid: self.origin_database_uuid,
         }
-    }
-}
-
-/// References a track within the local and its origin database.
-///
-/// Subset of fields/columns from [`Track`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow)]
-#[sqlx(rename_all = "camelCase")]
-pub struct TrackRef {
-    id: TrackId,
-    origin_track_id: TrackId,
-    origin_database_uuid: DbUuid,
-}
-
-impl TrackRef {
-    pub fn to_origin(&self, local_db_uuid: DbUuid) -> anyhow::Result<OriginTrackRef> {
-        let Self {
-            id,
-            origin_track_id,
-            origin_database_uuid,
-        } = self;
-        if (local_db_uuid == *origin_database_uuid) && id != origin_track_id {
-            bail!("mismatching track ids");
-        }
-        Ok(OriginTrackRef {
-            id: *origin_track_id,
-            db_uuid: *origin_database_uuid,
-        })
     }
 }
 
 /// References a track within its origin database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// Subset of fields/columns from [`Track`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, FromRow)]
 pub struct OriginTrackRef {
+    #[sqlx(rename = "originTrackId")]
     pub id: TrackId,
+    #[sqlx(rename = "originDatabaseUuid")]
     pub db_uuid: DbUuid,
 }
 
@@ -130,14 +96,6 @@ impl Track {
     /// tracks just contain NULL. This value doesn't seem to be needed and
     /// the column value could safely be set to NULL.
     pub const DEFAULT_ALBUM_ART: &str = "image://planck/0";
-
-    /// Determines the file path given the library path.
-    #[must_use]
-    pub fn to_file_path(&self, library_path: &LibraryPath) -> Option<FilePath<'static>> {
-        self.path
-            .as_deref()
-            .map(|path| library_path.resolve_track_path(path))
-    }
 
     /// Fetches all [`Track`]s asynchronously.
     ///
@@ -172,18 +130,18 @@ impl Track {
         Ok(result.rows_affected())
     }
 
-    /// Finds the [`TrackRef`] for the given path.
+    /// Finds the [`OriginTrackRef`] for the given path.
     ///
     /// The path must be relative and match the path in the database.
     pub async fn find_ref_by_path(
         executor: impl SqliteExecutor<'_>,
         path: &RelativePath,
-    ) -> sqlx::Result<Option<TrackRef>> {
+    ) -> sqlx::Result<Option<OriginTrackRef>> {
         debug_assert!(path.starts_with(RELATIVE_TRACK_PATH_PREFIX));
         sqlx::query_as(
-            r#"SELECT "id","originDatabaseUuid","originTrackId" FROM "Track" WHERE "path"=?1"#,
+            r#"SELECT "originTrackId","originDatabaseUuid" FROM "Track" WHERE "path"=?1"#,
         )
-        .bind(path.to_string())
+        .bind(path.as_str())
         .fetch_optional(executor)
         .await
     }
@@ -304,8 +262,7 @@ impl TrackFileResolver {
             file_path.display()
         );
         let Some(music_dir) = &self.music_dir else {
-            return import_track_file_path(&self.library_path, FilePath::import_path(file_path)?)
-                .map(Cow::into_owned);
+            return import_track_file_path(&self.library_path, FilePath::import_path(file_path)?);
         };
         // Both paths might contain "..". Non-UTF-8 names are only
         // supported within the music directory itself.
@@ -355,10 +312,10 @@ fn is_inside_dir(path: &RelativePath) -> bool {
 ///
 /// Absolute file paths must be located in the parent directory of the
 /// library, i.e. also on the same drive or network share on Windows.
-pub fn import_track_file_path<'p>(
+pub fn import_track_file_path(
     library_path: &LibraryPath,
-    mut file_path: FilePath<'p>,
-) -> anyhow::Result<Cow<'p, RelativePath>> {
+    mut file_path: FilePath,
+) -> anyhow::Result<RelativePathBuf> {
     if file_path.is_relative() {
         // Windows: Neither absolute nor relative to the library, e.g. "C:a.mp3".
         ensure!(
@@ -395,7 +352,7 @@ mod tests {
 
     use crate::{
         FilePath,
-        tests::{library_path, root_path},
+        test_path::{library_path, root_path},
     };
 
     use super::{RELATIVE_TRACK_PATH_PREFIX, TrackFileResolver};
@@ -539,7 +496,7 @@ mod tests {
         assert_eq!(
             super::import_track_file_path(
                 &library_path,
-                FilePath::import_path(&abs_base_path.join("lorem")).unwrap()
+                FilePath::import_path(abs_base_path.join("lorem")).unwrap()
             )
             .unwrap(),
             RelativePath::new(RELATIVE_TRACK_PATH_PREFIX).join("lorem")
@@ -547,7 +504,7 @@ mod tests {
         assert_eq!(
             super::import_track_file_path(
                 &library_path,
-                FilePath::import_path(&abs_base_path.join("lorem").join("ipsum")).unwrap()
+                FilePath::import_path(abs_base_path.join("lorem").join("ipsum")).unwrap()
             )
             .unwrap(),
             RelativePath::new(RELATIVE_TRACK_PATH_PREFIX)
@@ -557,7 +514,7 @@ mod tests {
         assert_eq!(
             super::import_track_file_path(
                 &library_path,
-                FilePath::import_path(&abs_base_path.join(RELATIVE_TRACK_PATH_PREFIX).join("bar"))
+                FilePath::import_path(abs_base_path.join(RELATIVE_TRACK_PATH_PREFIX).join("bar"))
                     .unwrap()
             )
             .unwrap(),
@@ -568,21 +525,21 @@ mod tests {
         assert!(
             super::import_track_file_path(
                 &library_path,
-                FilePath::import_path(&RelativePath::new("foo").to_path(root_path)).unwrap()
+                FilePath::import_path(RelativePath::new("foo").to_path(root_path)).unwrap()
             )
             .is_err()
         );
         assert!(
             super::import_track_file_path(
                 &library_path,
-                FilePath::import_path(&RelativePath::new("bar").to_path(root_path)).unwrap()
+                FilePath::import_path(RelativePath::new("bar").to_path(root_path)).unwrap()
             )
             .is_err()
         );
         assert!(
             super::import_track_file_path(
                 &library_path,
-                FilePath::import_path(&RelativePath::new("bar/foo").to_path(root_path)).unwrap()
+                FilePath::import_path(RelativePath::new("bar/foo").to_path(root_path)).unwrap()
             )
             .is_err()
         );

@@ -14,8 +14,8 @@ use tokio::task::block_in_place;
 
 use super::map_concurrently;
 use crate::{
-    CuesAndLoops, CuesAndLoopsColumns, FileWriteMode, PerformanceData, TrackFileResolver, TrackId,
-    audio_file_comment::verify_audio_file_tag, database::begin_exclusive_unless_dry_run,
+    CuesAndLoops, CuesAndLoopsColumns, FileWriteMode, PerformanceData, RunMode, TrackFileResolver,
+    TrackId, audio_file_comment::verify_audio_file_tag, database::begin_exclusive_unless_dry_run,
     decode_track_data_sample_rate, read_audio_file_comment, update_audio_file_comment,
 };
 
@@ -23,6 +23,19 @@ use crate::{
 ///
 /// Limits the delay for aborting the operation.
 const CHUNK_SIZE: usize = 64;
+
+/// How to export cues and loops into file tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportMode {
+    /// Only report what would be changed without modifying any files.
+    ///
+    /// Files with tags that could not be written back losslessly are
+    /// also counted as failed.
+    DryRun,
+
+    /// Modify the files.
+    Apply { write_mode: FileWriteMode },
+}
 
 /// Summary of a batch operation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -209,24 +222,19 @@ fn verify_columns(cues_and_loops: &CuesAndLoops) -> anyhow::Result<()> {
 ///
 /// Tracks that have not been analyzed yet are skipped.
 ///
-/// With `dry_run` no files are modified, but files with tags that could not
-/// be written back losslessly are also counted as failed. Otherwise files are modified
-/// according to `write_mode`.
-///
 /// Setting `abort` stops the operation before the next track, but only after
 /// pending file reads have finished. Files that have already been modified
 /// remain modified.
 pub async fn export_cues_and_loops_to_file_tags(
     executor: impl SqliteExecutor<'_>,
     resolver: &TrackFileResolver,
-    dry_run: bool,
-    write_mode: FileWriteMode,
+    export_mode: ExportMode,
     abort: &AtomicBool,
 ) -> sqlx::Result<SyncCuesAndLoopsSummary> {
     let rows = TrackRow::fetch_all(executor).await?;
     let prepare = |row: &TrackRow, file_path: &Path| {
         let prepared = prepare_export(row, file_path)?;
-        if dry_run && matches!(prepared, Prepared::Update(_)) {
+        if export_mode == ExportMode::DryRun && matches!(prepared, Prepared::Update(_)) {
             // Otherwise verified when writing the file.
             verify_audio_file_tag(file_path)?;
         }
@@ -244,8 +252,12 @@ pub async fn export_cues_and_loops_to_file_tags(
             }
             let result = prepared.and_then(|prepared| match prepared {
                 Prepared::Finished(outcome) => Ok(outcome),
-                Prepared::Update(_) if dry_run => Ok(Outcome::Updated),
-                Prepared::Update(update) => block_in_place(|| update.write(&file_path, write_mode)),
+                Prepared::Update(update) => match export_mode {
+                    ExportMode::DryRun => Ok(Outcome::Updated),
+                    ExportMode::Apply { write_mode } => {
+                        block_in_place(|| update.write(&file_path, write_mode))
+                    }
+                },
             });
             if matches!(result, Ok(Outcome::Updated)) {
                 log::debug!(
@@ -315,9 +327,10 @@ fn prepare_export(row: &TrackRow, file_path: &Path) -> anyhow::Result<Prepared<C
 /// Tracks that have not been analyzed yet are skipped.
 ///
 /// All tracks are restored in a single, exclusive transaction. Engine DJ
-/// must be closed. Database errors abort the operation without modifying
+/// must be closed. The database is backed up before reading any files, i.e.
+/// even if no track needs to be restored. Database errors abort the operation without modifying
 /// the database, while tracks with unreadable files or invalid tags are only
-/// counted as failed. With `dry_run` the database is not modified.
+/// counted as failed.
 ///
 /// Setting `abort` stops the operation before the next track, but only after
 /// pending file reads have finished. The database is not modified if the
@@ -325,10 +338,11 @@ fn prepare_export(row: &TrackRow, file_path: &Path) -> anyhow::Result<Prepared<C
 pub async fn restore_cues_and_loops_from_file_tags(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
-    dry_run: bool,
+    run_mode: &RunMode,
     abort: &AtomicBool,
 ) -> anyhow::Result<SyncCuesAndLoopsSummary> {
-    let mut tx = begin_exclusive_unless_dry_run(pool, None, dry_run).await?;
+    let dry_run = run_mode.is_dry_run();
+    let mut tx = begin_exclusive_unless_dry_run(pool, run_mode).await?;
     // All rows must be fetched in advance before modifying the database.
     let rows = TrackRow::fetch_all(&mut *tx).await?;
     let mut summary = SyncCuesAndLoopsSummary::default();
@@ -410,7 +424,7 @@ mod tests {
         audio_file_comment::tests::{flac_file, flac_file_with_invalid_cover_art},
         test_db::{empty_database, execute, insert_track},
         test_dir::TestDir,
-        tests::library_path,
+        test_path::library_path,
     };
 
     use super::*;
@@ -452,6 +466,10 @@ mod tests {
         .unwrap();
     }
 
+    const APPLY: ExportMode = ExportMode::Apply {
+        write_mode: FileWriteMode::CopyAndReplace,
+    };
+
     #[tokio::test(flavor = "multi_thread")]
     async fn export_only_outdated_files() {
         let dir = TestDir::new("export");
@@ -471,12 +489,11 @@ mod tests {
             insert_track(&pool, id, path).await;
             insert_performance_data(&pool, id, is_analyzed.then_some(&[0]), &columns).await;
         }
-        let export = async |dry_run, abort| {
+        let export = async |export_mode, abort| {
             export_cues_and_loops_to_file_tags(
                 &pool,
                 &resolver,
-                dry_run,
-                FileWriteMode::default(),
+                export_mode,
                 &AtomicBool::new(abort),
             )
             .await
@@ -490,11 +507,11 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(export(false, true).await.aborted);
-        assert_eq!(export(true, false).await, outdated);
+        assert!(export(APPLY, true).await.aborted);
+        assert_eq!(export(ExportMode::DryRun, false).await, outdated);
         assert_eq!(read_comment(), "text");
 
-        assert_eq!(export(false, false).await, outdated);
+        assert_eq!(export(APPLY, false).await, outdated);
         let comment = read_comment();
         assert_ne!(comment, "text");
 
@@ -503,7 +520,7 @@ mod tests {
             unchanged: 1,
             ..outdated
         };
-        assert_eq!(export(false, false).await, up_to_date);
+        assert_eq!(export(APPLY, false).await, up_to_date);
         assert_eq!(read_comment(), comment);
     }
 
@@ -521,12 +538,11 @@ mod tests {
         for (comment, unchanged, failed) in [("outdated", 0, 1), (up_to_date.as_str(), 1, 0)] {
             let contents = flac_file_with_invalid_cover_art(&[&format!("COMMENT={comment}")]);
             fs::write(&file_path, &contents).unwrap();
-            for dry_run in [true, false] {
+            for export_mode in [ExportMode::DryRun, APPLY] {
                 let summary = export_cues_and_loops_to_file_tags(
                     &pool,
                     &resolver,
-                    dry_run,
-                    FileWriteMode::default(),
+                    export_mode,
                     &AtomicBool::new(false),
                 )
                 .await
@@ -538,7 +554,7 @@ mod tests {
                         failed,
                         ..Default::default()
                     },
-                    "{comment} {dry_run}"
+                    "{comment} {export_mode:?}"
                 );
                 assert_eq!(fs::read(&file_path).unwrap(), contents);
             }
@@ -564,8 +580,11 @@ mod tests {
             insert_track(&pool, id, &format!("../{id}.flac")).await;
             insert_performance_data(&pool, id, Some(&[0]), &columns).await;
         }
+        let apply = RunMode::Apply {
+            backup_file_path: None,
+        };
         let restore = async || {
-            restore_cues_and_loops_from_file_tags(&pool, &resolver, false, &AtomicBool::new(false))
+            restore_cues_and_loops_from_file_tags(&pool, &resolver, &apply, &AtomicBool::new(false))
                 .await
         };
 

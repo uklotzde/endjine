@@ -23,7 +23,7 @@ pub struct Smartlist {
 
 impl Smartlist {
     /// Checks if the table is available in the database.
-    pub async fn is_available<'a>(executor: impl SqliteExecutor<'a> + 'a) -> sqlx::Result<bool> {
+    pub async fn is_available(executor: impl SqliteExecutor<'_>) -> sqlx::Result<bool> {
         crate::database::table_exists(executor, "Smartlist").await
     }
 

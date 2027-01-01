@@ -126,18 +126,13 @@ impl Information {
     ///
     /// Fails if the table contains none or more than one entry.
     pub async fn load(connection: &mut SqliteConnection) -> anyhow::Result<Self> {
-        let row = sqlx::query_as(r#"SELECT * FROM "Information" LIMIT 2"#)
-            .fetch_all(&mut *connection)
+        sqlx::query_as(r#"SELECT * FROM "Information" LIMIT 2"#)
+            .fetch_all(connection)
             .await?
             .into_iter()
             .at_most_one()
-            .map_err(|_| anyhow!("ambiguous"))?;
-        let Some(row) = row else {
-            // Table is empty.
-            debug_assert_eq!(Self::count_all(&mut *connection).await.ok(), Some(0));
-            return Err(sqlx::Error::RowNotFound.into());
-        };
-        Ok(row)
+            .map_err(|_| anyhow!("ambiguous"))?
+            .ok_or_else(|| sqlx::Error::RowNotFound.into())
     }
 
     /// Eagerly loads all [`Information`] at once.

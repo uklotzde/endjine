@@ -22,9 +22,9 @@ use log::LevelFilter;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
 use endjine::{
-    AlbumArt, DbUuid, FilePath, Historylist, HistorylistEntity, Information, LibraryPath,
-    MatchThresholds, PerformanceData, Playlist, PlaylistEntity, PreparelistEntity, Smartlist,
-    Track, TrackFileResolver, TrackId, batch, new_backup_file_path, open_database,
+    AlbumArt, FilePath, FileWriteMode, Historylist, HistorylistEntity, LibraryPath,
+    MatchThresholds, PerformanceData, Playlist, PlaylistEntity, PreparelistEntity, RunMode,
+    Smartlist, Track, TrackFileResolver, TrackId, batch, new_backup_file_path, open_database,
     resolve_playlist_track_refs_from_file_paths,
 };
 
@@ -323,12 +323,11 @@ async fn main() -> anyhow::Result<()> {
 /// An opened library.
 struct Library {
     pool: SqlitePool,
-    info: Information,
     path: LibraryPath,
 }
 
 async fn open_library(db_file_path: &Path) -> anyhow::Result<Library> {
-    let (pool, info) = match open_database(db_file_path, None).await {
+    let (pool, info) = match open_database(db_file_path).await {
         Ok(pool) => {
             log::info!(
                 "Opened database file \"{db_file_path}\"",
@@ -358,13 +357,12 @@ async fn open_library(db_file_path: &Path) -> anyhow::Result<Library> {
 
     log::info!("Database UUID: {uuid}", uuid = info.uuid());
 
-    Ok(Library { pool, info, path })
+    Ok(Library { pool, path })
 }
 
 async fn run_library_command(db_file_path: &Path, command: LibraryCommand) -> anyhow::Result<()> {
     let Library {
         pool,
-        info,
         path: library_path,
     } = open_library(db_file_path).await?;
     match command {
@@ -382,8 +380,8 @@ async fn run_library_command(db_file_path: &Path, command: LibraryCommand) -> an
             music_dir,
         }) => {
             let resolver = music_dir.track_file_resolver(library_path)?;
-            let backup_file_path = backup_file_path(db_file_path, dry_run, no_backup)?;
-            delete_missing_tracks(&pool, &resolver, backup_file_path.as_deref(), dry_run).await?;
+            let run_mode = run_mode(db_file_path, dry_run, no_backup)?;
+            delete_missing_tracks(&pool, &resolver, &run_mode).await?;
         }
         LibraryCommand::DeleteEmptyPlaylists(DryRunArgs { dry_run }) => {
             playlist_delete_empty(&pool, dry_run).await?;
@@ -392,7 +390,7 @@ async fn run_library_command(db_file_path: &Path, command: LibraryCommand) -> an
             album_art_purge_images(&pool, dry_run).await?;
         }
         LibraryCommand::ImportPlaylist(args) => {
-            import_playlist(&pool, *info.uuid(), library_path, args).await?;
+            import_playlist(&pool, library_path, args).await?;
         }
         LibraryCommand::Housekeeping(DryRunArgs { dry_run }) => {
             housekeeping(&pool, dry_run).await?;
@@ -411,15 +409,15 @@ async fn run_library_command(db_file_path: &Path, command: LibraryCommand) -> an
     Ok(())
 }
 
-/// A new backup file, unless disabled or not needed in a dry run.
-fn backup_file_path(
-    db_file_path: &Path,
-    dry_run: bool,
-    no_backup: bool,
-) -> anyhow::Result<Option<PathBuf>> {
-    (!dry_run && !no_backup)
+/// Changes are applied after backing up the database, unless disabled.
+fn run_mode(db_file_path: &Path, dry_run: bool, no_backup: bool) -> anyhow::Result<RunMode> {
+    if dry_run {
+        return Ok(RunMode::DryRun);
+    }
+    let backup_file_path = (!no_backup)
         .then(|| new_backup_file_path(db_file_path))
-        .transpose()
+        .transpose()?;
+    Ok(RunMode::Apply { backup_file_path })
 }
 
 /// Scans all tables of the database.
@@ -540,18 +538,12 @@ async fn relocate_missing_tracks(
     } = args;
     let resolver = music_dir.track_file_resolver(library_path)?;
     let thresholds = batch::RELOCATION_MATCH_THRESHOLDS.with_accept(min_score);
-    let backup_file_path = backup_file_path(db_file_path, dry_run, no_backup)?;
+    let run_mode = run_mode(db_file_path, dry_run, no_backup)?;
     log::info!("Track: Relocating missing files with minimum score {min_score:.2}...");
-    let summary = batch::relocate_missing_tracks(
-        pool,
-        &resolver,
-        &base_dir,
-        &thresholds,
-        backup_file_path.as_deref(),
-        dry_run,
-    )
-    .await
-    .context("relocate missing tracks")?;
+    let summary =
+        batch::relocate_missing_tracks(pool, &resolver, &base_dir, &thresholds, &run_mode)
+            .await
+            .context("relocate missing tracks")?;
     log_relocation_summary(&summary, &thresholds, dry_run);
     Ok(())
 }
@@ -690,11 +682,11 @@ fn ambiguous_reason(
 async fn delete_missing_tracks(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
-    backup_file_path: Option<&Path>,
-    dry_run: bool,
+    run_mode: &RunMode,
 ) -> anyhow::Result<()> {
+    let dry_run = run_mode.is_dry_run();
     log::info!("Track: Deleting tracks with missing files...");
-    let deleted = batch::delete_missing_tracks(pool, resolver, backup_file_path, dry_run)
+    let deleted = batch::delete_missing_tracks(pool, resolver, run_mode)
         .await
         .context("delete missing tracks")?;
     let verb = modified_label(dry_run, "Deleted", "Would delete");
@@ -852,17 +844,14 @@ async fn playlist_delete_empty(pool: &SqlitePool, dry_run: bool) -> anyhow::Resu
 fn import_m3u(
     reader: impl BufRead,
     entry_base_path: Option<&Path>,
-) -> anyhow::Result<Vec<FilePath<'static>>> {
+) -> anyhow::Result<Vec<FilePath>> {
     m3u::read_entries(reader)
         .context("read M3U file")?
         .map(|entry| import_m3u_entry(entry?, entry_base_path))
         .collect()
 }
 
-fn import_m3u_entry(
-    entry: m3u::Entry,
-    entry_base_path: Option<&Path>,
-) -> anyhow::Result<FilePath<'static>> {
+fn import_m3u_entry(entry: m3u::Entry, entry_base_path: Option<&Path>) -> anyhow::Result<FilePath> {
     let mut file_path = m3u_entry_to_file_path(entry).context("M3U entry file path")?;
     if file_path.is_relative() {
         let Some(entry_base_path) = entry_base_path else {
@@ -892,7 +881,7 @@ fn m3u_entry_to_file_path(entry: m3u::Entry) -> anyhow::Result<PathBuf> {
 fn read_track_file_paths_from_m3u_file(
     m3u_file_path: Option<&Path>,
     m3u_base_path: Option<&Path>,
-) -> anyhow::Result<Vec<FilePath<'static>>> {
+) -> anyhow::Result<Vec<FilePath>> {
     // Defaults to the directory that contains the M3U file.
     let m3u_base_path = m3u_base_path.or_else(|| m3u_file_path?.parent());
     if let Some(m3u_base_path) = m3u_base_path {
@@ -925,7 +914,6 @@ fn default_playlist_path(m3u_file: &Path) -> Option<&str> {
 
 async fn import_playlist(
     pool: &SqlitePool,
-    local_db_uuid: DbUuid,
     library_path: LibraryPath,
     args: ImportPlaylistArgs,
 ) -> anyhow::Result<()> {
@@ -959,7 +947,6 @@ async fn import_playlist(
             read_track_file_paths_from_m3u_file(m3u_file.as_deref(), m3u_base_path.as_deref())?;
         import_playlist_from_track_file_paths(
             pool,
-            local_db_uuid,
             &resolver,
             &playlist_path,
             mode,
@@ -977,21 +964,15 @@ async fn import_playlist(
 
 async fn import_playlist_from_track_file_paths(
     pool: &SqlitePool,
-    local_db_uuid: DbUuid,
     resolver: &TrackFileResolver,
     playlist_path: &str,
     mode: ImportPlaylistMode,
-    track_file_paths: impl IntoIterator<Item = FilePath<'_>>,
+    track_file_paths: impl IntoIterator<Item = FilePath>,
     dry_run: bool,
 ) -> anyhow::Result<()> {
-    let track_refs = resolve_playlist_track_refs_from_file_paths(
-        pool,
-        local_db_uuid,
-        resolver,
-        track_file_paths,
-    )
-    .await
-    .context("resolve track refs from file paths")?;
+    let track_refs = resolve_playlist_track_refs_from_file_paths(pool, resolver, track_file_paths)
+        .await
+        .context("resolve track refs from file paths")?;
 
     // TODO: Create new playlist if not found.
     let playlist_id = Playlist::load_id_by_path(pool, playlist_path).await?;
@@ -1041,18 +1022,22 @@ async fn export_cues_and_loops(
     } = args;
     let resolver = args.music_dir.track_file_resolver(library_path)?;
     let dry_run = args.dry_run;
-    let write_mode = if in_place {
-        log::info!("Modifying files in place");
-        endjine::FileWriteMode::InPlace
+    let export_mode = if dry_run {
+        batch::ExportMode::DryRun
     } else {
-        endjine::FileWriteMode::CopyAndReplace
+        let write_mode = if in_place {
+            log::info!("Modifying files in place");
+            FileWriteMode::InPlace
+        } else {
+            FileWriteMode::CopyAndReplace
+        };
+        batch::ExportMode::Apply { write_mode }
     };
     let abort = install_abort_handler();
     log::info!("Exporting cue points and loops into file tags...");
-    let summary =
-        batch::export_cues_and_loops_to_file_tags(pool, &resolver, dry_run, write_mode, &abort)
-            .await
-            .context("export cue points and loops")?;
+    let summary = batch::export_cues_and_loops_to_file_tags(pool, &resolver, export_mode, &abort)
+        .await
+        .context("export cue points and loops")?;
     log_sync_cues_and_loops_summary(&summary, dry_run);
     if summary.aborted {
         bail!("aborted");
@@ -1067,9 +1052,16 @@ async fn restore_cues_and_loops(
 ) -> anyhow::Result<()> {
     let resolver = args.music_dir.track_file_resolver(library_path)?;
     let dry_run = args.dry_run;
+    let run_mode = if dry_run {
+        RunMode::DryRun
+    } else {
+        RunMode::Apply {
+            backup_file_path: None,
+        }
+    };
     let abort = install_abort_handler();
     log::info!("Restoring cue points and loops from file tags...");
-    let summary = batch::restore_cues_and_loops_from_file_tags(pool, &resolver, dry_run, &abort)
+    let summary = batch::restore_cues_and_loops_from_file_tags(pool, &resolver, &run_mode, &abort)
         .await
         .context("restore cue points and loops")?;
     log_sync_cues_and_loops_summary(&summary, dry_run);
@@ -1170,7 +1162,7 @@ mod tests {
     #[test]
     fn import_m3u_with_utf8_bom() {
         let base_path = std::env::current_dir().unwrap();
-        let expected = [FilePath::import_path(&base_path.join("a.mp3")).unwrap()];
+        let expected = [FilePath::import_path(base_path.join("a.mp3")).unwrap()];
         for m3u in [
             "\u{feff}#EXTM3U\na.mp3\n",
             "\u{feff}a.mp3",

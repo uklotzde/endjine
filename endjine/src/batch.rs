@@ -19,7 +19,7 @@ pub use self::purge_album_art::purge_album_art;
 
 mod sync_cues_and_loops;
 pub use self::sync_cues_and_loops::{
-    SyncCuesAndLoopsSummary, export_cues_and_loops_to_file_tags,
+    ExportMode, SyncCuesAndLoopsSummary, export_cues_and_loops_to_file_tags,
     restore_cues_and_loops_from_file_tags,
 };
 

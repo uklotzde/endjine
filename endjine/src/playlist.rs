@@ -6,13 +6,13 @@ use std::{
     collections::HashSet,
 };
 
-use anyhow::{Context as _, anyhow, bail, ensure};
+use anyhow::{Context as _, anyhow, ensure};
 use futures_util::{
     TryStreamExt as _,
     stream::{BoxStream, FuturesOrdered},
 };
 use itertools::Itertools;
-use relative_path::RelativePath;
+use relative_path::RelativePathBuf;
 use sqlx::{
     FromRow, SqliteConnection, SqliteExecutor, SqlitePool, sqlite::SqliteQueryResult,
     types::time::PrimitiveDateTime,
@@ -371,14 +371,14 @@ impl Playlist {
 /// Determines the track path in the database of a file path.
 ///
 /// Relative paths refer to the library directory.
-fn resolve_track_path<'p>(
+fn resolve_track_path(
     resolver: &TrackFileResolver,
-    file_path: FilePath<'p>,
-) -> anyhow::Result<Cow<'p, RelativePath>> {
+    file_path: &FilePath,
+) -> anyhow::Result<RelativePathBuf> {
     if file_path.is_relative() {
-        import_track_file_path(resolver.library_path(), file_path)
+        import_track_file_path(resolver.library_path(), file_path.clone())
     } else {
-        resolver.track_path(&file_path.to_path()).map(Cow::Owned)
+        resolver.track_path(&file_path.to_path())
     }
 }
 
@@ -386,26 +386,20 @@ fn resolve_track_path<'p>(
 ///
 /// Absolute file paths are converted by [`TrackFileResolver::track_path()`].
 /// Fails if any of the tracks is not found.
-pub async fn resolve_playlist_track_refs_from_file_paths<'p>(
+pub async fn resolve_playlist_track_refs_from_file_paths(
     pool: &SqlitePool,
-    local_db_uuid: DbUuid,
     resolver: &TrackFileResolver,
-    track_paths: impl IntoIterator<Item = FilePath<'p>>,
+    track_paths: impl IntoIterator<Item = FilePath>,
 ) -> anyhow::Result<Vec<OriginTrackRef>> {
     let track_refs_fut = track_paths
         .into_iter()
         .map(|track_path| {
-            resolve_track_path(resolver, track_path.clone())
+            resolve_track_path(resolver, &track_path)
                 .map(|track_path| async move {
-                    let track_ref = Track::find_ref_by_path(pool, &track_path)
+                    Track::find_ref_by_path(pool, &track_path)
                         .await
-                        .with_context(|| {
-                            format!("find reference of track path \"{track_path}\"")
-                        })?;
-                    let Some(track_ref) = track_ref else {
-                        bail!("unknown track path \"{track_path}\"");
-                    };
-                    track_ref.to_origin(local_db_uuid)
+                        .with_context(|| format!("find reference of track path \"{track_path}\""))?
+                        .with_context(|| format!("unknown track path \"{track_path}\""))
                 })
                 .with_context(|| format!("import track file path \"{track_path}\""))
         })
@@ -539,27 +533,15 @@ impl PlaylistEntity {
         connection: &mut SqliteConnection,
         list_id: PlaylistId,
     ) -> anyhow::Result<Option<DbUuid>> {
-        let uuid = sqlx::query_scalar(
+        sqlx::query_scalar(
             r#"SELECT DISTINCT "databaseUuid" FROM "PlaylistEntity" WHERE "listId"=?1 LIMIT 2"#,
         )
         .bind(list_id)
-        .fetch_all(&mut *connection)
+        .fetch_all(connection)
         .await?
         .into_iter()
         .at_most_one()
-        .map_err(|_| anyhow!("playlist entries reference multiple database UUIDs"))?;
-
-        let Some(uuid) = uuid else {
-            // Playlist is empty.
-            debug_assert_eq!(
-                PlaylistEntity::count_list(&mut *connection, list_id)
-                    .await
-                    .ok(),
-                Some(0)
-            );
-            return Ok(None);
-        };
-        Ok(Some(uuid))
+        .map_err(|_| anyhow!("playlist entries reference multiple database UUIDs"))
     }
 
     /// Loads the last item of a list.
@@ -608,30 +590,24 @@ impl PlaylistEntity {
     }
 }
 
-crate::db_id!(PlaylistAllChildrenId);
-
 #[derive(Debug, Clone, FromRow)]
 #[sqlx(rename_all = "camelCase")]
 pub struct PlaylistAllChildren {
-    pub id: PlaylistAllChildrenId,
+    pub id: PlaylistId,
     pub child_list_id: PlaylistId,
 }
-
-crate::db_id!(PlaylistAllParentId);
 
 #[derive(Debug, Clone, FromRow)]
 #[sqlx(rename_all = "camelCase")]
 pub struct PlaylistAllParent {
-    pub id: PlaylistAllParentId,
+    pub id: PlaylistId,
     pub parent_list_id: PlaylistId,
 }
-
-crate::db_id!(PlaylistPathId);
 
 #[derive(Debug, Clone, FromRow)]
 #[sqlx(rename_all = "camelCase")]
 pub struct PlaylistPath {
-    pub id: i64,
+    pub id: PlaylistId,
     pub path: String,
     pub position: i64,
 }
@@ -650,16 +626,15 @@ pub fn concat_playlist_path_segments_to_string<'s, S>(
 where
     S: Borrow<str> + ?Sized + 's,
 {
-    #[expect(unstable_name_collisions, reason = "itertools")]
-    segments
+    let mut path = segments
         .into_iter()
         .map(Borrow::borrow)
         .inspect(|segment| {
             debug_assert!(is_valid_playlist_path_segment(segment));
         })
-        .intersperse(PLAYLIST_PATH_SEGMENT_SEPARATOR)
-        .chain(std::iter::once(PLAYLIST_PATH_SEGMENT_SEPARATOR))
-        .collect()
+        .join(PLAYLIST_PATH_SEGMENT_SEPARATOR);
+    path.push_str(PLAYLIST_PATH_SEGMENT_SEPARATOR);
+    path
 }
 
 #[cfg(test)]
@@ -671,7 +646,7 @@ mod tests {
     use crate::{
         DbUuid, FilePath, OriginTrackRef, TrackFileResolver, TrackId,
         test_db::{empty_database, execute, insert_track},
-        tests::{library_path, root_path},
+        test_path::{library_path, root_path},
     };
 
     use super::{
@@ -756,7 +731,6 @@ mod tests {
         let resolve = async |resolver: &TrackFileResolver, path: &Path| {
             resolve_playlist_track_refs_from_file_paths(
                 &pool,
-                DbUuid::nil(),
                 resolver,
                 [FilePath::import_path(path).unwrap()],
             )

@@ -7,7 +7,8 @@
 #[allow(clippy::doc_markdown, reason = "SQLx")]
 macro_rules! db_id {
     ($name:ident) => {
-        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, sqlx::Type)]
+        #[sqlx(transparent)]
         #[repr(transparent)]
         pub struct $name(i64);
 
@@ -46,37 +47,6 @@ macro_rules! db_id {
         impl std::fmt::Display for $name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 self.0.fmt(f)
-            }
-        }
-
-        // SQLx integration: Derive implementations using transparent repr
-        impl sqlx::Type<sqlx::Sqlite> for $name {
-            fn type_info() -> sqlx::sqlite::SqliteTypeInfo {
-                <i64 as sqlx::Type<sqlx::Sqlite>>::type_info()
-            }
-
-            fn compatible(ty: &sqlx::sqlite::SqliteTypeInfo) -> bool {
-                <i64 as sqlx::Type<sqlx::Sqlite>>::compatible(ty)
-            }
-        }
-
-        impl<'r> sqlx::Decode<'r, sqlx::Sqlite> for $name {
-            fn decode(
-                value: sqlx::sqlite::SqliteValueRef<'r>,
-            ) -> Result<Self, sqlx::error::BoxDynError> {
-                let value = <i64 as sqlx::Decode<'r, sqlx::Sqlite>>::decode(value)?;
-                let id = Self(value);
-                debug_assert!(id.is_valid() || id == Self::INVALID_ZERO);
-                Ok(id)
-            }
-        }
-
-        impl sqlx::Encode<'_, sqlx::Sqlite> for $name {
-            fn encode_by_ref(
-                &self,
-                buf: &mut sqlx::sqlite::SqliteArgumentsBuffer,
-            ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
-                <i64 as sqlx::Encode<'_, sqlx::Sqlite>>::encode_by_ref(&self.0, buf)
             }
         }
     };

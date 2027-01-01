@@ -281,19 +281,11 @@ pub(crate) async fn run(db_file_path: &Path, args: &SpotifyArgs) -> anyhow::Resu
     match &args.command {
         SpotifyCommand::Login(login_args) => login(args, login_args).await,
         SpotifyCommand::Sync(sync_args) => {
-            let Library {
-                pool,
-                info: _,
-                path,
-            } = open_library(db_file_path).await?;
+            let Library { pool, path } = open_library(db_file_path).await?;
             sync(&pool, db_file_path, path, args, sync_args).await
         }
         SpotifyCommand::Map(map_args) => {
-            let Library {
-                pool,
-                info: _,
-                path,
-            } = open_library(db_file_path).await?;
+            let Library { pool, path } = open_library(db_file_path).await?;
             map(&pool, path, args, map_args).await
         }
     }
@@ -332,7 +324,7 @@ async fn sync(
     let mapping_file = args.mapping_file()?;
     let client = SpotifyClient::new(args.token_file()?)?;
 
-    let backup_file_path = crate::backup_file_path(db_file_path, *dry_run, *no_backup)?;
+    let run_mode = crate::run_mode(db_file_path, *dry_run, *no_backup)?;
     let thresholds = MatchThresholds {
         version_matching: (*versions).into(),
         ..MatchThresholds::default().with_accept(*min_score)
@@ -344,8 +336,7 @@ async fn sync(
         preferred: (*prefer).into(),
         thresholds,
         search: !no_search,
-        dry_run: *dry_run,
-        backup_file_path: backup_file_path.as_deref(),
+        run_mode: &run_mode,
         state_file: &state_file,
         mapping_file: &mapping_file,
     };

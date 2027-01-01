@@ -26,7 +26,7 @@ use unicode_normalization::UnicodeNormalization as _;
 
 use super::map_concurrently;
 use crate::{
-    TEMP_FILE_SUFFIX, TrackFileResolver, TrackId,
+    RunMode, TEMP_FILE_SUFFIX, TrackFileResolver, TrackId,
     audio_file_comment::relaxed_parse_options,
     batch::{
         MissingTrack,
@@ -153,16 +153,13 @@ pub struct RelocateMissingTracksSummary {
 /// writing tags might also change the file size, e.g. when exporting cues and
 /// loops. Tracks without a stored size are always reanalyzed.
 ///
-/// The database is backed up before into the given file, if any, but only
-/// if tracks are relocated. The database is neither modified nor backed up
-/// in a dry run.
+/// The database is only backed up if tracks are relocated.
 pub async fn relocate_missing_tracks(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
     base_dir: &Path,
     thresholds: &MatchThresholds,
-    backup_file_path: Option<&Path>,
-    dry_run: bool,
+    run_mode: &RunMode,
 ) -> anyhow::Result<RelocateMissingTracksSummary> {
     ensure!(
         (0.0..=1.0).contains(&thresholds.accept)
@@ -224,8 +221,10 @@ pub async fn relocate_missing_tracks(
         .tracks
         .iter()
         .any(|track| matches!(track.outcome, RelocationOutcome::Relocated { .. }));
-    if relocate_any && !dry_run {
-        update_track_paths(pool, backup_file_path, &summary.tracks).await?;
+    if let RunMode::Apply { backup_file_path } = run_mode
+        && relocate_any
+    {
+        update_track_paths(pool, backup_file_path.as_deref(), &summary.tracks).await?;
     }
     Ok(summary)
 }
@@ -631,11 +630,11 @@ mod tests {
         relocation_outcomes, track_path_key,
     };
     use crate::{
-        TrackFileResolver, TrackId,
+        RunMode, TrackFileResolver, TrackId,
         audio_file_comment::tests::flac_file,
         test_db::{empty_database, execute, insert_track},
         test_dir::TestDir,
-        tests::library_path,
+        test_path::library_path,
         track_matching::{MatchOutcome, MatchScore},
     };
 
@@ -766,8 +765,7 @@ mod tests {
             &TrackFileResolver::new(library_path(dir)),
             dir,
             &RELOCATION_MATCH_THRESHOLDS,
-            None,
-            true,
+            &RunMode::DryRun,
         )
         .await
         .unwrap()
@@ -847,8 +845,9 @@ mod tests {
             &TrackFileResolver::new(library_path(&dir)),
             &dir,
             &RELOCATION_MATCH_THRESHOLDS,
-            None,
-            false,
+            &RunMode::Apply {
+                backup_file_path: None,
+            },
         )
         .await
         .unwrap();
@@ -924,8 +923,9 @@ mod tests {
                 &resolver,
                 &dir.join("Backup"),
                 &RELOCATION_MATCH_THRESHOLDS,
-                None,
-                false,
+                &RunMode::Apply {
+                    backup_file_path: None,
+                },
             )
             .await
             .unwrap()

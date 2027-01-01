@@ -9,7 +9,9 @@ use anyhow::{Context as _, ensure};
 use itertools::Itertools as _;
 use sqlx::SqlitePool;
 
-use crate::{OriginTrackRef, Playlist, PlaylistId, TrackFileResolver, database::begin_exclusive};
+use crate::{
+    OriginTrackRef, Playlist, PlaylistId, RunMode, TrackFileResolver, database::begin_exclusive,
+};
 
 use super::{
     Entries, InitialSync, ListEdit, LocalEntry, MappingStore, MatchThresholds, PairingParams,
@@ -85,13 +87,10 @@ pub struct SyncParams<'a> {
     /// in the remote playlist.
     pub search: bool,
 
-    /// Only report what would be changed without modifying the playlists.
-    pub dry_run: bool,
-
-    /// Back up the database into this new file before modifying the local playlist.
+    /// Applies to both playlists.
     ///
-    /// No backup is created if the local playlist remains unchanged.
-    pub backup_file_path: Option<&'a Path>,
+    /// The database is only backed up if the local playlist is modified.
+    pub run_mode: &'a RunMode,
 
     /// File with the state of the previous synchronization, if any.
     ///
@@ -144,7 +143,7 @@ async fn sync<R: RemotePlaylist>(
         local_playlist_path,
         initial,
         preferred,
-        dry_run,
+        run_mode,
         state_file,
         resolver,
         thresholds,
@@ -217,11 +216,12 @@ async fn sync<R: RemotePlaylist>(
     report.conflicts = plan.conflicts;
     entries.fill_report(&mut report);
 
-    if dry_run {
+    let RunMode::Apply { backup_file_path } = run_mode else {
         return Ok(report);
-    }
+    };
 
     let changes = PlannedChanges {
+        backup_file_path: backup_file_path.as_deref(),
         local_playlist_id,
         local_target: (local_current_keys != local_target_keys)
             .then_some((local_target_refs, local_target_keys.as_slice())),
@@ -455,6 +455,8 @@ async fn restore_missing_items<R: RemotePlaylist>(
 
 /// The planned changes of both playlists.
 struct PlannedChanges<'a, K> {
+    /// Back up the database into this new file before modifying the local playlist.
+    backup_file_path: Option<&'a Path>,
     local_playlist_id: PlaylistId,
     /// The keys of the local playlist from which the changes have been planned.
     local_current_keys: &'a [String],
@@ -478,6 +480,7 @@ async fn apply_changes<R: RemotePlaylist>(
     changes: PlannedChanges<'_, R::Key>,
 ) -> anyhow::Result<String> {
     let PlannedChanges {
+        backup_file_path,
         local_playlist_id,
         local_current_keys,
         local_target,
@@ -487,7 +490,6 @@ async fn apply_changes<R: RemotePlaylist>(
     } = changes;
     let SyncParams {
         local_playlist_path,
-        backup_file_path,
         state_file,
         ..
     } = *params;
@@ -585,7 +587,7 @@ mod tests {
         },
         test_db::{empty_database, execute, insert_track},
         test_dir::TestDir,
-        tests::library_path,
+        test_path::library_path,
     };
 
     use super::*;
@@ -729,8 +731,9 @@ mod tests {
                 preferred: Side::Local,
                 thresholds: MatchThresholds::default(),
                 search: false,
-                dry_run: false,
-                backup_file_path: None,
+                run_mode: &RunMode::Apply {
+                    backup_file_path: None,
+                },
                 state_file: &state_file,
                 mapping_file: &mapping_file,
             };

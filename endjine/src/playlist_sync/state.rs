@@ -141,7 +141,7 @@ impl MappingStore {
 
     #[cfg(test)]
     #[must_use]
-    pub const fn is_modified(&self) -> bool {
+    pub(crate) const fn is_modified(&self) -> bool {
         self.modified
     }
 
@@ -157,7 +157,7 @@ impl MappingStore {
 
     #[cfg(test)]
     #[must_use]
-    pub fn mappings(&self) -> &[Mapping] {
+    pub(crate) fn mappings(&self) -> &[Mapping] {
         &self.mappings
     }
 

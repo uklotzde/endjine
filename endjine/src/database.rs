@@ -6,25 +6,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, bail};
 use sqlx::{SqliteExecutor, SqlitePool, sqlite::SqliteConnectOptions};
 
-use crate::{DbUuid, Information, UnixTimestamp};
+use crate::{Information, UnixTimestamp};
 
 pub async fn open_database(
     file_path: impl AsRef<Path>,
-    db_uuid: Option<&DbUuid>,
 ) -> anyhow::Result<(SqlitePool, Information)> {
     // Special characters in the path would need to be escaped in a URL.
     let options = SqliteConnectOptions::new().filename(file_path);
     let pool = SqlitePool::connect_with(options).await?;
-    let info = if let Some(db_uuid) = db_uuid {
-        let Some(info) = Information::try_load_by_uuid(&pool, db_uuid).await? else {
-            bail!("found no database information record with UUID {db_uuid}");
-        };
-        info
-    } else {
-        Information::load(&mut *pool.acquire().await?)
-            .await
-            .context("load database information record")?
-    };
+    let info = Information::load(&mut *pool.acquire().await?)
+        .await
+        .context("load database information record")?;
     if !info.schema_version().is_supported() {
         bail!(
             "found database {uuid} with unsupported schema version {schema_version}",
@@ -56,6 +48,30 @@ pub async fn backup_database(pool: &SqlitePool, file_path: &Path) -> anyhow::Res
     Ok(())
 }
 
+/// How to run an operation that modifies the database.
+#[cfg(any(feature = "batch", feature = "playlist-sync"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunMode {
+    /// Only report what would be changed without modifying or backing up anything.
+    DryRun,
+
+    /// Apply the changes.
+    Apply {
+        /// Back up the database into this new file before modifying it.
+        ///
+        /// See also: [`new_backup_file_path()`]
+        backup_file_path: Option<PathBuf>,
+    },
+}
+
+#[cfg(any(feature = "batch", feature = "playlist-sync"))]
+impl RunMode {
+    #[must_use]
+    pub const fn is_dry_run(&self) -> bool {
+        matches!(self, Self::DryRun)
+    }
+}
+
 /// Begins an exclusive transaction for modifying the database.
 ///
 /// Fails if another application like Engine DJ is accessing the database.
@@ -83,14 +99,14 @@ pub(crate) async fn begin_exclusive(
 #[cfg(feature = "batch")]
 pub(crate) async fn begin_exclusive_unless_dry_run(
     pool: &SqlitePool,
-    backup_file_path: Option<&Path>,
-    dry_run: bool,
+    run_mode: &RunMode,
 ) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
-    if dry_run {
+    match run_mode {
         // Deferred transaction that only acquires a shared lock for reading.
-        Ok(pool.begin().await?)
-    } else {
-        begin_exclusive(pool, backup_file_path).await
+        RunMode::DryRun => Ok(pool.begin().await?),
+        RunMode::Apply { backup_file_path } => {
+            begin_exclusive(pool, backup_file_path.as_deref()).await
+        }
     }
 }
 
@@ -169,11 +185,11 @@ mod tests {
         for dir_name in dir_names {
             let db_file_path = dir.join(dir_name).join("m.db");
             fs::create_dir_all(dir.join(dir_name)).unwrap();
-            assert!(open_database(&db_file_path, None).await.is_err());
+            assert!(open_database(&db_file_path).await.is_err());
             assert!(!db_file_path.exists());
             backup_database(&pool, &db_file_path).await.unwrap();
             assert!(db_file_path.exists());
-            let (opened, _) = open_database(&db_file_path, None).await.unwrap();
+            let (opened, _) = open_database(&db_file_path).await.unwrap();
             opened.close().await;
         }
         pool.close().await;

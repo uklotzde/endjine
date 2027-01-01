@@ -23,7 +23,7 @@ const LEGACY_HEX_HASH_LEN: usize = 40;
 /// The hash changed from hex string (schema 3.0.1) to bytes (schema 3.0.2).
 /// after purging all album art and re-importing from files.
 #[derive(Debug, Clone)]
-pub enum AlbumArtHash {
+pub(crate) enum AlbumArtHash {
     /// 160-bit binary hash value.
     Binary([u8; BINARY_HASH_LEN]),
     /// Hex-encoded hash value.
@@ -70,20 +70,16 @@ impl Encode<'_, Sqlite> for AlbumArtHash {
     }
 }
 
+/// Album art of tracks.
+///
+/// The image data in the column `albumArt` is not loaded. Album art is stored
+/// as JPG images in the file system starting by Engine 5.0.0 (schema 3.0.2).
+/// The values become NULL after purging all album art and re-importing from files.
 #[derive(Debug, Clone, FromRow)]
 #[sqlx(rename_all = "camelCase")]
 pub struct AlbumArt {
     id: AlbumArtId,
-
     hash: Option<AlbumArtHash>,
-
-    //
-    // Album art is stored as JPG images in the file system starting by
-    // Engine 5.0.0 (schema 3.0.2). Values in column albumArt become NULL
-    // after purging all album art and re-importing from files.
-    #[sqlx(rename = "albumArt")]
-    #[expect(dead_code)]
-    image_data: Option<Vec<u8>>,
 }
 
 impl AlbumArt {
@@ -106,7 +102,7 @@ impl AlbumArt {
     pub fn fetch_all<'a>(
         executor: impl SqliteExecutor<'a> + 'a,
     ) -> BoxStream<'a, sqlx::Result<Self>> {
-        sqlx::query_as(r#"SELECT * FROM "AlbumArt" ORDER BY "id""#).fetch(executor)
+        sqlx::query_as(r#"SELECT "id","hash" FROM "AlbumArt" ORDER BY "id""#).fetch(executor)
     }
 
     /// Loads a single [`AlbumArt`] by id.
@@ -116,7 +112,7 @@ impl AlbumArt {
         executor: impl SqliteExecutor<'_>,
         id: AlbumArtId,
     ) -> sqlx::Result<Option<Self>> {
-        sqlx::query_as(r#"SELECT * FROM "AlbumArt" WHERE "id"=?1"#)
+        sqlx::query_as(r#"SELECT "id","hash" FROM "AlbumArt" WHERE "id"=?1"#)
             .bind(id)
             .fetch_optional(executor)
             .await

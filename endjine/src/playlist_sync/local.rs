@@ -323,7 +323,7 @@ pub(crate) async fn load_local_playlist_keys(
 mod tests {
     use crate::{
         test_db::{empty_database, insert_track},
-        tests::library_path,
+        test_path::library_path,
     };
 
     use super::*;

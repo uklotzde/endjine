@@ -3,7 +3,7 @@
 
 //! Deleting tracks whose files are missing.
 
-use std::{collections::HashSet, path::Path};
+use std::collections::HashSet;
 
 use anyhow::{Context as _, ensure};
 use futures_util::TryStreamExt as _;
@@ -11,7 +11,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use tokio::task::block_in_place;
 
 use crate::{
-    TrackFileResolver, TrackId,
+    RunMode, TrackFileResolver, TrackId,
     batch::{
         MissingTrack, TrackFileIssue, find_track_file_issues,
         find_track_file_issues::{MissingFile, MissingTrackRow, TrackFileChecker},
@@ -40,16 +40,15 @@ pub struct DeletedTrack {
 /// are deleted by the database. Engine DJ must be closed.
 ///
 /// All tracks are deleted in a single, exclusive transaction. The database
-/// is backed up before into the given file, if any, but only if there are
-/// missing tracks. A dry run only reads the database and creates no backup.
+/// is only backed up if there are missing tracks.
 ///
 /// Returns the deleted tracks.
 pub async fn delete_missing_tracks(
     pool: &SqlitePool,
     resolver: &TrackFileResolver,
-    backup_file_path: Option<&Path>,
-    dry_run: bool,
+    run_mode: &RunMode,
 ) -> anyhow::Result<Vec<DeletedTrack>> {
+    let dry_run = run_mode.is_dry_run();
     let issues = find_track_file_issues(pool, resolver)
         .try_collect::<Vec<_>>()
         .await?;
@@ -75,7 +74,7 @@ pub async fn delete_missing_tracks(
         "none of the {track_count} track file(s) exists in \"{root_dir}\", make sure that the volume with the music files is mounted",
         root_dir = resolver.root_dir().display()
     );
-    let mut tx = begin_exclusive_unless_dry_run(pool, backup_file_path, dry_run).await?;
+    let mut tx = begin_exclusive_unless_dry_run(pool, run_mode).await?;
     let mut deleted = Vec::with_capacity(missing_ids.len());
     // Tracks that would have been deleted in a dry run.
     let mut dry_run_deleted_ids = HashSet::new();
@@ -193,7 +192,7 @@ mod tests {
     use crate::{
         test_db::{empty_database, execute, insert_track},
         test_dir::TestDir,
-        tests::library_path,
+        test_path::library_path,
     };
 
     use super::*;
@@ -202,8 +201,11 @@ mod tests {
         pool: &SqlitePool,
         resolver: &TrackFileResolver,
     ) -> anyhow::Result<Vec<TrackId>> {
-        let dry_run = delete_missing_tracks(pool, resolver, None, true).await;
-        let deleted = delete_missing_tracks(pool, resolver, None, false).await;
+        let dry_run = delete_missing_tracks(pool, resolver, &RunMode::DryRun).await;
+        let apply = RunMode::Apply {
+            backup_file_path: None,
+        };
+        let deleted = delete_missing_tracks(pool, resolver, &apply).await;
         assert_eq!(dry_run.is_ok(), deleted.is_ok());
         let ids = |tracks: Vec<DeletedTrack>| {
             let mut ids = tracks
