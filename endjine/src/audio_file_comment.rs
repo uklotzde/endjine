@@ -15,6 +15,10 @@
 //! If the tag contains multiple comments, only the first one without a
 //! description is read and written. All others are preserved.
 //!
+//! The version of an `ID3v2.3` tag is preserved, unless it contains frames that
+//! are only defined by `ID3v2.4`. Such a tag is converted into `ID3v2.4`, because
+//! these frames would get lost otherwise.
+//!
 //! See [`FileWriteMode`] for how files are modified.
 
 use std::{fs, path::Path};
@@ -82,7 +86,7 @@ pub fn update_audio_file_comment(
 ) -> anyhow::Result<bool> {
     // Modify the target instead of replacing a symbolic link.
     let path = fs::canonicalize(path).context("resolve path")?;
-    let mut tag = read_tag(&path, parse_options())?;
+    let mut tag = read_writable_tag(&path)?;
     let old_comment = tag.comment();
     let new_comment = update(old_comment.as_deref())?;
     if old_comment.as_deref() == Some(new_comment.as_str()) {
@@ -105,7 +109,7 @@ pub fn update_audio_file_comment(
 /// missing permissions.
 #[cfg(feature = "batch")]
 pub(crate) fn verify_audio_file_tag(path: &Path) -> anyhow::Result<()> {
-    read_tag(path, parse_options()).map(drop)
+    read_writable_tag(path).map(drop)
 }
 
 fn save_copy_and_replace(tag: &CommentTag, path: &Path) -> anyhow::Result<()> {
@@ -153,6 +157,47 @@ pub(crate) fn relaxed_parse_options() -> ParseOptions {
         .read_cover_art(false)
         .parsing_mode(ParsingMode::Relaxed)
         .max_junk_bytes(MAX_JUNK_BYTES)
+}
+
+/// Reads the tag for modifying and writing it.
+///
+/// Fails if content of the tag would get lost.
+fn read_writable_tag(path: &Path) -> anyhow::Result<CommentTag> {
+    let tag = read_tag(path, parse_options())?;
+    match &tag {
+        CommentTag::Id3v2(id3v2)
+            if id3v2.original_version() == Id3v2Version::V3
+                && !is_writable_as_id3v23(id3v2)
+                && !contains_any_frame(id3v2, CONVERTED_ID3V24_FRAMES) =>
+        {
+            read_tag(path, parse_options().implicit_conversions(true))
+                .context("convert ID3v2.3 tag into ID3v2.4")
+        }
+        _ => Ok(tag),
+    }
+}
+
+/// Frames that are only defined by `ID3v2.4`.
+///
+/// Lofty either discards them when writing an `ID3v2.3` tag or converts
+/// them with a potential loss of information.
+const ID3V24_FRAMES: &[&str] = &[
+    "ASPI", "EQU2", "RVA2", "SEEK", "SIGN", "TDEN", "TDOR", "TDRC", "TDRL", "TDTG", "TIPL", "TMCL",
+    "TMOO", "TPRO", "TSOA", "TSOP", "TSOT", "TSST",
+];
+
+/// Frames that replace those of `ID3v2.3` when converting a tag into `ID3v2.4`.
+///
+/// If a tag already contains any of them, it is written as is. Otherwise
+/// the contents of one of the frames would get lost.
+const CONVERTED_ID3V24_FRAMES: &[&str] = &["TDOR", "TDRC", "TIPL"];
+
+fn contains_any_frame(tag: &Id3v2Tag, ids: &[&str]) -> bool {
+    tag.into_iter().any(|frame| ids.contains(&frame.id_str()))
+}
+
+fn is_writable_as_id3v23(tag: &Id3v2Tag) -> bool {
+    !contains_any_frame(tag, ID3V24_FRAMES)
 }
 
 /// `ID3v2` language code for an unknown language.
@@ -238,8 +283,9 @@ impl CommentTag {
             .lossy_text_encoding(false);
         match self {
             Self::Id3v2(tag) => {
-                // Preserve the version, ID3v2.2 could not be written.
-                let use_id3v23 = tag.original_version() == Id3v2Version::V3;
+                // Preserve the version if possible, ID3v2.2 could not be written.
+                let use_id3v23 =
+                    tag.original_version() == Id3v2Version::V3 && is_writable_as_id3v23(tag);
                 save_tag(tag, path, write_options.clone().use_id3v23(use_id3v23))
             }
             Self::Ilst(tag) => save_tag(tag, path, write_options),
@@ -418,6 +464,135 @@ pub(crate) mod tests {
             );
             assert_eq!(fs::read(&path).unwrap(), contents);
         }
+    }
+
+    /// An MP3 file with an `ID3v2.3` tag that contains the given text frames.
+    pub(crate) fn mp3_file(frames: &[(&str, &str)]) -> Vec<u8> {
+        // MPEG 1 Layer III, 128 kbit/s, 44.1 kHz.
+        const AUDIO_FRAME_HEADER: [u8; 4] = [0xff, 0xfb, 0x90, 0];
+        const AUDIO_FRAME_LEN: usize = 417;
+        let mut tag = Vec::new();
+        for (id, text) in frames {
+            tag.extend(id.as_bytes());
+            tag.extend(u32::try_from(1 + text.len()).unwrap().to_be_bytes());
+            // No flags, Latin-1.
+            tag.extend([0; 3]);
+            tag.extend(text.as_bytes());
+        }
+        let mut file = Vec::new();
+        if !tag.is_empty() {
+            file.extend(b"ID3\x03\0\0");
+            // Only 7 bits of each byte are used.
+            file.extend(
+                [21, 14, 7, 0].map(|shift| u8::try_from((tag.len() >> shift) & 0x7f).unwrap()),
+            );
+            file.extend(tag);
+        }
+        for _ in 0..4 {
+            file.extend(AUDIO_FRAME_HEADER);
+            file.extend([0; AUDIO_FRAME_LEN - AUDIO_FRAME_HEADER.len()]);
+        }
+        file
+    }
+
+    /// Updates the comment and returns the version and the sorted frames of the tag.
+    fn update_mp3_file(
+        test_name: &str,
+        frames: &[(&str, &str)],
+    ) -> (Id3v2Version, Vec<(String, String)>) {
+        let dir = crate::test_dir::TestDir::new(test_name);
+        let path = dir.join("a.mp3");
+        fs::write(&path, mp3_file(frames)).unwrap();
+        verify_audio_file_tag(&path).unwrap();
+        update_audio_file_comment(&path, FileWriteMode::CopyAndReplace, |comment| {
+            assert_eq!(comment, None);
+            Ok("new".to_owned())
+        })
+        .unwrap();
+        let CommentTag::Id3v2(tag) = read_tag(&path, parse_options()).unwrap() else {
+            unreachable!();
+        };
+        let mut frames = (&tag)
+            .into_iter()
+            .map(|frame| {
+                let value = match frame {
+                    Frame::Text(frame) => frame.value.to_string(),
+                    Frame::Timestamp(frame) => frame.timestamp.to_string(),
+                    Frame::Comment(frame) => frame.content.to_string(),
+                    _ => unreachable!("{frame:?}"),
+                };
+                (frame.id_str().to_owned(), value)
+            })
+            .collect::<Vec<_>>();
+        frames.sort();
+        (tag.original_version(), frames)
+    }
+
+    fn owned_frames(frames: &[(&str, &str)]) -> Vec<(String, String)> {
+        frames
+            .iter()
+            .map(|(id, value)| ((*id).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn preserve_id3v23_frames() {
+        let frames = [("TDAT", "0305"), ("TIT2", "t"), ("TYER", "2011")];
+        assert_eq!(
+            update_mp3_file("id3v23", &frames),
+            (
+                Id3v2Version::V3,
+                owned_frames(&[
+                    ("COMM", "new"),
+                    ("TDAT", "0305"),
+                    ("TIT2", "t"),
+                    ("TYER", "2011"),
+                ])
+            )
+        );
+    }
+
+    #[test]
+    fn preserve_id3v24_frames_in_id3v23_tag() {
+        // The frames of ID3v2.3 are converted.
+        assert_eq!(
+            update_mp3_file(
+                "id3v24-frames",
+                &[
+                    ("TDAT", "0305"),
+                    ("TDRL", "2012-06"),
+                    ("TIT2", "t"),
+                    ("TMOO", "m"),
+                    ("TORY", "1999"),
+                    ("TSOA", "a"),
+                    ("TSOP", "p"),
+                    ("TSOT", "s"),
+                    ("TYER", "2011"),
+                ]
+            ),
+            (
+                Id3v2Version::V4,
+                owned_frames(&[
+                    ("COMM", "new"),
+                    ("TDOR", "1999"),
+                    ("TDRC", "2011-05-03"),
+                    ("TDRL", "2012-06"),
+                    ("TIT2", "t"),
+                    ("TMOO", "m"),
+                    ("TSOA", "a"),
+                    ("TSOP", "p"),
+                    ("TSOT", "s"),
+                ])
+            )
+        );
+        // Converting the year would replace the date.
+        assert_eq!(
+            update_mp3_file("id3v24-frames", &[("TDRC", "2011-05"), ("TYER", "2012")]),
+            (
+                Id3v2Version::V4,
+                owned_frames(&[("COMM", "new"), ("TDRC", "2011-05"), ("TYER", "2012")])
+            )
+        );
     }
 
     /// A FLAC file whose comment can only be read, but not be written.
