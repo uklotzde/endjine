@@ -87,7 +87,7 @@ repos:
         args: [--all]
       - id: cargo-clippy
         name: cargo-clippy
-        entry: cargo clippy
+        entry: env CARGO_BUILD_WARNINGS=deny cargo clippy
         language: system
         types: [rust]
         pass_filenames: false
@@ -96,7 +96,7 @@ repos:
       # could re-enable the default features of each other.
       - id: cargo-clippy-no-default-features
         name: cargo-clippy (no-default-features)
-        entry: cargo hack
+        entry: env CARGO_BUILD_WARNINGS=deny cargo hack
         language: system
         types: [rust]
         pass_filenames: false
@@ -104,7 +104,7 @@ repos:
           [clippy, --locked, --workspace, --no-default-features, --all-targets, --, -D, warnings]
       - id: cargo-clippy-all-features
         name: cargo-clippy (all-features)
-        entry: cargo clippy
+        entry: env CARGO_BUILD_WARNINGS=deny cargo clippy
         language: system
         types: [rust]
         pass_filenames: false

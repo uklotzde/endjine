@@ -30,8 +30,20 @@ env:
   RUST_BACKTRACE: short
 
 jobs:
+  toolchains:
+    uses: ./.github/workflows/rust-toolchains.yaml
+
   run:
+    needs: toolchains
+
     runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # Runs with `stable` and the minimum supported Rust version (`msrv`).
+        # The latter is skipped if both are the same version.
+        include: ${{ fromJSON(needs.toolchains.outputs.matrix) }}
 
     steps:
       - name: Setup Python
@@ -40,7 +52,12 @@ jobs:
           python-version: "3.x"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        # The branch `master` requires an explicit toolchain.
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain || needs.toolchains.outputs.msrv }}
+          # Required by the pre-commit hooks, but not included in the minimal profile.
+          components: clippy, rustfmt
 
       - name: Install cargo-hack
         uses: taiki-e/install-action@cargo-hack

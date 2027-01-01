@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: The endjine authors
+# SPDX-License-Identifier: CC0-1.0
+
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow
+
+# Same as file name.
+name: rust-toolchains
+
+# Reusable workflow that determines the Rust toolchains to run jobs with.
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+    outputs:
+      msrv:
+        description: Minimum supported Rust version (MSRV) from `Cargo.toml`
+        value: ${{ jobs.run.outputs.msrv }}
+      matrix:
+        description: >-
+          JSON array for `matrix.include`, without the `msrv` entry
+          if the stable toolchain matches the MSRV
+        value: ${{ jobs.run.outputs.matrix }}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+
+    outputs:
+      msrv: ${{ steps.toolchains.outputs.msrv }}
+      matrix: ${{ steps.toolchains.outputs.matrix }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Determine toolchains
+        id: toolchains
+        # Explicitly selecting bash enables `pipefail`.
+        shell: bash
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          stable=$(curl -sSf --retry 3 https://static.rust-lang.org/dist/channel-rust-stable.toml |
+            awk -F'[" ]' '/^\[/ { pkg = $0 } pkg == "[pkg.rust]" && /^version = / { print $4 }')
+          echo "MSRV: ${msrv:?not found in Cargo.toml}, stable: ${stable:?not found in channel manifest}"
+
+          matrix='{"name":"stable","toolchain":"stable"}'
+          # An MSRV without a patch version matches all patch releases.
+          if [[ "$stable" != "$msrv" && "$stable" != "$msrv".* ]]; then
+            matrix+=',{"name":"msrv"}'
+          fi
+
+          echo "msrv=$msrv" >> "$GITHUB_OUTPUT"
+          echo "matrix=[$matrix]" >> "$GITHUB_OUTPUT"

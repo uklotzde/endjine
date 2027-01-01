@@ -30,10 +30,21 @@ env:
   RUST_BACKTRACE: short
 
 jobs:
+  toolchains:
+    uses: ./.github/workflows/rust-toolchains.yaml
+
   run:
+    needs: toolchains
+
+    name: run (${{ matrix.platform.target }}, ${{ matrix.rust.name }})
+
     strategy:
+      fail-fast: false
       matrix:
-        include:
+        # Runs with `stable` and the minimum supported Rust version (`msrv`).
+        # The latter is skipped if both are the same version.
+        rust: ${{ fromJSON(needs.toolchains.outputs.matrix) }}
+        platform:
           - target: aarch64-apple-darwin
             runner_os: macos-latest
           - target: aarch64-pc-windows-msvc
@@ -49,14 +60,16 @@ jobs:
           - target: x86_64-unknown-linux-musl
             runner_os: ubuntu-latest
 
-    runs-on: ${{ matrix.runner_os }}
+    runs-on: ${{ matrix.platform.runner_os }}
 
     steps:
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        # The branch `master` requires an explicit toolchain.
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ matrix.rust.toolchain || needs.toolchains.outputs.msrv }}
           # The build target will be selected implicitly by setup-cross-toolchain-action (see below).
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.platform.target }}
 
       - name: Install cross-compilation tools
         uses: taiki-e/setup-cross-toolchain-action@v1
@@ -65,7 +78,7 @@ jobs:
           # so there is no need for an explicit `--target` flag in each build step.
           # This is required for both native and cross-platform builds to avoid
           # using the default target of the runner.
-          target: ${{ matrix.target }}
+          target: ${{ matrix.platform.target }}
 
       - name: Install cargo-hack
         uses: taiki-e/install-action@cargo-hack
@@ -80,18 +93,18 @@ jobs:
         with:
           # The cache should not be shared between different workflows and jobs.
           # Use separate cache per target so that faster runner does not get exclusive cache.
-          shared-key: ${{ github.workflow }}-${{ github.job }}-${{ matrix.target }}
+          shared-key: ${{ github.workflow }}-${{ github.job }}-${{ matrix.platform.target }}
 
       - name: Run tests
-        if: matrix.target != 'aarch64-pc-windows-msvc'
+        if: matrix.platform.target != 'aarch64-pc-windows-msvc'
         run: cargo test --locked --workspace
 
       # cargo-hack tests each package separately. Otherwise, workspace members
       # could re-enable the default features of each other.
       - name: Run tests (no default features)
-        if: matrix.target != 'aarch64-pc-windows-msvc'
+        if: matrix.platform.target != 'aarch64-pc-windows-msvc'
         run: cargo hack test --locked --workspace --no-default-features
 
       - name: Run tests (all features)
-        if: matrix.target != 'aarch64-pc-windows-msvc'
+        if: matrix.platform.target != 'aarch64-pc-windows-msvc'
         run: cargo test --locked --workspace --all-features

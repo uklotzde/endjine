@@ -33,11 +33,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  toolchains:
+    uses: ./.github/workflows/rust-toolchains.yaml
+
   run:
+    needs: toolchains
+
     runs-on: ubuntu-latest
     steps:
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        # The branch `master` requires an explicit toolchain.
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.toolchains.outputs.msrv }}
 
       - uses: actions/checkout@v7
         with:
@@ -45,8 +53,7 @@ jobs:
 
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          # Keep in sync with `Cargo.toml`.
-          rust-version: "1.101"
+          rust-version: ${{ needs.toolchains.outputs.msrv }}
           command: check
           arguments: >-
             --all-features
