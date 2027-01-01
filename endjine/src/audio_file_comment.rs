@@ -15,13 +15,22 @@
 //! If the tag contains multiple comments, only the first one without a
 //! description is read and written. All others are preserved.
 //!
+//! An MP3, AIFF, or WAV file might only contain other tags: `ID3v1`, `APE`,
+//! `RIFF INFO`, or the text chunks of AIFF. The new `ID3v2` tag then contains a
+//! copy of their contents, because most applications ignore all other tags as
+//! soon as a file contains an `ID3v2` tag.
+//!
 //! The version of an `ID3v2.3` tag is preserved, unless it contains frames that
 //! are only defined by `ID3v2.4`. Such a tag is converted into `ID3v2.4`, because
 //! these frames would get lost otherwise.
 //!
 //! See [`FileWriteMode`] for how files are modified.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::{Read, Seek},
+    path::Path,
+};
 
 use anyhow::{Context as _, bail, ensure};
 
@@ -37,6 +46,7 @@ use lofty::{
     ogg::{OggPictureStorage as _, OpusFile, VorbisFile, tag::VorbisComments},
     prelude::{Accessor as _, TagExt},
     probe::Probe,
+    tag::{ItemKey, ItemValue, Tag, TagItem, TagType},
 };
 
 /// Reads the comment of an audio file.
@@ -215,17 +225,20 @@ fn read_tag(path: &Path, options: ParseOptions) -> anyhow::Result<CommentTag> {
     };
     let mut reader = probe.into_inner();
     let tag = match file_type {
-        FileType::Mpeg => {
-            let mut file = MpegFile::read_from(&mut reader, options)?;
-            CommentTag::Id3v2(file.remove_id3v2().unwrap_or_default())
-        }
+        FileType::Mpeg => CommentTag::Id3v2(read_mpeg_tag(&mut reader, options)?),
         FileType::Aiff => {
             let mut file = AiffFile::read_from(&mut reader, options)?;
-            CommentTag::Id3v2(file.remove_id3v2().unwrap_or_default())
+            let tag = file
+                .remove_id3v2()
+                .unwrap_or_else(|| new_id3v2_tag(file.remove_text_chunks().map(Tag::from)));
+            CommentTag::Id3v2(tag)
         }
         FileType::Wav => {
             let mut file = WavFile::read_from(&mut reader, options)?;
-            CommentTag::Id3v2(file.remove_id3v2().unwrap_or_default())
+            let tag = file
+                .remove_id3v2()
+                .unwrap_or_else(|| new_id3v2_tag(file.remove_riff_info().map(Tag::from)));
+            CommentTag::Id3v2(tag)
         }
         FileType::Mp4 => {
             let mut file = Mp4File::read_from(&mut reader, options)?;
@@ -253,6 +266,52 @@ fn read_tag(path: &Path, options: ParseOptions) -> anyhow::Result<CommentTag> {
         unsupported => bail!("unsupported file type {unsupported:?}"),
     };
     Ok(tag)
+}
+
+/// Reads the `ID3v2` tag of an MP3 file, or creates it from the other tags.
+fn read_mpeg_tag(
+    reader: &mut (impl Read + Seek),
+    options: ParseOptions,
+) -> anyhow::Result<Id3v2Tag> {
+    let mut file = MpegFile::read_from(reader, options)?;
+    if let Some(tag) = file.remove_id3v2() {
+        return Ok(tag);
+    }
+    // The other tags are not modified and may contain invalid content.
+    reader.rewind()?;
+    let mut file = MpegFile::read_from(reader, relaxed_parse_options().read_properties(false))?;
+    // Writing a new tag would replace the existing tag.
+    ensure!(
+        file.id3v2().is_none(),
+        "unsupported ID3v2 tag after invalid data"
+    );
+    let ape = file.remove_ape().map(Tag::from);
+    let id3v1 = file.remove_id3v1().map(Tag::from);
+    Ok(new_id3v2_tag(ape.into_iter().chain(id3v1)))
+}
+
+/// Creates an `ID3v2` tag with the contents of other tags.
+///
+/// The first tag that contains an item takes precedence.
+fn new_id3v2_tag(tags: impl IntoIterator<Item = Tag>) -> Id3v2Tag {
+    let mut new_tag = Tag::new(TagType::Id3v2);
+    for tag in tags {
+        let missing_items = tag
+            .items()
+            .filter(|item| new_tag.get(item.key()).is_none())
+            .cloned()
+            .collect::<Vec<_>>();
+        for item in missing_items {
+            new_tag.push_unchecked(item);
+        }
+    }
+    // ID3v2 has no separate item for the year.
+    if new_tag.get(ItemKey::RecordingDate).is_none()
+        && let Some(year) = new_tag.get_string(ItemKey::Year).map(ToOwned::to_owned)
+    {
+        new_tag.push_unchecked(TagItem::new(ItemKey::RecordingDate, ItemValue::Text(year)));
+    }
+    new_tag.into()
 }
 
 impl CommentTag {
@@ -495,20 +554,96 @@ pub(crate) mod tests {
         file
     }
 
+    /// An `ID3v1.1` tag for appending it to an MP3 file.
+    fn id3v1_tag(
+        title: &str,
+        artist: &str,
+        year: [u8; 4],
+        comment: &str,
+        track_number: u8,
+    ) -> Vec<u8> {
+        let padded = |text: &str, len: usize| {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.resize(len, 0);
+            bytes
+        };
+        let album = padded("", 30);
+        // The last byte is the genre "Techno".
+        [
+            b"TAG".to_vec(),
+            padded(title, 30),
+            padded(artist, 30),
+            album,
+            year.to_vec(),
+            padded(comment, 29),
+            vec![track_number, 18],
+        ]
+        .concat()
+    }
+
+    /// An `APEv2` tag for appending it to an MP3 file.
+    fn ape_tag(items: &[(&str, &str)]) -> Vec<u8> {
+        const FOOTER_LEN: usize = 32;
+        let len = |len: usize| u32::try_from(len).unwrap().to_le_bytes();
+        let mut tag = Vec::new();
+        for (key, value) in items {
+            tag.extend(len(value.len()));
+            tag.extend([0; 4]);
+            tag.extend(key.as_bytes());
+            tag.push(0);
+            tag.extend(value.as_bytes());
+        }
+        let size = tag.len() + FOOTER_LEN;
+        tag.extend(b"APETAGEX");
+        tag.extend(len(2000));
+        tag.extend(len(size));
+        tag.extend(len(items.len()));
+        tag.extend([0; 12]);
+        tag
+    }
+
+    fn iff_chunk(id: [u8; 4], contents: &[u8], encode_len: fn(u32) -> [u8; 4]) -> Vec<u8> {
+        let mut chunk = id.to_vec();
+        chunk.extend(encode_len(contents.len().try_into().unwrap()));
+        chunk.extend(contents);
+        if !contents.len().is_multiple_of(2) {
+            chunk.push(0);
+        }
+        chunk
+    }
+
     /// Updates the comment and returns the version and the sorted frames of the tag.
     fn update_mp3_file(
         test_name: &str,
         frames: &[(&str, &str)],
     ) -> (Id3v2Version, Vec<(String, String)>) {
+        update_id3v2_file(test_name, "a.mp3", &mp3_file(frames), None)
+    }
+
+    /// Updates the comment and returns the version and the sorted frames of the tag.
+    fn update_id3v2_file(
+        test_name: &str,
+        file_name: &str,
+        contents: &[u8],
+        old_comment: Option<&str>,
+    ) -> (Id3v2Version, Vec<(String, String)>) {
         let dir = crate::test_dir::TestDir::new(test_name);
-        let path = dir.join("a.mp3");
-        fs::write(&path, mp3_file(frames)).unwrap();
+        let path = dir.join(file_name);
+        fs::write(&path, contents).unwrap();
         verify_audio_file_tag(&path).unwrap();
+        assert_eq!(
+            read_audio_file_comment(&path).unwrap().as_deref(),
+            old_comment
+        );
         update_audio_file_comment(&path, FileWriteMode::CopyAndReplace, |comment| {
-            assert_eq!(comment, None);
+            assert_eq!(comment, old_comment);
             Ok("new".to_owned())
         })
         .unwrap();
+        assert_eq!(
+            read_audio_file_comment(&path).unwrap().as_deref(),
+            Some("new")
+        );
         let CommentTag::Id3v2(tag) = read_tag(&path, parse_options()).unwrap() else {
             unreachable!();
         };
@@ -593,6 +728,99 @@ pub(crate) mod tests {
                 owned_frames(&[("COMM", "new"), ("TDRC", "2011-05"), ("TYER", "2012")])
             )
         );
+    }
+
+    #[test]
+    fn preserve_contents_of_other_tags() {
+        let update = |file_name: &str, contents: &[u8], old_comment| {
+            let (version, frames) =
+                update_id3v2_file("other-tags", file_name, contents, old_comment);
+            assert_eq!(version, Id3v2Version::V4);
+            frames
+        };
+
+        let id3v1 = id3v1_tag("title", "artist", *b"2011", "old", 7);
+        let mut mp3 = mp3_file(&[]);
+        let audio_len = mp3.len();
+        mp3.extend(&id3v1);
+        assert_eq!(
+            update("a.mp3", &mp3, Some("old")),
+            owned_frames(&[
+                ("COMM", "new"),
+                ("TCON", "Techno"),
+                ("TDRC", "2011"),
+                ("TIT2", "title"),
+                ("TPE1", "artist"),
+                ("TRCK", "7"),
+            ])
+        );
+
+        // The contents of an APE tag are usually more complete.
+        mp3.truncate(audio_len);
+        mp3.extend(ape_tag(&[("Title", "long title"), ("Year", "2012-06")]));
+        mp3.extend(&id3v1);
+        assert_eq!(
+            update("a.mp3", &mp3, Some("old")),
+            owned_frames(&[
+                ("COMM", "new"),
+                ("TCON", "Techno"),
+                ("TDRC", "2012-06"),
+                ("TIT2", "long title"),
+                ("TPE1", "artist"),
+                ("TRCK", "7"),
+            ])
+        );
+
+        let chunk = |id: &[u8; 4], contents: &[u8]| iff_chunk(*id, contents, u32::to_le_bytes);
+        let info = [
+            b"INFO".to_vec(),
+            chunk(b"INAM", b"title\0"),
+            chunk(b"IART", b"artist\0"),
+            chunk(b"ICMT", b"old\0"),
+        ]
+        .concat();
+        let wave = [
+            b"WAVE".to_vec(),
+            // 16 bit PCM, mono, 44.1 kHz.
+            chunk(
+                b"fmt ",
+                &[1, 0, 1, 0, 0x44, 0xac, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0],
+            ),
+            chunk(b"data", &[0; 4]),
+            chunk(b"LIST", &info),
+        ]
+        .concat();
+        assert_eq!(
+            update("a.wav", &chunk(b"RIFF", &wave), Some("old")),
+            owned_frames(&[("COMM", "new"), ("TIT2", "title"), ("TPE1", "artist")])
+        );
+
+        let chunk = |id: &[u8; 4], contents: &[u8]| iff_chunk(*id, contents, u32::to_be_bytes);
+        let aiff = [
+            b"AIFF".to_vec(),
+            chunk(b"NAME", b"title"),
+            chunk(b"AUTH", b"artist"),
+            chunk(b"ANNO", b"old"),
+        ]
+        .concat();
+        assert_eq!(
+            update("a.aiff", &chunk(b"FORM", &aiff), Some("old")),
+            owned_frames(&[("COMM", "new"), ("TIT2", "title"), ("TPE1", "artist")])
+        );
+    }
+
+    #[test]
+    fn preserve_id3v2_tag_after_invalid_data() {
+        let dir = crate::test_dir::TestDir::new("junk");
+        let path = dir.join("a.mp3");
+        let contents = [b"junk".to_vec(), mp3_file(&[("TIT2", "title")])].concat();
+        fs::write(&path, &contents).unwrap();
+        assert!(verify_audio_file_tag(&path).is_err());
+        assert!(
+            update_audio_file_comment(&path, FileWriteMode::InPlace, |_| Ok("new".to_owned()))
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), contents);
     }
 
     /// A FLAC file whose comment can only be read, but not be written.
