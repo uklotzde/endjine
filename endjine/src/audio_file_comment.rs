@@ -28,7 +28,7 @@
 
 use std::{
     fs,
-    io::{Read, Seek},
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -51,11 +51,10 @@ use lofty::{
 
 /// Reads the comment of an audio file.
 ///
-/// Returns `Ok(None)` if the file has no comment. Embedded cover art is
-/// ignored, even if it is invalid.
+/// Returns `Ok(None)` if the file has no comment. All other contents like
+/// embedded cover art are ignored, even if they are invalid.
 pub fn read_audio_file_comment(path: &Path) -> anyhow::Result<Option<String>> {
-    // Cover art might be large and is only needed for writing the tag.
-    let tag = read_tag(path, parse_options().read_cover_art(false))?;
+    let tag = read_tag(path, relaxed_parse_options().read_properties(false))?;
     Ok(tag.comment())
 }
 
@@ -273,7 +272,10 @@ fn read_mpeg_tag(
     reader: &mut (impl Read + Seek),
     options: ParseOptions,
 ) -> anyhow::Result<Id3v2Tag> {
-    let mut file = MpegFile::read_from(reader, options)?;
+    // An ID3v1 tag is not modified, but strict parsing would fail if it is
+    // invalid, e.g. if the year is missing.
+    let len = len_without_id3v1(reader).context("find ID3v1 tag")?;
+    let mut file = MpegFile::read_from(&mut reader.by_ref().take(len), options)?;
     if let Some(tag) = file.remove_id3v2() {
         return Ok(tag);
     }
@@ -288,6 +290,30 @@ fn read_mpeg_tag(
     let ape = file.remove_ape().map(Tag::from);
     let id3v1 = file.remove_id3v1().map(Tag::from);
     Ok(new_id3v2_tag(ape.into_iter().chain(id3v1)))
+}
+
+/// Length of an `ID3v1` tag, which is located at the end of a file.
+const ID3V1_LEN: u64 = 128;
+
+const ID3V1_MARKER: [u8; 3] = *b"TAG";
+
+/// Determines the length of a file without `ID3v1` tags.
+///
+/// Rewinds to the start of the file.
+fn len_without_id3v1(reader: &mut (impl Read + Seek)) -> io::Result<u64> {
+    let mut len = reader.seek(SeekFrom::End(0))?;
+    // Some files contain multiple tags.
+    while let Some(start) = len.checked_sub(ID3V1_LEN) {
+        let mut marker = [0; ID3V1_MARKER.len()];
+        reader.seek(SeekFrom::Start(start))?;
+        reader.read_exact(&mut marker)?;
+        if marker != ID3V1_MARKER {
+            break;
+        }
+        len = start;
+    }
+    reader.rewind()?;
+    Ok(len)
 }
 
 /// Creates an `ID3v2` tag with the contents of other tags.
@@ -807,6 +833,40 @@ pub(crate) mod tests {
             update("a.aiff", &chunk(b"FORM", &aiff), Some("old")),
             owned_frames(&[("COMM", "new"), ("TIT2", "title"), ("TPE1", "artist")])
         );
+    }
+
+    #[test]
+    fn ignore_invalid_id3v1_tag() {
+        // Strict parsing only accepts a year of 4 digits.
+        let id3v1 = id3v1_tag("short", "artist", [0; 4], "", 0);
+        for id3v1_count in [1, 2] {
+            let id3v1 = id3v1.repeat(id3v1_count);
+            for (frames, title) in [(&[("TIT2", "title")][..], "title"), (&[], "short")] {
+                let dir = crate::test_dir::TestDir::new("id3v1");
+                let path = dir.join("a.mp3");
+                let contents = [mp3_file(frames), id3v1.clone()].concat();
+                fs::write(&path, contents).unwrap();
+                for (old_comment, new_comment) in [(None, "a"), (Some("a"), "b")] {
+                    verify_audio_file_tag(&path).unwrap();
+                    assert_eq!(
+                        read_audio_file_comment(&path).unwrap().as_deref(),
+                        old_comment
+                    );
+                    update_audio_file_comment(&path, FileWriteMode::CopyAndReplace, |_| {
+                        Ok(new_comment.to_owned())
+                    })
+                    .unwrap();
+                }
+                let CommentTag::Id3v2(tag) = read_tag(&path, parse_options()).unwrap() else {
+                    unreachable!();
+                };
+                assert_eq!(tag.title().as_deref(), Some(title));
+                assert_eq!(tag.comment().as_deref(), Some("b"));
+                // The audio data and the ID3v1 tag are preserved.
+                let unmodified = [mp3_file(&[]), id3v1.clone()].concat();
+                assert!(fs::read(&path).unwrap().ends_with(&unmodified));
+            }
+        }
     }
 
     #[test]
