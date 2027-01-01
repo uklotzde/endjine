@@ -258,6 +258,33 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keep_tracks_of_linked_unmounted_volumes() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDir::new("delete-linked");
+        let volume_dir = dir.join("volume");
+        let dj_dir = dir.join("DJ");
+        fs::create_dir_all(dj_dir.join("Local")).unwrap();
+        fs::write(dj_dir.join("Local/a.mp3"), b"").unwrap();
+        // Dangling links to a directory and to a file.
+        symlink(&volume_dir, dj_dir.join("Music")).unwrap();
+        symlink(volume_dir.join("e.mp3"), dj_dir.join("Local/e.mp3")).unwrap();
+        let resolver = TrackFileResolver::new(library_path(&dj_dir));
+        let pool = empty_database().await;
+        for (id, path) in [
+            (1, "../Local/a.mp3"),
+            (2, "../Local/b.mp3"),
+            (3, "../Music/c.mp3"),
+            (4, "../Music/Album/d.mp3"),
+            (5, "../Local/e.mp3"),
+        ] {
+            insert_track(&pool, id, path).await;
+        }
+        assert_eq!(delete(&pool, &resolver).await.unwrap(), [TrackId::new(2)]);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn delete_tracks_with_unexpected_values() {
         let dir = TestDir::new("delete-unexpected");

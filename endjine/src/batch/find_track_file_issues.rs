@@ -75,10 +75,11 @@ pub(crate) fn fetch_track_paths<'a>(
 
 /// Finds all tracks whose file is missing.
 ///
-/// Tracks whose path cannot be resolved or whose file is inaccessible
-/// are not considered missing. Files in a missing directory are only
-/// considered missing if the nearest existing ancestor directory is
-/// located inside of the [root directory](TrackFileResolver::root_dir).
+/// Tracks whose path cannot be resolved or whose file is inaccessible,
+/// e.g. because of a dangling symbolic link, are not considered missing.
+/// Files in a missing directory are only considered missing if the nearest
+/// existing ancestor directory is located inside of the
+/// [root directory](TrackFileResolver::root_dir).
 ///
 /// Tracks that might be located on an unmounted volume are skipped.
 pub(crate) async fn find_missing_track_ids<'a>(
@@ -316,19 +317,38 @@ fn check_file_exists(
         };
         *file_path = canonical_parent_path.join(file_name);
     }
-    file_path.try_exists()
+    if file_path.try_exists()? {
+        return Ok(true);
+    }
+    if exists_without_following(file_path) {
+        // The target might be located on an unmounted volume.
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "dangling symbolic link",
+        ));
+    }
+    Ok(false)
 }
 
 /// Checks if the nearest existing ancestor of a missing directory
 /// is located inside of the (canonical) root directory.
 ///
 /// Prevents that files on an unmounted volume are considered missing.
+/// The directory itself or an ancestor might be a dangling symbolic link
+/// to such a volume, which must not be skipped.
 fn has_existing_ancestor_in(missing_dir: &Path, canonical_root_dir: &Path) -> bool {
     missing_dir
         .ancestors()
-        .skip(1)
-        .find_map(|ancestor| ancestor.canonicalize().ok())
-        .is_some_and(|ancestor| ancestor.is_dir() && ancestor.starts_with(canonical_root_dir))
+        .find(|path| exists_without_following(path))
+        .and_then(|path| path.canonicalize().ok())
+        .is_some_and(|path| path.is_dir() && path.starts_with(canonical_root_dir))
+}
+
+/// Checks if a path exists without following a symbolic link.
+///
+/// A path that is inaccessible for other reasons is supposed to exist.
+fn exists_without_following(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(err) if err.kind() == io::ErrorKind::NotFound)
 }
 
 /// Canonicalizes the root directory of track files.
