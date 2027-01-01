@@ -241,6 +241,44 @@ impl CuesAndLoops {
         })
     }
 
+    /// Converts all sample offsets for a file with a different sample rate.
+    ///
+    /// Both sample rates must be positive. Unset sample offsets are preserved.
+    pub(super) fn convert_sample_rate(&mut self, from: f64, to: f64) {
+        let Self {
+            quick_cues,
+            main_cue:
+                MainCue {
+                    adjusted_sample_offset,
+                    is_adjusted: _,
+                    default_sample_offset,
+                },
+            loops,
+            active_on_load_loops: _,
+        } = self;
+        #[expect(clippy::float_cmp, reason = "exact values are preserved")]
+        if from == to {
+            return;
+        }
+        let sample_offsets = [adjusted_sample_offset, default_sample_offset]
+            .into_iter()
+            .chain(
+                quick_cues
+                    .iter_mut()
+                    .map(|quick_cue| &mut quick_cue.sample_offset),
+            )
+            .chain(
+                loops
+                    .iter_mut()
+                    .flat_map(|lp| [&mut lp.start_sample_offset, &mut lp.end_sample_offset]),
+            )
+            .filter(|sample_offset| is_sample_offset_set(**sample_offset));
+        for sample_offset in sample_offsets {
+            // Multiplying first avoids rounding the ratio.
+            *sample_offset = *sample_offset * to / from;
+        }
+    }
+
     /// Checks if the loop at the given index is activated when loading the track.
     #[must_use]
     pub const fn is_loop_active_on_load(&self, index: usize) -> bool {

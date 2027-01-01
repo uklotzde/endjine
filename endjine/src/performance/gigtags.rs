@@ -9,17 +9,22 @@
 //! the exact same `f64` value.
 //!
 //! - Main cue (always present):
-//!   `enginedj?main=<adjusted>[&at=<m:ss>]&default=<default>[&adjusted=1]`
+//!   `enginedj?main=<adjusted>[&at=<m:ss>][&rate=<Hz>]&default=<default>[&adjusted=1]`
 //! - Quick cue in slot `n` (1-based, only if not empty):
 //!   `enginedj?cue=<n>[&at=<m:ss>][&sample=<offset>][&color=<hex>][&label=<text>]`
 //! - Loop in slot `n` (1-based, only if not empty):
 //!   `enginedj?loop=<n>[&at=<m:ss>-<m:ss>][&start=<offset>][&end=<offset>][&color=<hex>][&label=<text>][&active=1]`
 //!
+//! The property `rate` contains the sample rate of all sample offsets, if
+//! known. The sample offsets are converted when decoding the tags for an
+//! audio file with a different sample rate, e.g. after replacing the file.
+//!
 //! If the sample rate is known, the property `at` is inserted after the
 //! first property. It contains the position in a human-readable format
 //! `[-]m:ss`, truncated to whole seconds: The adjusted main cue, the
-//! quick cue, or `<start>-<end>` of a loop (each part only if set). This
-//! property is purely informational and ignored when decoding.
+//! quick cue, or `<start>-<end>` of a loop (each part only if set). When
+//! decoding, this property is only used for detecting a different sample
+//! rate in tags of previous versions without `rate`.
 //!
 //! Optional properties are omitted if they have their default value:
 //! An unset position, an empty label, the color of an empty slot
@@ -59,7 +64,7 @@ const PROP_END: &str = "end";
 const PROP_COLOR: &str = "color";
 const PROP_LABEL: &str = "label";
 const PROP_ACTIVE: &str = "active";
-/// Informational, ignored when decoding.
+const PROP_RATE: &str = "rate";
 const PROP_AT: &str = "at";
 
 const FLAG_VALUE: &str = "1";
@@ -119,6 +124,18 @@ fn parse_sample_offset(value: &str) -> anyhow::Result<f64> {
         .with_context(|| format!("invalid sample offset \"{value}\""))
 }
 
+const fn is_valid_sample_rate(sample_rate: f64) -> bool {
+    sample_rate.is_finite() && sample_rate > 0.0
+}
+
+fn parse_sample_rate(value: &str) -> anyhow::Result<f64> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|sample_rate| is_valid_sample_rate(*sample_rate))
+        .with_context(|| format!("invalid sample rate \"{value}\""))
+}
+
 /// Formats a sample offset as a human-readable position `[-]m:ss`.
 ///
 /// Truncated to whole seconds.
@@ -171,8 +188,9 @@ pub fn is_gigtag(tag: &GigTag) -> bool {
 impl CuesAndLoops {
     /// Encodes all information as _gig tags_.
     ///
-    /// The `sample_rate` in Hz is only needed for the informational,
-    /// human-readable positions. They are omitted if `None`.
+    /// The `sample_rate` in Hz is needed for restoring the sample offsets if the
+    /// sample rate of the audio file has changed, and for the human-readable
+    /// positions. Both are omitted if it is `None` or invalid.
     ///
     /// Fails if the information could not be restored losslessly from the tags.
     pub fn to_gigtags(&self, sample_rate: Option<f64>) -> anyhow::Result<Vec<GigTag>> {
@@ -182,6 +200,7 @@ impl CuesAndLoops {
             loops,
             active_on_load_loops,
         } = self;
+        let sample_rate = sample_rate.filter(|sample_rate| is_valid_sample_rate(*sample_rate));
         let mut tags = Vec::with_capacity(1 + quick_cues.len() + loops.len());
 
         tags.push(main_cue_tag(main_cue, sample_rate)?);
@@ -212,7 +231,7 @@ impl CuesAndLoops {
         );
 
         // Covers everything that is not checked above, e.g. the number of slots.
-        let restored = Self::from_gigtags(&tags)
+        let restored = Self::from_gigtags(&tags, sample_rate)
             .context("decode tags")?
             .context("no tags")?;
         ensure!(restored == *self, "mismatching data after decoding tags");
@@ -224,14 +243,21 @@ impl CuesAndLoops {
     ///
     /// Tags of other facets are ignored. Returns `Ok(None)` if there
     /// are no tags of facet [`GIGTAG_FACET`].
+    ///
+    /// The `sample_rate` in Hz is that of the audio file. All sample offsets are
+    /// converted if the tags contain a different one. Fails if the sample rate of the
+    /// tags is unknown, but their positions indicate a different one. The
+    /// sample offsets are returned as is if `sample_rate` is `None` or invalid.
     pub fn from_gigtags<'a>(
         tags: impl IntoIterator<Item = &'a GigTag>,
+        sample_rate: Option<f64>,
     ) -> anyhow::Result<Option<Self>> {
         let mut tags = tags.into_iter().filter(|tag| is_gigtag(tag)).peekable();
         if tags.peek().is_none() {
             return Ok(None);
         }
-        let mut decoder = Decoder::default();
+        let sample_rate = sample_rate.filter(|sample_rate| is_valid_sample_rate(*sample_rate));
+        let mut decoder = Decoder::new(sample_rate);
         for tag in tags {
             decoder
                 .decode_tag(tag)
@@ -264,14 +290,19 @@ impl CuesAndLoops {
     /// manually. Tags at the end of the text take precedence.
     ///
     /// Returns `Ok(None)` if there are no tags of facet [`GIGTAG_FACET`].
-    pub fn from_gigtags_in_text(text: &str) -> anyhow::Result<Option<Self>> {
+    ///
+    /// See [`Self::from_gigtags()`] for `sample_rate`.
+    pub fn from_gigtags_in_text(
+        text: &str,
+        sample_rate: Option<f64>,
+    ) -> anyhow::Result<Option<Self>> {
         let DecodedTags {
             tags,
             undecoded_prefix,
             ..
         } = DecodedTags::<String, String, String, String>::decode_str(text);
         if tags.iter().any(is_main_gigtag) {
-            return Self::from_gigtags(&tags);
+            return Self::from_gigtags(&tags, sample_rate);
         }
         let mut all_tags = undecoded_prefix
             .split_whitespace()
@@ -281,8 +312,27 @@ impl CuesAndLoops {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         all_tags.extend(tags);
-        Self::from_gigtags(&all_tags)
+        Self::from_gigtags(&all_tags, sample_rate)
     }
+}
+
+/// The position of the adjusted main cue, if set.
+fn main_cue_position(main_cue: &MainCue) -> Option<f64> {
+    Some(main_cue.adjusted_sample_offset)
+        .filter(|sample_offset| is_sample_offset_set(*sample_offset))
+}
+
+/// The position of a quick cue, if set.
+fn quick_cue_position(quick_cue: &QuickCue) -> Option<f64> {
+    quick_cue.is_set().then_some(quick_cue.sample_offset)
+}
+
+/// The start and end position of a loop, if set.
+fn loop_positions(lp: &Loop) -> [Option<f64>; 2] {
+    [
+        lp.is_start_set.then_some(lp.start_sample_offset),
+        lp.is_end_set.then_some(lp.end_sample_offset),
+    ]
 }
 
 fn main_cue_tag(main_cue: &MainCue, sample_rate: Option<f64>) -> anyhow::Result<GigTag> {
@@ -295,12 +345,10 @@ fn main_cue_tag(main_cue: &MainCue, sample_rate: Option<f64>) -> anyhow::Result<
         PROP_MAIN,
         format_sample_offset(*adjusted_sample_offset)?,
     )?];
-    let is_main_cue_set = is_sample_offset_set(*adjusted_sample_offset);
-    push_at(
-        &mut props,
-        sample_rate,
-        &[is_main_cue_set.then_some(*adjusted_sample_offset)],
-    )?;
+    push_at(&mut props, sample_rate, &[main_cue_position(main_cue)])?;
+    if let Some(sample_rate) = sample_rate {
+        props.push(prop(PROP_RATE, sample_rate.to_string())?);
+    }
     props.push(prop(
         PROP_DEFAULT,
         format_sample_offset(*default_sample_offset)?,
@@ -325,8 +373,8 @@ fn quick_cue_tag(
         color,
     } = quick_cue;
     let mut props = vec![prop(PROP_CUE, slot.to_string())?];
+    push_at(&mut props, sample_rate, &[quick_cue_position(quick_cue)])?;
     if quick_cue.is_set() {
-        push_at(&mut props, sample_rate, &[Some(*sample_offset)])?;
         props.push(prop(PROP_SAMPLE, format_sample_offset(*sample_offset)?)?);
     }
     push_color_and_label(&mut props, *color, label)?;
@@ -352,14 +400,7 @@ fn loop_props(
         color,
     } = lp;
     let mut props = vec![prop(PROP_LOOP, slot.to_string())?];
-    push_at(
-        &mut props,
-        sample_rate,
-        &[
-            is_start_set.then_some(*start_sample_offset),
-            is_end_set.then_some(*end_sample_offset),
-        ],
-    )?;
+    push_at(&mut props, sample_rate, &loop_positions(lp))?;
     for (name, is_set, sample_offset) in [
         (PROP_START, *is_start_set, *start_sample_offset),
         (PROP_END, *is_end_set, *end_sample_offset),
@@ -378,34 +419,35 @@ fn loop_props(
     Ok(props)
 }
 
-/// Appends the informational property [`PROP_AT`].
+/// Appends the property [`PROP_AT`].
 ///
-/// Multiple positions are joined by `-`, unset positions are left empty.
-/// Nothing is appended if the sample rate is unknown or invalid, or if
-/// all positions are unset.
+/// Nothing is appended if the sample rate is unknown or if all positions
+/// are unset.
 fn push_at(
     props: &mut Vec<GigTagProperty>,
     sample_rate: Option<f64>,
     sample_offsets: &[Option<f64>],
 ) -> anyhow::Result<()> {
-    let Some(sample_rate) =
-        sample_rate.filter(|sample_rate| sample_rate.is_finite() && *sample_rate > 0.0)
-    else {
-        return Ok(());
-    };
-    if sample_offsets.iter().all(Option::is_none) {
-        return Ok(());
+    if let Some(sample_rate) = sample_rate
+        && sample_offsets.iter().any(Option::is_some)
+    {
+        props.push(prop(PROP_AT, format_at(sample_offsets, sample_rate))?);
     }
-    let at = sample_offsets
+    Ok(())
+}
+
+/// Formats the value of [`PROP_AT`].
+///
+/// Multiple positions are joined by `-`, unset positions are left empty.
+fn format_at(sample_offsets: &[Option<f64>], sample_rate: f64) -> String {
+    sample_offsets
         .iter()
         .map(|sample_offset| {
             sample_offset.map_or_else(String::new, |sample_offset| {
                 format_position(sample_offset, sample_rate)
             })
         })
-        .join("-");
-    props.push(prop(PROP_AT, at)?);
-    Ok(())
+        .join("-")
 }
 
 fn push_color_and_label(
@@ -423,8 +465,16 @@ fn push_color_and_label(
 }
 
 /// The contents of all tags that have been decoded so far.
-#[derive(Default)]
 struct Decoder {
+    /// The sample rate of the audio file, if known.
+    file_sample_rate: Option<f64>,
+
+    /// The sample rate of the sample offsets in the tags, if known.
+    tags_sample_rate: Option<f64>,
+
+    /// Whether any [`PROP_AT`] differs from the position in the audio file.
+    has_deviating_positions: bool,
+
     main_cue: Option<MainCue>,
     quick_cues: [Option<QuickCue>; SLOT_COUNT],
     loops: [Option<Loop>; SLOT_COUNT],
@@ -432,11 +482,26 @@ struct Decoder {
 }
 
 impl Decoder {
+    const fn new(file_sample_rate: Option<f64>) -> Self {
+        Self {
+            file_sample_rate,
+            tags_sample_rate: None,
+            has_deviating_positions: false,
+            main_cue: None,
+            quick_cues: [const { None }; SLOT_COUNT],
+            loops: [const { None }; SLOT_COUNT],
+            active_on_load_loops: 0,
+        }
+    }
+
     /// Decodes a tag of facet [`GIGTAG_FACET`].
     ///
     /// The caller is responsible for adding the tag to the error.
     fn decode_tag(&mut self, tag: &GigTag) -> anyhow::Result<()> {
         let Self {
+            file_sample_rate,
+            tags_sample_rate,
+            has_deviating_positions,
             main_cue,
             quick_cues,
             loops,
@@ -444,14 +509,21 @@ impl Decoder {
         } = self;
         ensure!(!tag.has_label(), "unexpected label");
         let mut props = Props::new(tag.props())?;
-        // Informational only.
-        props.take(PROP_AT);
+        let mut check_at = |at: Option<&str>, sample_offsets: &[Option<f64>]| {
+            if let (Some(at), Some(sample_rate)) = (at, *file_sample_rate) {
+                *has_deviating_positions |= at != format_at(sample_offsets, sample_rate);
+            }
+        };
+        let at = props.take(PROP_AT);
         match tag.props().first().map(|prop| prop.name().as_str()) {
             Some(PROP_MAIN) => {
                 ensure!(main_cue.is_none(), "duplicate main cue");
                 let decoded = props.take_main_cue()?;
+                *tags_sample_rate = props.take(PROP_RATE).map(parse_sample_rate).transpose()?;
                 props.finish()?;
-                *main_cue = Some(decoded.context("incomplete main cue")?);
+                let decoded = decoded.context("incomplete main cue")?;
+                check_at(at, &[main_cue_position(&decoded)]);
+                *main_cue = Some(decoded);
             }
             Some(PROP_CUE) => {
                 let index = props.take_slot(PROP_CUE)?;
@@ -459,6 +531,7 @@ impl Decoder {
                 props.finish()?;
                 let slot = &mut quick_cues[index];
                 ensure!(slot.is_none(), "duplicate quick cue {}", index + 1);
+                check_at(at, &[quick_cue_position(&quick_cue)]);
                 *slot = Some(quick_cue);
             }
             Some(PROP_LOOP) => {
@@ -470,6 +543,7 @@ impl Decoder {
                 props.finish()?;
                 let slot = &mut loops[index];
                 ensure!(slot.is_none(), "duplicate loop {}", index + 1);
+                check_at(at, &loop_positions(&lp));
                 *slot = Some(lp);
             }
             _ => bail!("neither a main cue, a quick cue, nor a loop"),
@@ -479,12 +553,15 @@ impl Decoder {
 
     fn finish(self) -> anyhow::Result<CuesAndLoops> {
         let Self {
+            file_sample_rate,
+            tags_sample_rate,
+            has_deviating_positions,
             main_cue,
             quick_cues,
             loops,
             active_on_load_loops,
         } = self;
-        Ok(CuesAndLoops {
+        let mut cues_and_loops = CuesAndLoops {
             quick_cues: quick_cues
                 .into_iter()
                 .map(|quick_cue| quick_cue.unwrap_or(QuickCue::EMPTY))
@@ -495,7 +572,18 @@ impl Decoder {
                 .map(|lp| lp.unwrap_or(Loop::EMPTY))
                 .collect(),
             active_on_load_loops,
-        })
+        };
+        match (tags_sample_rate, file_sample_rate) {
+            (Some(tags_sample_rate), Some(file_sample_rate)) => {
+                cues_and_loops.convert_sample_rate(tags_sample_rate, file_sample_rate);
+            }
+            (None, Some(file_sample_rate)) => ensure!(
+                !has_deviating_positions,
+                "the positions do not match the sample offsets at {file_sample_rate} Hz, the tags probably belong to a file with a different sample rate"
+            ),
+            (_, None) => (),
+        }
+        Ok(cues_and_loops)
     }
 }
 
@@ -614,7 +702,7 @@ mod tests {
         assert_eq!(
             encoded,
             [
-                "enginedj?main=10801.651736871034&at=0:00&default=10798.307617187485&adjusted=1",
+                "enginedj?main=10801.651736871034&at=0:00&rate=44100&default=10798.307617187485&adjusted=1",
                 "enginedj?cue=1&at=0:00&sample=10798.307617187485&color=f4d338&label=Intro",
                 "enginedj?cue=5&at=2:15&sample=5992943.374879633&color=1571e2&label=%20Drop%20%26%20%231%20/%20100%25%20%F0%9F%94%A5%20",
                 "enginedj?cue=7&at=0:00&sample=-0.0000000000006821210263296962&color=80f4d338&label=x",
@@ -622,7 +710,9 @@ mod tests {
                 "enginedj?loop=4&at=2:18-2:23&start=6105666.928690541&end=6331412.339305668&color=1571e2&active=1",
             ]
         );
-        let decoded = CuesAndLoops::from_gigtags(&tags).unwrap().unwrap();
+        let decoded = CuesAndLoops::from_gigtags(&tags, Some(SAMPLE_RATE))
+            .unwrap()
+            .unwrap();
         assert_eq!(decoded, cues_and_loops);
     }
 
@@ -633,9 +723,12 @@ mod tests {
             let tags = cues_and_loops.to_gigtags(sample_rate).unwrap();
             assert!(
                 tags.iter()
-                    .all(|tag| tag.props().iter().all(|prop| prop.name() != "at"))
+                    .flat_map(gigtag::Tag::props)
+                    .all(|prop| !["at", "rate"].contains(&prop.name().as_str()))
             );
-            let decoded = CuesAndLoops::from_gigtags(&tags).unwrap().unwrap();
+            let decoded = CuesAndLoops::from_gigtags(&tags, sample_rate)
+                .unwrap()
+                .unwrap();
             assert_eq!(decoded, cues_and_loops);
         }
     }
@@ -643,7 +736,7 @@ mod tests {
     #[test]
     fn decoding_errors() {
         let decode = |text: &str| {
-            let err = CuesAndLoops::from_gigtags_in_text(text).unwrap_err();
+            let err = CuesAndLoops::from_gigtags_in_text(text, None).unwrap_err();
             format!("{err:#}")
         };
         assert_eq!(decode("enginedj?cue=1"), "missing main cue");
@@ -731,16 +824,58 @@ mod tests {
             .update_gigtags_in_text("", Some(SAMPLE_RATE))
             .unwrap();
         assert!(text.contains("enginedj?loop=1&at=0:00-&start="), "{text}");
-        let decoded = CuesAndLoops::from_gigtags_in_text(&text).unwrap().unwrap();
+        let decoded = CuesAndLoops::from_gigtags_in_text(&text, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(decoded, cues_and_loops);
     }
 
     #[test]
-    fn ignore_informational_positions() {
+    fn convert_sample_offsets_to_other_sample_rate() {
+        // A quick cue at 1:00 and a loop from 1:30 with an unset end.
+        let text = "enginedj?main=441&at=0:00&rate=44100&default=-1 enginedj?cue=1&at=1:00&sample=2646000 enginedj?loop=1&at=1:30-&start=3969000";
+        let decode = |sample_rate| {
+            CuesAndLoops::from_gigtags_in_text(text, sample_rate)
+                .unwrap()
+                .unwrap()
+        };
+        let original = decode(Some(SAMPLE_RATE));
+        assert_eq!(original.quick_cues[0].sample_offset, 2_646_000.0);
+        assert_eq!(decode(None), original);
+
+        let converted = decode(Some(48_000.0));
+        assert_eq!(converted.main_cue.adjusted_sample_offset, 480.0);
+        assert_eq!(converted.main_cue.default_sample_offset, -1.0);
+        assert_eq!(converted.quick_cues[0].sample_offset, 2_880_000.0);
+        assert_eq!(converted.quick_cues[1], QuickCue::EMPTY);
+        assert_eq!(converted.loops[0].start_sample_offset, 4_320_000.0);
+        assert_eq!(converted.loops[0].end_sample_offset, -1.0);
+        assert_eq!(converted.loops[1], Loop::EMPTY);
+    }
+
+    #[test]
+    fn detect_other_sample_rate_by_positions() {
+        for text in [
+            "enginedj?main=2646000&at=1:00&default=0",
+            "enginedj?main=0&at=0:00&default=0 enginedj?cue=1&at=1:00&sample=2646000",
+            "enginedj?main=0&default=0 enginedj?loop=1&at=0:00-1:00&start=0&end=2646000",
+        ] {
+            let decode = |sample_rate| CuesAndLoops::from_gigtags_in_text(text, sample_rate);
+            assert!(decode(None).is_ok(), "{text}");
+            assert!(decode(Some(SAMPLE_RATE)).is_ok(), "{text}");
+            assert!(decode(Some(48_000.0)).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn ignore_positions_without_sample_rate() {
         let text = "enginedj?main=1&at=whatever&default=1 enginedj?cue=1&sample=2&at=9:99 enginedj?loop=1&at=&start=3";
-        let decoded = CuesAndLoops::from_gigtags_in_text(text).unwrap().unwrap();
+        let decoded = CuesAndLoops::from_gigtags_in_text(text, None)
+            .unwrap()
+            .unwrap();
         let expected = CuesAndLoops::from_gigtags_in_text(
             "enginedj?main=1&default=1 enginedj?cue=1&sample=2 enginedj?loop=1&start=3",
+            None,
         )
         .unwrap()
         .unwrap();
@@ -762,8 +897,10 @@ mod tests {
         let text = cues_and_loops
             .update_gigtags_in_text("", Some(SAMPLE_RATE))
             .unwrap();
-        assert_eq!(text, "enginedj?main=-1&default=-1");
-        let decoded = CuesAndLoops::from_gigtags_in_text(&text).unwrap().unwrap();
+        assert_eq!(text, "enginedj?main=-1&rate=44100&default=-1");
+        let decoded = CuesAndLoops::from_gigtags_in_text(&text, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(decoded, cues_and_loops);
     }
 
@@ -780,7 +917,7 @@ mod tests {
             )
         );
         assert!(!updated.contains("cue=3"));
-        let decoded = CuesAndLoops::from_gigtags_in_text(&updated)
+        let decoded = CuesAndLoops::from_gigtags_in_text(&updated, None)
             .unwrap()
             .unwrap();
         assert_eq!(decoded, cues_and_loops);
@@ -796,7 +933,9 @@ mod tests {
     #[test]
     fn tags_followed_by_text() {
         const TAGS: &str = "enginedj?main=1&default=1 enginedj?cue=1&sample=2";
-        let expected = CuesAndLoops::from_gigtags_in_text(TAGS).unwrap().unwrap();
+        let expected = CuesAndLoops::from_gigtags_in_text(TAGS, None)
+            .unwrap()
+            .unwrap();
         for (text, remaining) in [
             (format!("{TAGS} great track"), "great track"),
             (format!("{TAGS}\n"), ""),
@@ -815,7 +954,9 @@ mod tests {
             ),
             (format!("{TAGS} great #Tag"), "great #Tag"),
         ] {
-            let decoded = CuesAndLoops::from_gigtags_in_text(&text).unwrap().unwrap();
+            let decoded = CuesAndLoops::from_gigtags_in_text(&text, None)
+                .unwrap()
+                .unwrap();
             assert_eq!(decoded, expected, "{text}");
             let separator = if remaining.is_empty() { "" } else { " " };
             assert_eq!(
@@ -826,14 +967,18 @@ mod tests {
         }
         // Truncated tag.
         let text = format!("{TAGS} enginedj?cue=2&sample=3&label=%F0%9F");
-        assert!(CuesAndLoops::from_gigtags_in_text(&text).is_err());
+        assert!(CuesAndLoops::from_gigtags_in_text(&text, None).is_err());
     }
 
     #[test]
     fn no_tags() {
-        assert!(CuesAndLoops::from_gigtags_in_text("").unwrap().is_none());
         assert!(
-            CuesAndLoops::from_gigtags_in_text("Some comment #FloorFiller")
+            CuesAndLoops::from_gigtags_in_text("", None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            CuesAndLoops::from_gigtags_in_text("Some comment #FloorFiller", None)
                 .unwrap()
                 .is_none()
         );
@@ -849,13 +994,15 @@ mod tests {
             "enginedj?main=1&default=x",
             "enginedj?main=1&default=inf",
             "enginedj?main=1&default=1&adjusted=0",
+            "enginedj?main=1&rate=0&default=1",
+            "enginedj?main=1&rate=x&default=1",
             "enginedj?main=1&default=1#Label",
             "enginedj?default=1&main=1",
             "enginedj?unknown=1",
             "enginedj?main=1&default=1&unknown=1",
         ] {
             assert!(
-                CuesAndLoops::from_gigtags_in_text(invalid).is_err(),
+                CuesAndLoops::from_gigtags_in_text(invalid, None).is_err(),
                 "{invalid}"
             );
         }
@@ -869,11 +1016,15 @@ mod tests {
             "enginedj?cue=1&pos=1",
             "enginedj?cue=1&color=fff",
             "enginedj?cue=1&active=1",
+            "enginedj?cue=1&rate=44100",
             "enginedj?loop=1&start=1&active=true",
             "enginedj?loop=1&start=1 enginedj?loop=1&end=2",
         ] {
             let text = format!("{MAIN} {invalid}");
-            assert!(CuesAndLoops::from_gigtags_in_text(&text).is_err(), "{text}");
+            assert!(
+                CuesAndLoops::from_gigtags_in_text(&text, None).is_err(),
+                "{text}"
+            );
         }
     }
 

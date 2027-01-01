@@ -93,7 +93,7 @@ impl TrackRow {
             .is_some_and(|track_data| !track_data.is_empty())
     }
 
-    /// Decodes the sample rate for informational purposes.
+    /// Decodes the sample rate to which the sample offsets refer.
     ///
     /// Returns `None` if not available or undecodable.
     fn sample_rate(&self) -> Option<f64> {
@@ -324,6 +324,9 @@ fn prepare_export(row: &TrackRow, file_path: &Path) -> anyhow::Result<Prepared<C
 /// tags of facet [`crate::GIGTAG_FACET`] in the comment of their audio file.
 /// Tracks without those tags are not modified.
 ///
+/// The positions are converted if the sample rate of the audio file has
+/// changed since exporting the tags.
+///
 /// Tracks that have not been analyzed yet are skipped.
 ///
 /// All tracks are restored in a single, exclusive transaction. Engine DJ
@@ -394,7 +397,7 @@ fn prepare_restore(
         return Ok(Prepared::Finished(Outcome::Skipped));
     };
     let Some(cues_and_loops) =
-        CuesAndLoops::from_gigtags_in_text(&comment).context("decode tags")?
+        CuesAndLoops::from_gigtags_in_text(&comment, row.sample_rate()).context("decode tags")?
     else {
         log::debug!("Skipping track {track_id}: No tags", track_id = row.id);
         return Ok(Prepared::Finished(Outcome::Skipped));
@@ -422,6 +425,7 @@ mod tests {
     use crate::{
         Loop, MainCue, QuickCue, SLOT_COUNT,
         audio_file_comment::tests::{flac_file, flac_file_with_invalid_cover_art},
+        performance::q_compress,
         test_db::{empty_database, execute, insert_track},
         test_dir::TestDir,
         test_path::library_path,
@@ -558,6 +562,47 @@ mod tests {
                 );
                 assert_eq!(fs::read(&file_path).unwrap(), contents);
             }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_into_file_with_other_sample_rate() {
+        let dir = TestDir::new("restore-sample-rate");
+        let resolver = TrackFileResolver::new(library_path(&dir));
+        let pool = empty_database().await;
+        let track_data = |sample_rate| q_compress(&f64::to_be_bytes(sample_rate)).unwrap();
+        let mut cues_and_loops = cues_and_loops();
+        cues_and_loops.quick_cues[0].sample_offset = 2_646_000.0;
+        let columns = cues_and_loops.encode().unwrap();
+        fs::write(dir.join("a.flac"), flac_file(&[])).unwrap();
+        insert_track(&pool, 1, "../a.flac").await;
+        insert_performance_data(&pool, 1, Some(&track_data(44_100.0)), &columns).await;
+        let abort = AtomicBool::new(false);
+        let summary = export_cues_and_loops_to_file_tags(&pool, &resolver, APPLY, &abort)
+            .await
+            .unwrap();
+        assert_eq!(summary.updated, 1);
+
+        // The file has been replaced and analyzed again.
+        insert_performance_data(&pool, 1, Some(&track_data(48_000.0)), &columns).await;
+        let apply = RunMode::Apply {
+            backup_file_path: None,
+        };
+        for (updated, unchanged) in [(1, 0), (0, 1)] {
+            let summary = restore_cues_and_loops_from_file_tags(&pool, &resolver, &apply, &abort)
+                .await
+                .unwrap();
+            assert_eq!(
+                summary,
+                SyncCuesAndLoopsSummary {
+                    updated,
+                    unchanged,
+                    ..Default::default()
+                }
+            );
+            let rows = TrackRow::fetch_all(&pool).await.unwrap();
+            let restored = rows[0].decode().unwrap().unwrap();
+            assert_eq!(restored.quick_cues[0].sample_offset, 2_880_000.0);
         }
     }
 

@@ -44,7 +44,7 @@ pub(super) fn q_uncompress(blob: &[u8]) -> anyhow::Result<Vec<u8>> {
 /// Compresses a blob like `qCompress()` (Qt).
 ///
 /// See also: [`q_uncompress()`]
-pub(super) fn q_compress(uncompressed: &[u8]) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn q_compress(uncompressed: &[u8]) -> anyhow::Result<Vec<u8>> {
     let size = u32::try_from(uncompressed.len()).context("too large")?;
     let mut encoder = ZlibEncoder::new(size.to_be_bytes().to_vec(), Compression::default());
     encoder.write_all(uncompressed).context("compress")?;

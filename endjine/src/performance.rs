@@ -7,6 +7,8 @@ use sqlx::{FromRow, SqliteExecutor};
 use crate::TrackId;
 
 mod blob;
+#[cfg(all(test, feature = "batch"))]
+pub(crate) use self::blob::q_compress;
 
 mod cues_and_loops;
 pub use self::cues_and_loops::{
